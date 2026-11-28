@@ -126,6 +126,72 @@ def _structured(portal: str):
     return read
 
 
+def _is_listing_url(url: str, entry: str) -> bool:
+    """The listing page itself, or one of its next pages ("?page=2")."""
+    u, e = url.split("#")[0].rstrip("/"), entry.split("#")[0].rstrip("/")
+    return u == e or u.startswith(e + "?") or (u.split("?")[0] == e.split("?")[0] and "?" in u)
+
+
+LIST_STRUCTURED_SHARE = 0.6   # the listing's structured data must hold this share of what the learn found
+
+
+FILL_FIELDS = ("image", "address")
+
+
+def _structured_list(fetcher, url: str, portal: str) -> list[dict]:
+    """The complete entities (name + start time) the page itself carries in structured data, read without a
+    browser or AI."""
+    res = fetcher.request("GET", url) if hasattr(fetcher, "request") else None
+    if res is None or getattr(res, "status", 200) != 200:
+        return []
+    try:
+        ents = _structured(portal)(res.text, url)
+    except Exception:  # noqa: BLE001
+        return []
+    return [e for e in ents if e.get("name") and e.get("start_time")]
+
+
+def _ident(e: dict) -> tuple:
+    return (" ".join(str(e.get("name") or "").lower().split()), str(e.get("start_time") or "")[:16])
+
+
+def _covers(listed: list[dict], events: list[dict]) -> bool:
+    """Does the listing's structured data describe (most of) the distinct events the learn found? Duplicates —
+    the same events read again from other pages that carry them — count once."""
+    # a listing shows what's coming up; the learn also reads past events off older pages, which don't count
+    since = (datetime.now(timezone.utc) - timedelta(days=KEEP_PAST_DAYS)).strftime("%Y-%m-%dT%H:%M")
+    found = {_ident(e) for e in events if e.get("name") and str(e.get("start_time") or "")[:16] >= since}
+    mine = {_ident(e) for e in listed}
+    return bool(mine) and len(found & mine) >= LIST_STRUCTURED_SHARE * max(1, len(found))
+
+
+def _fillable(fetcher, listed: list[dict], portal: str) -> list[str]:
+    """Fields many listed items lack that their own pages were seen to carry (two sampled pages)."""
+    from bs4 import BeautifulSoup
+    out = []
+    for f in FILL_FIELDS:
+        lacking = [e for e in listed if not e.get(f) and e.get("link")]
+        if len(lacking) < max(2, 0.2 * len(listed)):
+            continue
+        seen = 0
+        for e in lacking[:3]:
+            res = fetcher.request("GET", e["link"]) if hasattr(fetcher, "request") else None
+            if res is None or res.status != 200:
+                continue
+            try:
+                got = _structured(portal)(res.text, e["link"])
+            except Exception:  # noqa: BLE001
+                got = []
+            value = got[0].get(f) if got else None
+            if not value and f == "image":
+                og = BeautifulSoup(res.text, "html.parser").select_one('meta[property="og:image"][content]')
+                value = og["content"].strip() if og is not None else None
+            seen += bool(value)
+        if seen >= 2:
+            out.append(f)
+    return out
+
+
 def learn_plans(seeds: list[str], portal: str, rep, ai) -> dict:
     """Learn the site from its seed URLs (AI allowed) → the version's implementation snapshot:
     {"implementation": "learned", "plans": [{"seed", "plan"}], "learn": {...}}. Each seed yields one plan:
@@ -149,10 +215,19 @@ def learn_plans(seeds: list[str], portal: str, rep, ai) -> dict:
         entry = stats.get("entry") or seed      # the listing page the learner settled on (the seed, unless thin)
         if entry != seed:
             notes.append(f"{seed}: the fuller listing is {entry}")
+        listed = _structured_list(fetcher, entry, portal) if plan is None else []
+        if plan is None and listed and _covers(listed, events):
+            # the listing itself describes (nearly) every item in structured data: read it, and open an item's
+            # own page only for fields the listing lacks and the item pages are seen to have
+            plan = plans.from_list_structured(entry, navigate=plans.learn_navigate(fetcher, entry),
+                                              fill=_fillable(fetcher, listed, portal))
         if plan is None:
-            pats = sorted({path_pattern(e.get("source_url") or e.get("link")) for e in events
-                           if (e.get("source_url") or e.get("link")) and
-                           domain_of(e.get("source_url") or e.get("link")) == domain_of(seed)} - {path_pattern(entry)})
+            # detail-page patterns: where the events were read, other than the listing itself (and its next
+            # pages). The listing's own URLs are left out, not its pattern: "/programmes/current" lists pages
+            # that share its shape ("/programmes/{slug}").
+            pats = sorted({path_pattern(u) for e in events
+                           if (u := e.get("source_url") or e.get("link")) and domain_of(u) == domain_of(seed)
+                           and not _is_listing_url(u, entry)})
             if not pats:
                 notes.append(f"{seed}: no detail pages with items were found")
                 continue

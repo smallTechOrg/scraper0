@@ -10,6 +10,17 @@ from bs4 import BeautifulSoup
 _EVENT_PATH = re.compile(r"/(events?|event-details?|calendar|workshops?|meetups?|activities|drives?|"
                          r"volunteer(?:ing)?|opportunit(?:y|ies)|whats-on|programs?)(/|$|\?)", re.I)
 _DETAIL_HINT = re.compile(r"/(events?|opportunit(?:y|ies)|activities|drives?|workshops?)/[^/?#]+", re.I)
+def detail_link_hint(words: list[str]) -> re.Pattern:
+    """Paths that look like one item of an entity, built from the entity's own words (name + synonyms): a path
+    segment that names the entity — as a whole token, so "Events_details", "event-page" and "programmes" count —
+    followed by at least one more segment or a query (the item's id or slug)."""
+    toks = sorted({t for w in words for t in re.split(r"[^a-z0-9]+", w.lower()) if len(t) >= 3}, key=len, reverse=True)
+    if not toks:
+        return re.compile(r"(?!x)x")
+    alt = "|".join(re.escape(t) for t in toks)
+    return re.compile(rf"/(?:[^/?#]*[_\-.])?(?:{alt})(?:e?s)?(?:[_\-.][^/?#]*)?(?:/[^/?#]+|/?\?[^#]+)", re.I)
+
+
 _SKIP = re.compile(r"\.(jpe?g|png|gif|svg|webp|pdf|css|js|zip|mp4)(\?|$)|/(tag|category|author|login|signup|cart)/", re.I)
 
 

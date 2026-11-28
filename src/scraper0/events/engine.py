@@ -29,7 +29,9 @@ import structlog
 log = structlog.get_logger(__name__)
 
 # detail-ish paths for events (used to decide which listing links are worth fetching)
-EVENT_LINK_HINT = re.compile(discovery._DETAIL_HINT.pattern + "|" + discovery._EVENT_PATH.pattern, re.I)
+EVENT_LINK_HINT = re.compile(
+    "|".join([discovery._DETAIL_HINT.pattern, discovery._EVENT_PATH.pattern,
+              discovery.detail_link_hint([EVENT_SPEC.name, *EVENT_SPEC.synonyms]).pattern]), re.I)
 
 
 @dataclass

@@ -424,7 +424,21 @@ class Runner:
                 seen.add(u)
                 out.append(Record({"url": u}, base=u))
             return out, res.text
-        raise PlanError(f"step {step['id']}: items needs json or links")
+        if "structured" in spec_items:
+            # A listing whose items are fully described on the page itself (JSON-LD / microdata), with detail
+            # pages that add nothing or don't exist: each structured entity on the page is one record.
+            if self.structured is None:
+                raise PlanError(f"step {step['id']}: structured items need a structured-data reader")
+            try:
+                ents = self.structured(res.text, url) or []
+            except Exception:  # noqa: BLE001 - a page we can't read yields nothing; expect decides
+                ents = []
+            out = []
+            for e in ents:
+                fields = {k: v for k, v in e.items() if not k.startswith("_") and v not in (None, "")}
+                out.append(Record({"url": fields.get("link") or url}, fields=fields, base=url))
+            return out, res.text
+        raise PlanError(f"step {step['id']}: items needs json, links or structured")
 
     # -------------------------------------------------------------- steps
     def _run_request(self, step: dict, ctx: dict) -> list[Record]:
@@ -877,6 +891,35 @@ def from_selectors(layouts: list[dict], seed: str, patterns: list[str], entity: 
                                        if r.get("path_pattern") in patterns]}},
         ],
         "output": "list"}
+    if not navigate:
+        del plan["entry"]["navigate"]
+    return validate(plan)
+
+
+OG_IMAGE_RULE = {"sel": 'meta[property="og:image"]', "attr": "content"}
+
+
+def from_list_structured(seed: str, entity: str = "event", navigate: list[dict] | None = None,
+                         max_list_pages: int = 5, fill: list[str] | None = None) -> dict:
+    """A listing that carries its items in structured data (JSON-LD / microdata): the list page and its next
+    pages, every structured item on them. With `fill`, an item still lacking one of those fields has its own
+    page read (structured data, then its share image) — only those items, and a failure keeps the item."""
+    plan = {
+        "plan_version": PLAN_VERSION, "entity": entity,
+        "entry": {"direct": seed, "root": _root(seed), "navigate": navigate or []},
+        "steps": [
+            {"id": "list", "type": "request", "method": "GET", "url": "{entry}",
+             "paginate": {"mode": "next_link", "max_pages": max_list_pages},
+             "items": {"structured": {}}, "expect": {"min_items": 1}},
+        ],
+        "output": "list"}
+    if fill:
+        ext: dict = {"structured": True}
+        if "image" in fill:
+            ext["selectors"] = [{"rules": {"image": [dict(OG_IMAGE_RULE)]}}]
+        plan["steps"].append({"id": "fill", "type": "for_each", "over": "list", "missing": list(fill), "optional": True,
+                              "max": 60, "on_failure": "skip", "request": {"method": "GET", "url": "{item.url}"},
+                              "extract": ext})
     if not navigate:
         del plan["entry"]["navigate"]
     return validate(plan)

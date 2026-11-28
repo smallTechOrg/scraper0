@@ -51,6 +51,7 @@ TEMPLATE_SAME = 0.9         # similarity at which two pages count as one templat
 TEMPLATE_LLM_BUDGET = 3     # AI calls spent on one template per crawl
 EMPTY_PAGES_TO_SKIP = 2     # pages of a template the AI must find empty before its other pages are skipped
 MAX_LISTING_CANDIDATES = 3  # listing links tried when the seed page is thin
+REPEATED_LINKS = 4          # links sharing one path shape this often on a listing look like its items
 THIN_ITEMS = 25             # an unpaged feed with fewer items than this may be a home-page widget
 
 
@@ -536,6 +537,7 @@ class Crawler:
         known = {r["path_pattern"] for r in self.store.recipes_for(domain_of(seed), spec.key)
                  if r["strategy"] == "selectors"}
         ranked, explore = [], 0
+        repeated = _repeated_patterns(links)
         for u in links:
             p = path_pattern(u)
             h = hints.get(p, {"hit": 0, "miss": 0})
@@ -548,9 +550,12 @@ class Crawler:
             elif p in known or h["hit"] > 0:
                 tier = 0
             elif opts.link_hint is not None:
-                if not opts.link_hint.search("/" + path):
+                if opts.link_hint.search("/" + path):
+                    tier = 1
+                elif p in repeated:
+                    tier = 3        # no entity word in the path, but a listing repeats this shape: likely its items
+                else:
                     continue        # spec-specific crawls only follow plausible detail links
-                tier = 1
             else:
                 tier = 2
             ranked.append((tier, -h["hit"], u))
@@ -572,6 +577,20 @@ class Crawler:
 
 
 # ------------------------------------------------------------------ finding the listing page
+
+def _repeated_patterns(links: list[str]) -> set[str]:
+    """Path shapes that many distinct links on the pages share, below at least one fixed segment
+    ("/Events_details/*", "/programmes/*"): a listing's items. One-segment shapes are left out (they are the
+    site's own pages: "/about", "/contact")."""
+    from collections import Counter
+    from urllib.parse import urlsplit
+    counts: Counter = Counter()
+    for u in set(links):
+        segs = [s for s in urlsplit(u).path.split("/") if s]
+        if len(segs) >= 2:
+            counts[path_pattern(u)] += 1
+    return {p for p, n in counts.items() if n >= REPEATED_LINKS and p.count("/") >= 2}
+
 
 def _stem(word: str) -> str:
     w = word.lower()

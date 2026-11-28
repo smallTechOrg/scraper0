@@ -51,7 +51,7 @@ fetched).
 
 | Type | What it does |
 |---|---|
-| `request` | One HTTP call (GET or POST; `query`, `headers`, and `body` as `json`, `form` or `text`). With `items` it yields records: a JSON path (`records.*._source` maps over an array), or `links` matching path patterns in HTML. |
+| `request` | One HTTP call (GET or POST; `query`, `headers`, and `body` as `json`, `form` or `text`). With `items` it yields records: a JSON path (`records.*._source` maps over an array), or `links` matching path patterns in HTML, or `structured` (every JSON-LD / microdata entity on the page, for a listing that describes its items itself). |
 | `for_each` | One request per record of an earlier step (`over`), capped by `max`. `extract` reads fields from the HTML: `structured` (JSON-LD and microdata) and `selectors` (CSS rules, per path pattern or for any page). With `optional: true`, a failed request keeps the record. With `missing: ["image"]`, only records still lacking those fields are fetched, and only those fields are taken. |
 | `lookup` | Fetches a second list and joins it in (`key` on the item → `id_key` on the other list → `value` into `field`). If it fails, only that field stays empty. |
 | `any_of` | Ordered `alternatives` (any step type). The first that succeeds wins, and the run records which one. |
@@ -191,6 +191,15 @@ Learning runs once per seed URL, with AI allowed. Everything below is generic: n
    4. Layouts of one site borrow each other's rules for fields they lack, if the rule names its element.
    5. The plan becomes: list page (`next_link` paging) → detail links matching the learned patterns →
       structured data and CSS rules.
+   - **Which links are detail pages.** A link counts when a path segment names the entity as a whole token
+     (from the entity's name and synonyms: `/programmes/x`, `/Events_details/7`, `event-page/?event_id=3`),
+     or when the listing repeats its path shape (four or more distinct links like `/shows/*`, below a fixed
+     segment). One-segment site pages (`/about`) never count. The listing's own URLs are not detail pages, even
+     when the items share their shape (`/programmes/current` → `/programmes/{slug}`).
+   - **A listing that describes its items.** When the listing's own structured data already holds most
+     (60 %) of the distinct upcoming events the learn found, the plan reads the listing only
+     (`items: {structured: {}}`). An item's own page is opened just for fields the listing lacks and the item
+     pages were seen to carry (`fill` step, `missing: ["image"]`).
 5. **Verify before keep.** Every plan runs cold, with no browser and no AI. The version's preview is that run's
    output, so a draft shows exactly what a locked refresh will produce.
 
