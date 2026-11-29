@@ -36,6 +36,7 @@ export function JobsTable({ jobs, compact = false }: { jobs: JobSummary[]; compa
         <tr>
           <Th>Job</Th>
           <Th>Status</Th>
+          <Th className="text-right">Items</Th>
           {!compact && <Th>Progress</Th>}
           <Th>Created</Th>
           {!compact && <Th>Duration</Th>}
@@ -62,6 +63,25 @@ export function JobsTable({ jobs, compact = false }: { jobs: JobSummary[]; compa
             </Td>
             <Td>
               <StatusBadge status={j.status} />
+            </Td>
+            <Td className="whitespace-nowrap text-right tabular-nums">
+              {j.items == null ? (
+                <span className="text-subtle">—</span>
+              ) : (
+                <span
+                  className={j.items === 0 ? "font-medium text-danger" : "text-fg"}
+                  title={
+                    j.stored
+                      ? `${j.stored.created} new, ${j.stored.updated} updated, ${j.stored.unchanged} unchanged`
+                      : undefined
+                  }
+                >
+                  {j.items}
+                  {j.stored && j.stored.created > 0 && (
+                    <span className="ml-1 text-xs text-success">+{j.stored.created}</span>
+                  )}
+                </span>
+              )}
             </Td>
             {!compact && (
               <Td className="max-w-[18rem] text-xs text-muted">

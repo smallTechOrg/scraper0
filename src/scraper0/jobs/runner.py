@@ -40,6 +40,20 @@ class JobInputError(ValueError):
 
 # ------------------------------------------------------------------ public view
 
+def job_items(result) -> tuple[int | None, dict | None]:
+    """How many items a job got, and (for refreshes) how many were new / updated / unchanged in the store.
+    Refresh results carry `count` + `stored`; learn results a `preview` with `count`. None when a job has none."""
+    if not isinstance(result, dict):
+        return None, None
+    if isinstance(result.get("count"), int):
+        stored = result.get("stored")
+        return result["count"], stored if isinstance(stored, dict) else None
+    preview = result.get("preview")
+    if isinstance(preview, dict) and isinstance(preview.get("count"), int):
+        return preview["count"], None
+    return None, None
+
+
 def job_public(j: Job, include_result: bool = True) -> dict:
     inp = {k: v for k, v in (j.input or {}).items() if k not in ("auth_enc",)}
     if (j.input or {}).get("auth_enc"):
@@ -50,6 +64,7 @@ def job_public(j: Job, include_result: bool = True) -> dict:
          "source_id": j.source_id, "created_at": j.created_at.isoformat() if j.created_at else None,
          "started_at": j.started_at.isoformat() if j.started_at else None,
          "finished_at": j.finished_at.isoformat() if j.finished_at else None}
+    d["items"], d["stored"] = job_items(j.result)
     if include_result:
         d["result"] = j.result
     return d

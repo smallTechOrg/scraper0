@@ -249,6 +249,10 @@ export interface Job {
   /** The site + action a site_* (or lookup connector) job ran for. */
   site_id?: string | null;
   action?: string | null;
+  /** Items the run got (refresh: items read; learn: preview count); null for jobs without items. */
+  items?: number | null;
+  /** Refreshes: what the run did to the shared store. */
+  stored?: { created: number; updated: number; unchanged: number } | null;
   created_at: ISODate;
   started_at: ISODate | null;
   finished_at: ISODate | null;

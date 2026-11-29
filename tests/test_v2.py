@@ -777,3 +777,14 @@ def test_locked_learned_version_refreshes_with_zero_ai_and_failures_keep_items(a
     a = acme.get("/v2/sites/acts-org/actions/fetch_events").json()["data"]
     assert a["consecutive_failures"] == 1
     assert [i["id"] for i in read(key, site="acts-org").json()["data"]["items"]] == [i["id"] for i in before]
+
+
+def test_job_list_reports_items_per_job(app, tenants, everest):
+    """The Jobs page shows how many items each run got, so sources that return nothing stand out."""
+    from scraper0.jobs.runner import job_items
+    read(tenants["acme_key"])
+    jobs = tenants["acme"].get("/v1/jobs").json()["data"]
+    refresh = next(j for j in jobs if j["kind"] == "site_refresh")
+    assert refresh["items"] == 4 and set(refresh["stored"]) == {"created", "updated", "unchanged"}
+    assert job_items({"preview": {"count": 3}}) == (3, None)
+    assert job_items({"output": {"tracking_id": 1}}) == (None, None) and job_items(None) == (None, None)

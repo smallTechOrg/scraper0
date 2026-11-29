@@ -105,6 +105,7 @@ export default function JobsPage() {
         >
           {(list) => (
             <>
+              <JobsSummary jobs={list} />
               <JobsTable jobs={list} />
               <div className="flex flex-col items-center gap-2 px-4 py-4">
                 {more.error && <Alert>{more.error}</Alert>}
@@ -123,3 +124,32 @@ export default function JobsPage() {
     </>
   );
 }
+
+/** Totals over the jobs shown: items fetched, new items, and runs that got nothing (a source to look at). */
+function JobsSummary({ jobs }: { jobs: JobSummary[] }) {
+  const counted = jobs.filter((j) => j.items != null);
+  if (counted.length === 0) return null;
+  const items = counted.reduce((n, j) => n + (j.items ?? 0), 0);
+  const created = counted.reduce((n, j) => n + (j.stored?.created ?? 0), 0);
+  const empty = counted.filter((j) => j.items === 0);
+  const emptySites = [...new Set(empty.map((j) => j.site_id).filter(Boolean))] as string[];
+  return (
+    <div className="flex flex-wrap items-baseline gap-x-6 gap-y-1 border-b border-border px-4 py-3 text-sm sm:px-5">
+      <span>
+        <span className="font-semibold tabular-nums">{items.toLocaleString()}</span>{" "}
+        <span className="text-muted">items fetched in {counted.length} run{counted.length === 1 ? "" : "s"}</span>
+      </span>
+      <span>
+        <span className="font-semibold tabular-nums text-success">{created.toLocaleString()}</span>{" "}
+        <span className="text-muted">new</span>
+      </span>
+      <span>
+        <span className={`font-semibold tabular-nums ${empty.length ? "text-danger" : ""}`}>{empty.length}</span>{" "}
+        <span className="text-muted">run{empty.length === 1 ? "" : "s"} got no items</span>
+        {emptySites.length > 0 && <span className="text-muted"> ({emptySites.join(", ")})</span>}
+      </span>
+      <span className="text-xs text-subtle">Over the jobs shown below</span>
+    </div>
+  );
+}
+
