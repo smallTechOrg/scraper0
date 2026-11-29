@@ -1,20 +1,17 @@
-"""Entities from JSON APIs.
+"""Mapping JSON items to entity fields (used by the plan learner and runner).
 
-Single-page apps load their data from JSON endpoints. Given the JSON responses a page fetched, find
-the array that holds the entity, map its keys to the entity's fields (name heuristics first — free;
-the LLM only when those are not enough), verify the mapping on the real items, and return rules that
-are stored as an "API recipe": next time the endpoint is fetched directly — no browser, no LLM.
-
-rules = {"api_url", "items_path", "mapping": {field: path | [paths]}, "link_template"?: str}
-A path is dotted ("location.address", "media_urls.0"); a list of paths is joined with a space
-(date + time kept in separate keys); {"first_of": [paths]} takes the first one that has a value.
+Find the arrays in a JSON response that could hold the entity, map their keys to the entity's fields (name
+heuristics first — free; the AI only when those aren't enough), measure how well a mapping works, infer link
+templates and lookups. A mapping value is a dotted path ("location.address", "media_urls.0"), a list of paths
+joined with a space (date + time in separate keys), {"first_of": [paths]} (first with a value), or
+{"template": "https://cdn/{image_path}"}.
 """
 from __future__ import annotations
 
 import json
 import re
 from typing import Callable
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import structlog
 
@@ -30,12 +27,15 @@ SAMPLE = 40
 SYNONYMS: dict[str, list[str]] = {
     "name": ["name", "title", "heading", "event_name", "label"],
     "title": ["title", "name", "heading", "job_title", "position"],
-    "start_time": ["start_time", "start", "start_date", "starts_at", "start_datetime", "date", "datetime", "event_date", "begin"],
-    "end_time": ["end_time", "end", "end_date", "ends_at", "end_datetime", "date_end", "finish"],
+    "start_time": ["start_time", "start", "start_date", "starts_at", "start_datetime", "date", "datetime", "event_date",
+                   "from_date", "event_from_date", "event_start_date", "date_from", "begin"],
+    "end_time": ["end_time", "end", "end_date", "ends_at", "end_datetime", "date_end", "to_date", "event_to_date",
+                 "event_end_date", "date_to", "finish"],
     "address": ["address", "venue", "location", "place", "locality", "city"],
     "organisation": ["organisation", "organization", "organizer", "organiser", "organizer_name", "host", "company", "ngo"],
     "company": ["company", "company_name", "employer", "organisation", "organization"],
-    "image": ["image", "image_url", "poster", "banner", "cover", "cover_image", "thumbnail", "media_urls", "images", "photo"],
+    "image": ["image", "image_url", "image_path", "poster", "poster_url", "banner", "banner_image", "cover", "cover_image",
+              "cover_url", "thumbnail", "thumbnail_url", "media_urls", "images", "photo", "img"],
     "description": ["description", "summary", "details", "about", "body", "content"],
     "price": ["price", "fee", "cost", "ticket_price", "amount"],
     "link": ["link", "url", "permalink", "web_url", "href"],
@@ -46,6 +46,14 @@ SYNONYMS: dict[str, list[str]] = {
 }
 _TIME_KEYS = {"start": ["time", "start_time", "from_time", "starttime", "time_start"],
               "end": ["end_time", "to_time", "endtime", "time_end"]}
+_TIME_WORDS = {"start": {"start", "from", "begin", "open"}, "end": {"end", "to", "finish", "close", "until"}}
+
+
+def _key_words(key: str) -> list[str]:
+    """event_start_time / eventStartTime → ["event", "start", "time"]."""
+    return [w for w in re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key).lower().split("_") if w]
+
+
 _NOT_TEXT_SUFFIX = ("_id", "_ids", "_url", "_link", "_website", "_logo", "_count", "_type", "_slug")
 _DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TIME_ONLY = re.compile(r"^\d{1,2}:\d{2}(:\d{2})?\s*([ap]\.?m\.?)?$", re.I)
@@ -137,9 +145,55 @@ def _fits(f: FieldSpec, spec: EntitySpec, values: list, base: str) -> float:
             continue
         if f.type in ("number",) and isinstance(v, bool):
             continue
+        if f.type in ("url", "image") and not _looks_like_url(v, f.type):
+            continue      # any string "coerces" to a URL; only real URLs, paths and image file names count
         if spec.coerce(f.name, v, base) not in (None, ""):
             ok += 1
     return ok / len(values)
+
+
+_URLISH = re.compile(r"^(https?:)?//\S+$|^/\S*$")
+_IMAGE_FILE = re.compile(r"\.(jpe?g|png|webp|gif|avif|svg)(\?|$)", re.I)
+_LEAF_NAME = ("name", "title", "label", "display_name", "displayname", "full_name")
+
+
+def _looks_like_url(v, ftype: str = "url") -> bool:
+    return isinstance(v, str) and bool(_URLISH.match(v.strip()) or (ftype == "image" and _IMAGE_FILE.search(v)))
+
+
+def _alias_rank(f: FieldSpec, path: str, aliases: list[str], compact: list[str], entity: str = "") -> int | None:
+    """How well a key path names a field, lower = better; None = not at all.
+    0…: the key is the field's name or a synonym ("venue", "startDate").
+    then: a top-level key containing one as a whole word ("event_link", "other_organizer_name").
+    then: an abbreviation of one, naming it ("org_name" for organisation).
+    then: a nested object or list member named like the field, read at its name ("organizer.name",
+          "eventorganizer.0.name")."""
+    seg = _seg(path)
+    n = len(aliases)
+    if "." in path and seg in _LEAF_NAME:
+        # "organizer.name" is the organiser's name, "event.title" the event's: the parent says whose it is
+        parents = [p.lower().replace("_", "") for p in path.split(".")[:-1] if not p.isdigit()]
+        if not parents or parents[-1].rstrip("s") == entity.replace("_", ""):
+            return aliases.index(seg) if seg in aliases else None      # "event.title": the entity's own
+        own = parents[-1] + seg.replace("_", "")
+        if own in compact:
+            return compact.index(own)
+        if f.type in ("text", "address") and any(len(a) >= 4 and a in parents[-1] for a in compact):
+            return n + 3
+        return None
+    if seg in aliases:
+        return aliases.index(seg)
+    if seg.replace("_", "") in compact:
+        return compact.index(seg.replace("_", ""))
+    toks = [t for t in seg.split("_") if t]
+    wordy = f.type in ("text", "address", "url", "image")
+    if wordy and "." not in path and not seg.endswith(_NOT_TEXT_SUFFIX[:2] if f.type in ("url", "image") else _NOT_TEXT_SUFFIX) \
+            and any(a in toks for a in aliases):
+        return n + 1
+    if f.type in ("text", "address") and "." not in path and len(toks) == 2 and toks[1] in _LEAF_NAME \
+            and len(toks[0]) >= 3 and any(a.startswith(toks[0]) for a in aliases):
+        return n + 2
+    return None
 
 
 def heuristic_mapping(spec: EntitySpec, items: list[dict], base: str = "") -> dict:
@@ -147,21 +201,17 @@ def heuristic_mapping(spec: EntitySpec, items: list[dict], base: str = "") -> di
     mapping: dict = {}
     for f in spec.all_fields:
         aliases = list(dict.fromkeys([f.name] + SYNONYMS.get(f.name, [])))
+        compact = [a.replace("_", "") for a in aliases]          # StartDate / startDate → startdate
         best: tuple | None = None
         ranked: list[tuple] = []
         for path, vals in samples.items():
-            seg = _seg(path)
-            if seg in aliases:
-                rank = aliases.index(seg)
-            elif f.type in ("text", "address") and "." not in path and not seg.endswith(_NOT_TEXT_SUFFIX) and \
-                    any(a in seg.split("_") for a in aliases):   # whole-word match on a top-level key
-                rank = len(aliases) + 1          # "other_organizer_name" for organisation
-            else:
+            rank = _alias_rank(f, path, aliases, compact, spec.name)
+            if rank is None:
                 continue
             fit = _fits(f, spec, vals, base)
             if fit < 0.6:
                 continue
-            key = (rank, path.count("."), -fit)
+            key = (".0." in f".{path}.", rank, path.count("."), -fit)   # a list member's field (organiser.0.name) last
             ranked.append((key, path))
             if best is None or key < best[0]:
                 best = (key, path)
@@ -169,13 +219,22 @@ def heuristic_mapping(spec: EntitySpec, items: list[dict], base: str = "") -> di
             continue
         path = best[1]
         if f.type != "datetime" and len(ranked) > 1:   # keep fallbacks: image_url, else media_urls.0
-            mapping[f.name] = {"first_of": [p for _, p in sorted(ranked)[:3]]}
+            exact = [(k, p) for k, p in ranked if k[1] < len(aliases)]     # the field's own name or a synonym
+            keep = [p for _, p in sorted(exact or ranked)[:3]]             # looser matches only when none is exact
+            mapping[f.name] = {"first_of": keep} if len(keep) > 1 else keep[0]
             continue
         if f.type == "datetime":      # date and time in separate keys → join
             vals = [v for v in samples[path] if isinstance(v, str)]
             if vals and all(_DATE_ONLY.match(v) for v in vals):
                 parent = path.rsplit(".", 1)[0] + "." if "." in path else ""
-                for tk in _TIME_KEYS["end" if "end" in f.name else "start"]:
+                last = path.rsplit(".", 1)[-1]
+                sibling = [last.replace("date", "time")] if "date" in last else []      # event_from_date → event_from_time
+                which = "end" if "end" in f.name else "start"
+                # any sibling naming a time of the same end of the event: event_start_time, startTime, time_from
+                words = _TIME_WORDS[which]
+                named = [k[len(parent):] for k in samples if k.startswith(parent) and "." not in k[len(parent):]
+                         and "time" in _key_words(k[len(parent):]) and words & set(_key_words(k[len(parent):]))]
+                for tk in sibling + _TIME_KEYS[which] + sorted(named):
                     tv = [v for v in samples.get(parent + tk, []) if isinstance(v, str)]
                     if tv and all(_TIME_ONLY.match(v.strip()) for v in tv):
                         mapping[f.name] = [path, parent + tk]
@@ -226,10 +285,29 @@ def llm_mapping(spec: EntitySpec, items: list[dict], llm: Callable[[str], str]) 
 def apply_mapping(spec: EntitySpec, item: dict, mapping: dict, base: str) -> dict:
     out = {}
     for fname, path in mapping.items():
-        if isinstance(path, dict):          # {"first_of": [...]} → first path with a value
-            path = next((p for p in path.get("first_of", []) if get_path(item, p) not in (None, "", [])), None)
-            if path is None:
+        if isinstance(path, dict) and "template" in path:     # {"template": "https://cdn/x/{image_path}"}
+            filled = _link(path["template"], item, base)
+            val = spec.coerce(fname, filled, base) if filled else None
+            if val not in (None, ""):
+                out[fname] = val
+            continue
+        if isinstance(path, dict):          # {"first_of": [...]} → first path (or template) with a value
+            chosen = None
+            for p in path.get("first_of", []):
+                if isinstance(p, dict) and "template" in p:
+                    filled = _link(p["template"], item, base)
+                    if filled:
+                        chosen = spec.coerce(fname, filled, base)
+                        break
+                elif get_path(item, p) not in (None, "", []):
+                    chosen = p
+                    break
+            if chosen is None:
                 continue
+            if not isinstance(chosen, str) or chosen not in path.get("first_of", []):
+                out[fname] = chosen
+                continue
+            path = chosen
         if isinstance(path, list):
             parts = [get_path(item, p) for p in path]
             raw = " ".join(str(p) for p in parts if p not in (None, "")) if parts and parts[0] not in (None, "") else None
@@ -262,13 +340,16 @@ def coverage(spec: EntitySpec, items: list[dict], mapping: dict, base: str) -> f
 
 def infer_link_template(items: list[dict], hrefs: list[str]) -> str | None:
     """Find how the site links to an item: an href containing one of the item's own values (id, slug…),
-    generalised to a template like '/activities?activity_id={id}'. It must hold for two different items."""
+    generalised to a template like '/activities/{slug}'. It must hold for two different items. A template
+    with the value in the URL path (a detail page) beats one with it only in the query or fragment, which
+    is usually a list page scrolled to the item ('/activities?scrollTo={id}')."""
     if not hrefs or len(items) < 2:
         return None
     href_set = set(hrefs)
     paths = [p for p, v in flatten(items[0], depth=1).items()
              if not isinstance(v, (bool, float)) and len(str(v)) >= 4 and " " not in str(v)]
     paths.sort(key=lambda p: (0 if _seg(p) in ("id", "slug", "uuid", "_id", "handle") else 1, p))
+    found: list[str] = []
     for path in paths[:12]:
         by_val = {str(get_path(it, path)): it for it in items if get_path(it, path) not in (None, "")}
         if len(by_val) < 2:
@@ -279,8 +360,18 @@ def infer_link_template(items: list[dict], hrefs: list[str]) -> str | None:
                 continue
             template = h.replace(sv, "{" + path + "}")
             if any(v != sv and template.replace("{" + path + "}", v) in href_set for v in by_val):
-                return template
-    return None
+                found.append(template)
+                break
+    return min(found, key=_template_rank) if found else None
+
+
+def _template_rank(template: str) -> tuple[int, int]:
+    return (1 if link_in_query_only(template) else 0, len(template))
+
+
+def link_in_query_only(template: str | None) -> bool:
+    """True when the item's value appears only in the query/fragment, not the path."""
+    return bool(template) and "{" not in urlsplit(template).path
 
 
 def _link(template: str | None, item: dict, page_url: str) -> str | None:
@@ -329,86 +420,56 @@ def find_lookups(spec: EntitySpec, arr: list[dict], mapping: dict, api_url: str,
     return {}
 
 
-def _lookup_tables(rules: dict, bodies: dict[str, str]) -> dict[str, dict]:
-    tables = {}
-    for fname, lk in (rules.get("lookups") or {}).items():
-        body = bodies.get(lk["api_url"])
-        if not body:
-            continue
-        try:
-            data = json.loads(body)
-        except ValueError:
-            continue
-        arr = get_path(data, lk["items_path"]) if lk.get("items_path") else data
-        if isinstance(arr, list):
-            tables[fname] = {str(o.get(lk["id"])): o.get(lk["value"]) for o in arr if isinstance(o, dict)}
-    return tables
+# ------------------------------------------------------------------ links and images carried by the items
+
+_LINK_WORDS = ("link", "url", "permalink", "href", "uri", "slug_url", "share")
 
 
-def items_from_rules(spec: EntitySpec, rules: dict, body: str, page_url: str,
-                     bodies: dict[str, str] | None = None) -> list[dict]:
-    """`bodies` = {api_url: body} for lookup endpoints (missing ones just leave that field empty)."""
-    data = json.loads(body)
-    arr = get_path(data, rules["items_path"]) if rules.get("items_path") else data
-    if not isinstance(arr, list):
-        return []
-    base = rules.get("api_url") or page_url
-    tables = _lookup_tables(rules, bodies or {})
-    out = []
-    for raw in arr:
-        if not isinstance(raw, dict):
+def item_link_field(items: list[dict], page_url: str) -> str | None:
+    """A key whose values are the items' own pages: a different same-site URL (or path) per item. Keys named like
+    a link come first. → dotted path, or None."""
+    host = (urlsplit(page_url).hostname or "").removeprefix("www.")
+    best: tuple | None = None
+    for path, vals in _samples(items).items():
+        if ".0." in f".{path}." or not all(_looks_like_url(v) for v in vals):
             continue
-        item = apply_mapping(spec, raw, rules["mapping"], base)
-        if spec.validate(item):
+        full = [str(get_path(it, path)) for it in items[:SAMPLE] if isinstance(get_path(it, path), str)]
+        if len(full) < 0.8 * min(len(items), SAMPLE) or len(set(full)) < 0.9 * len(full):
+            continue                                        # missing on many items, or shared between them
+        hosts = {(urlsplit(urljoin(page_url, v)).hostname or "").removeprefix("www.") for v in full}
+        if hosts != {host}:
             continue
-        for fname, table in tables.items():
-            if fname not in item:
-                v = spec.coerce(fname, table.get(str(raw.get(rules["lookups"][fname]["key"]))), base)
-                if v not in (None, ""):
-                    item[fname] = v
-        link = _link(rules.get("link_template"), raw, page_url)
-        if link:
-            item["link"] = link
-        out.append(item)
-    return out
+        if any(_IMAGE_FILE.search(urlsplit(v).path) for v in full[:5]):
+            continue
+        toks = _seg(path).split("_")
+        named = 0 if any(w in toks or _seg(path) == w for w in _LINK_WORDS) else 1
+        key = (named, path.count("."), path)
+        if best is None or key < best[0]:
+            best = (key, path)
+    return best[1] if best else None
 
 
-def learn_api_rules(spec: EntitySpec, json_responses: list[tuple[str, str]], page_url: str,
-                    hrefs: list[str] | None = None, llm: Callable[[str], str] | None = None) -> dict | None:
-    """Pick the JSON array that best yields this entity and return verified rules for it (or None)."""
-    best: tuple[float, dict] | None = None
-    unmapped: list[tuple[str, str, list[dict]]] = []
-    for api_url, body in json_responses:
-        try:
-            data = json.loads(body)
-        except ValueError:
-            continue
-        for path, arr in candidate_arrays(data):
-            mapping = heuristic_mapping(spec, arr, api_url)
-            cov = coverage(spec, arr, mapping, api_url)
-            if cov >= MIN_COVERAGE:
-                score = cov * min(len(arr), 200)
-                if best is None or score > best[0]:
-                    best = (score, {"api_url": api_url, "items_path": path, "mapping": mapping, "learned_by": "heuristic"})
-            else:
-                unmapped.append((api_url, path, arr))
-    if best is None and llm is not None:
-        for api_url, path, arr in sorted(unmapped, key=lambda t: -len(t[2]))[:3]:     # at most 3 LLM calls
-            mapping = llm_mapping(spec, arr, llm)
-            if mapping and coverage(spec, arr, mapping, api_url) >= MIN_COVERAGE:
-                best = (1.0, {"api_url": api_url, "items_path": path, "mapping": mapping, "learned_by": "llm"})
-                break
-    if best is None:
-        return None
-    rules = best[1]
-    body = next(b for u, b in json_responses if u == rules["api_url"])
-    data = json.loads(body)
-    arr = get_path(data, rules["items_path"]) if rules["items_path"] else data
-    dicts = [x for x in arr if isinstance(x, dict)]
-    template = infer_link_template(dicts, hrefs or [])
-    if template:
-        rules["link_template"] = template
-    lookups = find_lookups(spec, dicts, rules["mapping"], rules["api_url"], json_responses)
-    if lookups:
-        rules["lookups"] = lookups
-    return rules
+_PLACEHOLDER_NAME = re.compile(r"(^|[^a-z])(placeholder|no[-_ ]?image|noimage|no[-_ ]?photo|image[-_ ]?not[-_ ]?available|"
+                               r"default[-_ ]?(image|img|banner|thumb\w*|event|poster|cover)|dummy|blank|logo)([^a-z]|$)", re.I)
+PLACEHOLDER_SHARE = 0.6        # one image on this share of a run's items (≥ 5 items) is a stand-in, not a picture
+
+
+def placeholder_images(values: list) -> list[str]:
+    """Image URLs that are stand-ins: named like one, or the same URL on most of the items."""
+    vals = [v for v in values if isinstance(v, str) and v]
+    out = {v for v in vals if _PLACEHOLDER_NAME.search(urlsplit(v).path.rsplit("/", 1)[-1])}
+    if len(values) >= 5 and vals:
+        top = max(set(vals), key=vals.count)
+        if vals.count(top) >= PLACEHOLDER_SHARE * len(values) and vals.count(top) >= 3:
+            out.add(top)
+    return sorted(out)
+
+
+def drop_placeholder_images(items: list[dict], known: dict | None = None, field: str = "image") -> list[dict]:
+    """Treat stand-in images as no image: the ones noted in the plan while learning, and the ones this run shows."""
+    drop = set((known or {}).get(field) or []) | set(placeholder_images([i.get(field) for i in items]))
+    if drop:
+        for i in items:
+            if i.get(field) in drop:
+                i[field] = None
+    return items

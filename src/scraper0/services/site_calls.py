@@ -16,7 +16,8 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from scraper0.core.dates import IST
-from scraper0.db.models import AIVerdict, Job, SiteAction, SiteItem, WriteRecord, new_id, now
+from scraper0.core.signed_urls import expires_at, expires_at_iso
+from scraper0.db.models import AIVerdict, Item, Job, SiteAction, WriteRecord, new_id, now
 from scraper0.db.session import session_scope
 from scraper0.jobs import runner
 from scraper0.services import sites as sites_svc
@@ -31,6 +32,11 @@ DEFAULT_WRITE_TIMEOUT_S = 300
 MAX_WRITE_TIMEOUT_S = 600
 BROKEN_RETRY = timedelta(hours=1)    # a broken action re-tries its refresh at most this often
 QUEUED_TOO_LONG = timedelta(minutes=15)   # a refresh still queued after this was lost (never dispatched)
+# Stored items keep the site's image links, and signed ones (Airtable, S3…) expire within hours. A read whose
+# items' images expire within IMAGE_EXPIRY_MARGIN rescrapes first, as if the data were stale, so callers get
+# links they can still copy. MIN_IMAGE_RESCRAPE stops a loop on sites whose links outlive a scrape by less.
+IMAGE_EXPIRY_MARGIN = timedelta(minutes=10)
+MIN_IMAGE_RESCRAPE = timedelta(minutes=10)
 AI_BATCH = 8
 PROMPT_VERSION = 1
 MAX_CATEGORIES = 100
@@ -102,15 +108,45 @@ def options_hash(o: dict) -> str:
 
 # ------------------------------------------------------------------ refresh: start or join (one per site+action)
 
-def ensure_refresh(site_id: str, name: str, tenant_id: str, version: int, freshness_h: float) -> str | None:
-    """→ id of the refresh job to wait for (started now or already running), or None when the data is fresh."""
+def images_expiring(s, site_id: str, name: str, seq: int) -> bool:
+    """Does any item of the last scrape carry an image link that expires within IMAGE_EXPIRY_MARGIN?"""
+    if not seq:
+        return False
+    soon = now() + IMAGE_EXPIRY_MARGIN
+    for data in s.scalars(select(Item.data).where(Item.site_id == site_id, Item.action == name,
+                                                   Item.seen_seq == seq)):
+        exp = image_expiry(data)
+        if exp is not None and exp <= soon:
+            return True
+    return False
+
+
+def image_expiry(data: dict | None) -> datetime | None:
+    """From the stored field, or read off the link itself (items stored before the field existed)."""
+    data = data or {}
+    return _aware(_parse_iso(data.get("image_expires_at"))) or expires_at(data.get("image"))
+
+
+def _parse_iso(v) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")) if v else None
+    except ValueError:
+        return None
+
+
+def ensure_refresh(site_id: str, name: str, tenant_id: str, version: int, freshness_h: float,
+                   force: bool = False) -> str | None:
+    """→ id of the refresh job to wait for (started now or already running), or None when the data is fresh.
+    Fresh means scraped within freshness_h *and* no stored image link about to expire."""
     cutoff = now() - timedelta(hours=freshness_h)
     start = None
     with session_scope() as s:
         a = sites_svc.get_action(s, site_id, name)
         scraped = _aware(a.last_scraped_at)
         if scraped is not None and scraped >= cutoff:
-            return None
+            if scraped > now() - MIN_IMAGE_RESCRAPE or not images_expiring(s, site_id, name, a.scrape_seq or 0):
+                return None
+            log.info("rescrape_for_expiring_images", site_id=site_id, action=name)
         if a.refresh_job_id:
             j = s.get(Job, a.refresh_job_id)
             if j is not None and j.status == "queued" and _aware(j.created_at) < now() - QUEUED_TOO_LONG:
@@ -119,7 +155,8 @@ def ensure_refresh(site_id: str, name: str, tenant_id: str, version: int, freshn
                 return j.id                                     # join the running refresh
             s.execute(update(SiteAction).where(SiteAction.id == a.id, SiteAction.refresh_job_id == a.refresh_job_id)
                       .values(refresh_job_id=None))             # left over by a crashed worker
-        if a.status == "broken" and a.last_failure_at and _aware(a.last_failure_at) > now() - BROKEN_RETRY:
+        if (not force and a.status == "broken" and a.last_failure_at
+                and _aware(a.last_failure_at) > now() - BROKEN_RETRY):
             return None
         jid = new_id()
         claimed = s.execute(update(SiteAction).where(SiteAction.id == a.id, SiteAction.refresh_job_id.is_(None))
@@ -143,6 +180,18 @@ def ensure_refresh(site_id: str, name: str, tenant_id: str, version: int, freshn
                                                SiteAction.refresh_job_id == start).values(refresh_job_id=None))
         return None
     return start
+
+
+def refresh_now(tenant_id: str, site_id: str, name: str, force: bool = True) -> str | None:
+    """Refresh a locked list action now, ignoring freshness (dashboard "Refresh now", scheduled sources).
+    Joins a refresh that is already running. `force=False` (schedules) keeps a broken action's hourly retry
+    limit. → the job id, or None when nothing was started."""
+    with session_scope() as s:
+        a, v = sites_svc.get_locked(s, site_id, name)
+        if a.mode != "list":
+            raise SiteError(422, "invalid_input", f"{name} is a {a.mode} action; only list actions refresh")
+        version = v.version
+    return ensure_refresh(site_id, name, tenant_id, version, 0, force=force)
 
 
 def wait_job(job_id: str, timeout_s: float) -> str | None:
@@ -309,8 +358,8 @@ def read_list(tenant_id: str, site_id: str, name: str, body: dict) -> dict:
         seq, health, scraped_at = a.scrape_seq or 0, "broken" if a.status == "broken" else "ok", _iso(a.last_scraped_at)
         rows = [] if seq == 0 else [
             {"id": i.id, "updated_at": _iso(i.updated_at), "content_hash": i.content_hash, "data": dict(i.data)}
-            for i in s.scalars(select(SiteItem).where(SiteItem.site_id == site_id, SiteItem.action == name,
-                                                      SiteItem.seen_seq == seq))]
+            for i in s.scalars(select(Item).where(Item.site_id == site_id, Item.action == name,
+                                                  Item.seen_seq == seq))]
     rows = [r for r in rows if _starts_on_or_after(r["data"], o["from"])
             and (o["include_online"] or not r["data"].get("is_online"))]
     rows.sort(key=lambda r: (r["data"].get("start_time") or "9999", r["data"].get("name") or "", r["id"]))
@@ -319,7 +368,10 @@ def read_list(tenant_id: str, site_id: str, name: str, body: dict) -> dict:
     for r in rows:
         sel, cat = verdicts.get(r["id"], (True, None))
         if sel:
-            items.append({"id": r["id"], "updated_at": r["updated_at"], "data": {**r["data"], "category": cat}})
+            data = {**r["data"], "category": cat}
+            if "image_expires_at" not in data:
+                data["image_expires_at"] = expires_at_iso(data.get("image"))
+            items.append({"id": r["id"], "updated_at": r["updated_at"], "data": data})
     out = {"site_id": site_id, "action": name, "version": version, "items": items, "complete": complete,
            "scraped_at": scraped_at, "refresh_job_id": job_id, "health": health}
     if ai_error:
@@ -328,6 +380,15 @@ def read_list(tenant_id: str, site_id: str, name: str, body: dict) -> dict:
 
 
 # ------------------------------------------------------------------ read: lookup (input → output)
+
+def _check_plan_input(plan: dict, inp: dict, auth: dict | None) -> None:
+    from scraper0.core import action_plans
+    from scraper0.core.plans import PlanError
+    try:
+        action_plans.check_inputs(plan, inp, auth)
+    except PlanError as e:
+        raise SiteError(422, "invalid_input", str(e)) from None
+
 
 def read_lookup(tenant_id: str, site_id: str, name: str, body: dict) -> tuple[int, dict]:
     timeout = _num(body.get("timeout_s"), "timeout_s", DEFAULT_READ_TIMEOUT_S, 0, MAX_READ_TIMEOUT_S)
@@ -341,10 +402,17 @@ def read_lookup(tenant_id: str, site_id: str, name: str, body: dict) -> tuple[in
         if a.mode != "lookup":
             raise SiteError(422, "invalid_input", f"{name} is not a lookup action")
         version, conn, conn_action = v.version, a.connector, a.connector_action
-    job = {"connector": conn, "action": conn_action, "data": inp, "site_id": site_id, "site_action": name}
+        plan = (v.implementation_snapshot or {}).get("plan") if a.implementation == "plan" else None
+    if plan is not None:                   # an action plan: checked before anything touches the site
+        _check_plan_input(plan, inp, auth)
+        job = {"site_id": site_id, "action": name, "version": version, "data": inp}
+        kind = "site_lookup"
+    else:
+        job = {"connector": conn, "action": conn_action, "data": inp, "site_id": site_id, "site_action": name}
+        kind = "connector"
     if auth:
         job["auth"] = auth
-    job_id = runner.submit(tenant_id, "connector", job)
+    job_id = runner.submit(tenant_id, kind, job)
     runner.dispatch(job_id)
     st = wait_job(job_id, timeout)
     if st is None:
@@ -415,7 +483,10 @@ def write(tenant_id: str, site_id: str, name: str, body: dict, idem_key: str | N
         a, v = sites_svc.get_locked(s, site_id, name)
         if a.kind != "write":
             raise SiteError(422, "invalid_input", f"{name} is a read action: POST …/{name}/read")
-        conn, conn_action = a.connector, a.connector_action
+        conn, conn_action, version = a.connector, a.connector_action, v.version
+        plan = (v.implementation_snapshot or {}).get("plan") if a.implementation == "plan" else None
+    if plan is not None:
+        _check_plan_input(plan, inp, auth)
     key = idem_key or default_key(tenant_id, site_id, name, inp)
     job_id = record_id = replay = None
     for attempt in range(2):
@@ -433,7 +504,7 @@ def write(tenant_id: str, site_id: str, name: str, body: dict, idem_key: str | N
                     s.add(rec)
                     s.flush()
                 job = {"site_id": site_id, "site_action": name, "connector": conn, "connector_action": conn_action,
-                       "data": inp, "write_record_id": rec.id, "idempotency_key": key}
+                       "version": version, "data": inp, "write_record_id": rec.id, "idempotency_key": key}
                 if auth:
                     job["auth"] = auth
                 j = runner.add_job(s, tenant_id, "site_write", job)

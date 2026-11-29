@@ -7,24 +7,27 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlsplit
 
 import structlog
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from scraper0.core.dates import IST
+from scraper0.core.signed_urls import expires_at_iso
 from scraper0.core.entities import EVENT_SPEC
-from scraper0.db.models import ActionVersion, SiteAction, SiteItem, WriteRecord, now
+from scraper0.db.models import ActionVersion, SiteAction, WriteRecord, now
 from scraper0.db.session import session_scope
 from scraper0.services import sites as sites_svc
+from scraper0.services import items as items_svc
 from scraper0.services.items import batch_keys
 
 log = structlog.get_logger(__name__)
 
 EVENT_FIELDS = ("name", "start_time", "end_time", "address", "link", "organisation", "image", "description",
                 "latitude", "longitude", "is_online", "price", "source_url")
-_HASH_EXCLUDE = {"image"}        # CDN/signed image URLs change on every scrape without the event changing
+# CDN/signed image URLs change on every scrape without the event changing. scraper0 stores image *links* only;
+# copying the image is the caller's job, and image_expires_at says how soon (core/signed_urls.py).
+_HASH_EXCLUDE = {"image", "image_expires_at"}
 KEEP_PAST_DAYS = 1               # the store keeps items from yesterday (IST) on; older ones are not stored
 
 
@@ -37,6 +40,7 @@ class ScrapeFailed(Exception):
 def event_data(d: dict) -> dict:
     """Engine/connector event dict → EventData (without `category`, which is per tenant)."""
     out = {k: d.get(k) for k in EVENT_FIELDS}
+    out["image_expires_at"] = expires_at_iso(out["image"])
     out["is_online"] = bool(out["is_online"])
     out["source_url"] = out["source_url"] or out["link"]
     for k in ("latitude", "longitude"):
@@ -94,10 +98,6 @@ def _fetcher():
     return execute._fetcher()
 
 
-def _api_key(seed: str) -> str:
-    return "api:" + (urlsplit(seed).path.rstrip("/") or "/")
-
-
 def run_code(connector: str, connector_action: str, tenant_id: str, rep, ai, data: dict | None = None,
              auth: dict | None = None) -> dict:
     from scraper0.connectors.base import ConnectorContext, ConnectorError, get
@@ -116,96 +116,170 @@ def run_code(connector: str, connector_action: str, tenant_id: str, rep, ai, dat
         raise ScrapeFailed(f"AI unavailable: {e}") from e
 
 
-def crawl_learned(seeds: list[str], portal: str, rep, ai) -> tuple[list[dict], dict]:
-    """Engine over the seed URLs with learning on and the shared recipe store → (events, merged by_method)."""
-    from scraper0.core.store import default_store
-    from scraper0.events.engine import Engine, Options
-    eng = Engine(_fetcher(), llm=ai.text_fn("extract"), filter_llm=ai.text_fn("filter"), store=default_store())
-    res = eng.run(seeds, Options(portal=portal, include_past=True, include_online=True, learn=True,
-                                 use_llm_extraction=True, progress=rep, cancelled=rep.cancelled))
-    errors = res["stats"].get("errors") or []
-    if errors and len(errors) == len(seeds):
-        raise ScrapeFailed("; ".join(f"{e['source']}: {e['error']}" for e in errors)[:500])
-    by_method: dict = {}
-    for c in eng.last_crawl_stats:
-        for k, n in (c.get("by_method") or {}).items():
-            by_method[k] = by_method.get(k, 0) + n
-    return trim_old(res["events"]), by_method
+def _structured(portal: str):
+    """JSON-LD / microdata reader handed to plan runs (no AI)."""
+    from scraper0.events.engine import event_to_item
+    from scraper0.events.extractors import extract_all
+
+    def read(html: str, url: str) -> list[dict]:
+        return [event_to_item(e) for e in extract_all(html, url, portal, "text/html", heuristic=False)]
+    return read
 
 
-def snapshot_for(seeds: list[str], by_method: dict) -> dict:
-    """The recipes this learn used, frozen into the version."""
-    from scraper0.core.recipes import domain_of
-    from scraper0.core.store import default_store
-    recipes = []
-    for domain in dict.fromkeys(domain_of(u) for u in seeds):
-        recipes += [r for r in default_store().recipes_for(domain, EVENT_SPEC.key) if r["status"] == "active"]
-    keys = {(domain_of(u), _api_key(u)) for u in seeds}
-    api = [r for r in recipes if r["strategy"] == "json_api" and (r["domain"], r["path_pattern"]) in keys]
-    sel = [r for r in recipes if r["strategy"] == "selectors"]
-    if api and (by_method.get("api") or by_method.get("api_recipe")):
-        strategy, used = "json_api", api
-    elif sel:
-        strategy, used = "selectors", sel
-    else:
-        strategy, used = "structured", []
-    return {"implementation": "learned", "strategy": strategy, "entity": EVENT_SPEC.name, "seed_urls": list(seeds),
-            "by_method": by_method,
-            "recipes": [{"recipe_id": r["id"], "domain": r["domain"], "path_pattern": r["path_pattern"],
-                         "strategy": r["strategy"], "rules": r["rules"], "sample_url": r["sample_url"],
-                         "spec_version": r["spec_version"]} for r in used]}
+def _is_listing_url(url: str, entry: str) -> bool:
+    """The listing page itself, or one of its next pages ("?page=2")."""
+    u, e = url.split("#")[0].rstrip("/"), entry.split("#")[0].rstrip("/")
+    return u == e or u.startswith(e + "?") or (u.split("?")[0] == e.split("?")[0] and "?" in u)
 
 
-def run_json_api_snapshot(snapshot: dict, seeds: list[str], portal: str, rep) -> list[dict]:
-    """A locked json_api version runs from its frozen rules: call the API directly (no browser, no AI)."""
-    from scraper0.core import json_extract
-    from scraper0.core.recipes import domain_of
-    fetcher = _fetcher()
-    raw: list[dict] = []
-    used = 0
-    for seed in seeds:
-        r = next((r for r in snapshot.get("recipes") or [] if r["strategy"] == "json_api"
-                  and r["domain"] == domain_of(seed) and r["path_pattern"] == _api_key(seed)), None)
-        if r is None:
+LIST_STRUCTURED_SHARE = 0.6   # the listing's structured data must hold this share of what the learn found
+
+
+FILL_FIELDS = ("image", "address")
+
+
+def _structured_list(fetcher, url: str, portal: str) -> list[dict]:
+    """The complete entities (name + start time) the page itself carries in structured data, read without a
+    browser or AI."""
+    res = fetcher.request("GET", url) if hasattr(fetcher, "request") else None
+    if res is None or getattr(res, "status", 200) != 200:
+        return []
+    try:
+        ents = _structured(portal)(res.text, url)
+    except Exception:  # noqa: BLE001
+        return []
+    return [e for e in ents if e.get("name") and e.get("start_time")]
+
+
+def _ident(e: dict) -> tuple:
+    return (" ".join(str(e.get("name") or "").lower().split()), str(e.get("start_time") or "")[:16])
+
+
+def _covers(listed: list[dict], events: list[dict]) -> bool:
+    """Does the listing's structured data describe (most of) the distinct events the learn found? Duplicates —
+    the same events read again from other pages that carry them — count once."""
+    # a listing shows what's coming up; the learn also reads past events off older pages, which don't count
+    since = (datetime.now(timezone.utc) - timedelta(days=KEEP_PAST_DAYS)).strftime("%Y-%m-%dT%H:%M")
+    found = {_ident(e) for e in events if e.get("name") and str(e.get("start_time") or "")[:16] >= since}
+    mine = {_ident(e) for e in listed}
+    return bool(mine) and len(found & mine) >= LIST_STRUCTURED_SHARE * max(1, len(found))
+
+
+def _fillable(fetcher, listed: list[dict], portal: str) -> list[str]:
+    """Fields many listed items lack that their own pages were seen to carry (two sampled pages)."""
+    from bs4 import BeautifulSoup
+    out = []
+    for f in FILL_FIELDS:
+        lacking = [e for e in listed if not e.get(f) and e.get("link")]
+        if len(lacking) < max(2, 0.2 * len(listed)):
             continue
-        used += 1
-        rules = r["rules"]
-        got = fetcher.get(rules["api_url"])
-        if not got:
-            raise ScrapeFailed(f"API {rules['api_url']} did not respond")
-        bodies = {rules["api_url"]: got[0]}
-        for lk in (rules.get("lookups") or {}).values():
-            if lk["api_url"] not in bodies:
-                g = fetcher.get(lk["api_url"])
-                if g:
-                    bodies[lk["api_url"]] = g[0]
+        seen = 0
+        for e in lacking[:3]:
+            res = fetcher.request("GET", e["link"]) if hasattr(fetcher, "request") else None
+            if res is None or res.status != 200:
+                continue
+            try:
+                got = _structured(portal)(res.text, e["link"])
+            except Exception:  # noqa: BLE001
+                got = []
+            value = got[0].get(f) if got else None
+            if not value and f == "image":
+                og = BeautifulSoup(res.text, "html.parser").select_one('meta[property="og:image"][content]')
+                value = og["content"].strip() if og is not None else None
+            seen += bool(value)
+        if seen >= 2:
+            out.append(f)
+    return out
+
+
+def learn_plans(seeds: list[str], portal: str, rep, ai) -> dict:
+    """Learn the site from its seed URLs (AI allowed) → the version's implementation snapshot:
+    {"implementation": "learned", "plans": [{"seed", "plan"}], "learn": {...}}. Each seed yields one plan:
+    the API plan when the page loads its data from one, else list page → detail pages with the layout rules
+    worked out during this learn. Every plan is then run cold (no browser, no AI) and must produce items."""
+    from scraper0.core import plans
+    from scraper0.core.recipes import domain_of, path_pattern, share_rules
+    from scraper0.events.engine import Engine, Options
+    fetcher = _fetcher()
+    eng = Engine(fetcher, llm=ai.text_fn("extract"), filter_llm=ai.text_fn("filter"))
+    out, notes, by_method = [], [], {}
+    for seed in seeds:
+        eng.last_crawl_stats = []
+        events = eng.run([seed], Options(portal=portal, include_past=True, include_online=True, learn=True,
+                                         use_llm_extraction=True, progress=rep, cancelled=rep.cancelled))["events"]
+        stats = eng.last_crawl_stats[0] if eng.last_crawl_stats else {}
+        for k, n in (stats.get("by_method") or {}).items():
+            by_method[k] = by_method.get(k, 0) + n
+        notes += stats.get("notes") or []
+        plan = stats.get("plan")
+        entry = stats.get("entry") or seed      # the listing page the learner settled on (the seed, unless thin)
+        if entry != seed:
+            notes.append(f"{seed}: the fuller listing is {entry}")
+        listed = _structured_list(fetcher, entry, portal) if plan is None else []
+        if plan is None and listed and _covers(listed, events):
+            # the listing itself describes (nearly) every item in structured data: read it, and open an item's
+            # own page only for fields the listing lacks and the item pages are seen to have
+            plan = plans.from_list_structured(entry, navigate=plans.learn_navigate(fetcher, entry),
+                                              fill=_fillable(fetcher, listed, portal))
+        if plan is None:
+            # detail-page patterns: where the events were read, other than the listing itself (and its next
+            # pages). The listing's own URLs are left out, not its pattern: "/programmes/current" lists pages
+            # that share its shape ("/programmes/{slug}").
+            pats = sorted({path_pattern(u) for e in events
+                           if (u := e.get("source_url") or e.get("link")) and domain_of(u) == domain_of(seed)
+                           and not _is_listing_url(u, entry)})
+            if not pats:
+                notes.append(f"{seed}: no detail pages with items were found")
+                continue
+            layouts = share_rules([r for r in eng.store.recipes_for(domain_of(seed), EVENT_SPEC.key)
+                                   if r["strategy"] == "selectors"])
+            plan = plans.from_selectors(layouts, entry, patterns=pats,
+                                        navigate=plans.learn_navigate(fetcher, entry))
+        elif entry != seed and "entry" not in plan:
+            # an API plan calls the API directly; the entry records where a person finds this list on the site
+            plan["entry"] = {"direct": entry, "root": plans._root(entry)}
+            nav = plans.learn_navigate(fetcher, entry)
+            if nav:
+                plan["entry"]["navigate"] = nav
+        out.append({"seed": seed, "plan": plan})
+    if not out:
+        raise ScrapeFailed("nothing could be learned: " + ("; ".join(notes)[:400] or "no items found"))
+    return {"implementation": "learned", "entity": EVENT_SPEC.name, "seed_urls": list(seeds), "plans": out,
+            "learn": {"by_method": by_method, "ai_calls": ai.calls, "notes": notes}}
+
+
+def run_plans(snapshot: dict, portal: str, rep, ai) -> tuple[list[dict], list[dict]]:
+    """Run a learned version's plans → (normalised events, per-plan run stats). No browser; AI only in plan steps
+    that declare it."""
+    from scraper0.core import plans
+    fetcher = _fetcher()
+    raw, runs = [], []
+    for entry in snapshot.get("plans") or []:
         try:
-            items = json_extract.items_from_rules(EVENT_SPEC, rules, got[0], seed, bodies)
-        except (ValueError, KeyError, TypeError) as e:
-            raise ScrapeFailed(f"API {rules['api_url']} returned unexpected data: {e}") from e
+            items, st = plans.run_plan(entry["plan"], fetcher, EVENT_SPEC, entry["seed"], structured=_structured(portal),
+                                       progress=rep, ai=ai)
+        except plans.PlanError as e:
+            raise ScrapeFailed(f"{entry['seed']}: {e}") from e
         for it in items:
-            it["_meta"] = {"url": it.get("link") or seed, "extraction": "api", "confidence": EVENT_SPEC.score(it)}
+            it.setdefault("_meta", {"url": it.get("link") or entry["seed"], "extraction": "plan"})
         raw += items
-        rep(f"{seed} → {len(items)} item(s) from its API", {"pages": used})
-    if not used:
-        raise ScrapeFailed("the locked version has no API recipe for its seed URLs")
-    return normalise(raw, portal)
+        runs.append({"seed": entry["seed"], **st.as_dict()})
+        rep(f"{entry['seed']} → {len(items)} item(s)", {"pages": st.pages})
+    if not snapshot.get("plans"):
+        raise ScrapeFailed("this version has no plan: run repair to learn one")
+    return normalise(raw, portal), runs
 
 
-def scrape_version(action: dict, snapshot: dict, tenant_id: str, rep, ai) -> list[dict]:
-    """Run one version of a list action → normalised event dicts."""
+def scrape_version(action: dict, snapshot: dict, tenant_id: str, rep, ai) -> tuple[list[dict], list[dict]]:
+    """Run one version of a list action → (normalised event dicts, run stats)."""
     portal = action["site_id"].upper()
     if action["implementation"] == "code":
         out = run_code(action["connector"], action["connector_action"], tenant_id, rep, ai, data={})
         events = out.get("events") if isinstance(out, dict) else None
         if not isinstance(events, list):
             raise ScrapeFailed("connector returned no events list")
-        return normalise(events, events[0].get("portal") or portal if events else portal)
-    seeds = snapshot.get("seed_urls") or action["seed_urls"]
-    if snapshot.get("strategy") == "json_api":
-        return run_json_api_snapshot(snapshot, seeds, portal, rep)
-    # selectors / structured data: crawl with the shared recipe store (see NOTES: not frozen to the snapshot)
-    return crawl_learned(seeds, portal, rep, ai)[0]
+        return normalise(events, events[0].get("portal") or portal if events else portal), []
+    return run_plans(snapshot, portal, rep, ai)
 
 
 # ------------------------------------------------------------------ job entry
@@ -215,6 +289,8 @@ def run(job_id: str, tenant_id: str, kind: str, inp: dict, rep, ai) -> dict:
         return learn(job_id, tenant_id, inp, rep, ai)
     if kind == "site_refresh":
         return refresh(job_id, tenant_id, inp, rep, ai)
+    if kind == "site_lookup":
+        return lookup(job_id, tenant_id, inp, rep, ai)
     return write(job_id, tenant_id, inp, rep, ai)
 
 
@@ -238,10 +314,13 @@ def learn(job_id: str, tenant_id: str, inp: dict, rep, ai) -> dict:
     try:
         if a["implementation"] == "code":
             snapshot = {"implementation": "code", "connector": a["connector"], "action": a["connector_action"]}
-            events = scrape_version(a, snapshot, tenant_id, rep, ai)
         else:
-            events, by_method = crawl_learned(a["seed_urls"], a["site_id"].upper(), rep, ai)
-            snapshot = snapshot_for(a["seed_urls"], by_method)
+            snapshot = learn_plans(a["seed_urls"], a["site_id"].upper(), rep, ai)
+        events, runs = scrape_version(a, snapshot, tenant_id, rep, ai)     # the preview is what refreshes will do
+        if a["implementation"] != "code" and not events:
+            raise ScrapeFailed("the learned plan produced no items when run without AI")
+        if runs:
+            snapshot["check_run"] = runs
         preview = _preview(events)
     except Exception as e:
         msg = str(e)[:500] or type(e).__name__
@@ -272,7 +351,7 @@ def refresh(job_id: str, tenant_id: str, inp: dict, rep, ai) -> dict:
             version, snapshot = v.version, dict(v.implementation_snapshot or {})
         a = _action_dict(site_id, name)
         try:
-            events = scrape_version(a, snapshot, tenant_id, rep, ai)
+            events, runs = scrape_version(a, snapshot, tenant_id, rep, ai)
         except Exception as e:
             record_failure(site_id, name, str(e)[:500] or type(e).__name__)
             if isinstance(e, ScrapeFailed):
@@ -282,7 +361,10 @@ def refresh(job_id: str, tenant_id: str, inp: dict, rep, ai) -> dict:
         if stored is None:
             raise JobFailed("0 valid items (the last run had some)")
         rep(f"{len(events)} item(s) stored", {"items": len(events)}, force=True)
-        return {"site_id": site_id, "action": name, "version": version, "count": len(events), "stored": stored}
+        out = {"site_id": site_id, "action": name, "version": version, "count": len(events), "stored": stored}
+        if runs:
+            out["plan_runs"] = runs
+        return out
     finally:
         with session_scope() as s:
             s.execute(update(SiteAction).where(SiteAction.site_id == site_id, SiteAction.name == name,
@@ -321,36 +403,81 @@ def store_items(site_id: str, name: str, version: int, job_id: str, events: list
 
 
 def _store(site_id, name, version, job_id, payload) -> dict:
-    counts = {"created": 0, "updated": 0, "unchanged": 0}
     with session_scope() as s:
         a = sites_svc.get_action(s, site_id, name)
         seq = (a.scrape_seq or 0) + 1
-        ids = [i for _, i, _, _ in payload]
-        existing = {}
-        for chunk in range(0, len(ids), 500):
-            existing.update({r.id: r for r in s.scalars(select(SiteItem).where(SiteItem.id.in_(ids[chunk:chunk + 500])))})
+        counts = items_svc.upsert_rows(s, payload, entity_key=EVENT_SPEC.key, site_id=site_id, action=name,
+                                       job_id=job_id, seq=seq)
         t = now()
-        for key, iid, h, data in payload:
-            it = existing.get(iid)
-            if it is None:
-                s.add(SiteItem(id=iid, site_id=site_id, action=name, item_key=key, data=data, content_hash=h,
-                               first_seen_at=t, last_seen_at=t, updated_at=t, seen_seq=seq, version=version,
-                               job_id=job_id))
-                counts["created"] += 1
-            else:
-                if it.content_hash != h:
-                    it.content_hash, it.updated_at = h, t
-                    counts["updated"] += 1
-                else:
-                    counts["unchanged"] += 1
-                if it.data != data:
-                    it.data = data
-                it.last_seen_at, it.seen_seq, it.version, it.job_id = t, seq, version, job_id
         a.scrape_seq, a.last_scraped_at, a.last_success_at = seq, t, t
         a.last_item_count, a.consecutive_failures, a.last_error = len(payload), 0, None
         if a.status == "broken":
             a.status = "locked"
     return counts
+
+
+# ------------------------------------------------------------------ action plans (lookups and writes as data)
+
+def _action_renderer():
+    """The browser action plans run in (tests swap this for one that may reach their local fake site)."""
+    from scraper0.core.render import shared_renderer
+    return shared_renderer()
+
+
+def _version_snapshot(site_id: str, name: str, version: int | None) -> dict:
+    with session_scope() as s:
+        a = sites_svc.get_action(s, site_id, name)
+        v = s.scalar(select(ActionVersion).where(ActionVersion.action_id == a.id,
+                                                 ActionVersion.version == (version or a.locked_version)))
+        if v is None:
+            raise ScrapeFailed(f"action {name!r} has no version {version}")
+        return dict(v.implementation_snapshot or {})
+
+
+def run_action(site_id: str, plan: dict, tenant_id: str, data: dict, auth: dict | None, rep, ai, on_commit=None,
+               timeout_s: float = 420) -> tuple[dict, dict]:
+    """Run one action plan as this tenant → (output, run stats). The tenant's session for the site is reused and
+    saved through the encrypted per-tenant state store. Raises action_plans.ActionError."""
+    from scraper0.core import action_plans
+    from scraper0.services.connector_state import DBStateStore
+    state = DBStateStore(tenant_id, f"site:{site_id}"[:64])
+    return action_plans.run_action_plan(plan, _action_renderer(), data, auth, ai=ai, state=state, progress=rep,
+                                        on_commit=on_commit, timeout_s=timeout_s)
+
+
+def lookup(job_id: str, tenant_id: str, inp: dict, rep, ai) -> dict:
+    """A plan lookup (e.g. complaint status): input → output."""
+    from scraper0.core.plans import PlanError
+    from scraper0.jobs.execute import JobFailed
+    from scraper0.jobs.runner import decrypt_auth
+    snapshot = _version_snapshot(inp["site_id"], inp["action"], inp.get("version"))
+    try:
+        out, stats = run_action(inp["site_id"], snapshot["plan"], tenant_id, inp.get("data") or {}, decrypt_auth(inp),
+                                rep, ai, timeout_s=150)
+    except PlanError as e:
+        raise JobFailed(str(e)[:500]) from e
+    return {"data": out, "plan_run": stats}
+
+
+def verify_write(site_id: str, spec: dict, output: dict, tenant_id: str, rep, ai) -> dict:
+    """After a write succeeded: confirm it with another action of the same site (a lookup of what was just
+    created). → {"verified": bool, "action", "output" | "error"}; never raises — the write already happened."""
+    from scraper0.core.plans import render
+    try:
+        data = render(spec.get("input") or {}, {"output": output})
+        with session_scope() as s:
+            a, v = sites_svc.get_locked(s, site_id, spec["action"])
+            if a.mode != "lookup":
+                raise ScrapeFailed(f"{spec['action']} is not a lookup action")
+            impl, conn, conn_action = a.implementation, a.connector, a.connector_action
+            snapshot = dict(v.implementation_snapshot or {})
+        if impl == "plan":
+            got, _ = run_action(site_id, snapshot["plan"], tenant_id, data, None, rep, ai, timeout_s=150)
+        else:
+            got = run_code(conn, conn_action, tenant_id, rep, ai, data=data)
+        return {"verified": True, "action": spec["action"], "output": got}
+    except Exception as e:  # noqa: BLE001
+        return {"verified": False, "action": spec["action"], "error": str(e)[:300] or type(e).__name__}
 
 
 # ------------------------------------------------------------------ writes
@@ -375,12 +502,36 @@ def write(job_id: str, tenant_id: str, inp: dict, rep, ai) -> dict:
                           .values(submit_started=True, updated_at=now()))
         rep(message, data, **kw)
 
+    def on_commit():
+        """A plan's commit step is about to run: persist it first, so a crash from here on is outcome_unknown."""
+        started["v"] = True
+        with session_scope() as s:
+            s.execute(update(WriteRecord).where(WriteRecord.id == record_id, WriteRecord.job_id == job_id)
+                      .values(submit_started=True, updated_at=now()))
+
+    stats = verify = None
     try:
-        out = run_code(inp["connector"], inp["connector_action"], tenant_id, progress, ai, data=inp.get("data") or {},
-                       auth=decrypt_auth(inp))
+        if inp.get("connector"):
+            out = run_code(inp["connector"], inp["connector_action"], tenant_id, progress, ai,
+                           data=inp.get("data") or {}, auth=decrypt_auth(inp))
+        else:
+            snapshot = _version_snapshot(inp["site_id"], inp["site_action"], inp.get("version"))
+            out, stats = run_action(inp["site_id"], snapshot["plan"], tenant_id, inp.get("data") or {},
+                                    decrypt_auth(inp), rep, ai, on_commit=on_commit)
+            verify = snapshot["plan"].get("verify")
     except Exception as e:
         msg = str(e)[:500] or type(e).__name__
-        finalize_write(record_id, job_id, "outcome_unknown" if started["v"] else "failed", error=msg)
+        committed = started["v"] or bool(getattr(e, "committed", False))
+        finalize_write(record_id, job_id, "outcome_unknown" if committed else "failed", error=msg)
+        if getattr(e, "stats", None):
+            log.info("write_plan_failed", site_id=inp.get("site_id"), action=inp.get("site_action"), run=e.stats)
         raise JobFailed(msg) from e
-    finalize_write(record_id, job_id, "succeeded", output=out)
-    return {"data": out, "write": {"status": "succeeded", "submit_started": started["v"]}}
+    finalize_write(record_id, job_id, "succeeded", output=out)        # recorded before verifying: it happened
+    result = {"data": out, "write": {"status": "succeeded", "submit_started": started["v"]}}
+    if stats is not None:
+        result["plan_run"] = stats
+    if verify:
+        rep("Verifying", {"action": verify["action"]})
+        result["write"]["verify"] = verify_write(inp["site_id"], verify, out, tenant_id, rep, ai)
+        result["write"]["verified"] = result["write"]["verify"]["verified"]
+    return result

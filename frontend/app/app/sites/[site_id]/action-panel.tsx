@@ -2,7 +2,8 @@
 
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { useConfirm } from "@/components/confirm";
-import { ItemsTable } from "@/components/items-table";
+import { ItemsTable, StoredItemsTable } from "@/components/items-table";
+import { hasRecipe, RecipeView } from "@/components/recipe-view";
 import { useSession } from "@/components/session";
 import {
   ActionStatusBadge,
@@ -27,6 +28,7 @@ import {
   Field,
   Input,
   LoadingState,
+  Select,
   Stat,
   StatusBadge,
   Table,
@@ -40,6 +42,7 @@ import {
   type Action,
   type ActionContract,
   type ActionVersion,
+  type ItemSort,
   type Job,
   type ReadResult,
   type Site,
@@ -91,6 +94,77 @@ function jobItems(job: Job): Array<Record<string, unknown>> | null {
 // ---------------------------------------------------------------------------
 // Live learn / repair progress
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Refresh now: run the locked version against the live site, with live progress
+// ---------------------------------------------------------------------------
+
+function RefreshProgress({ jobId, onFinished, onDismiss }: { jobId: string; onFinished: (job: Job) => void; onDismiss: () => void }) {
+  const { job, error, logs, mode } = useLiveJob(jobId);
+  const done = useRef(false);
+  const onFinishedRef = useRef(onFinished);
+  useEffect(() => {
+    onFinishedRef.current = onFinished;
+  });
+  useEffect(() => {
+    if (job && isTerminal(job) && !done.current) {
+      done.current = true;
+      onFinishedRef.current(job);
+    }
+  }, [job]);
+
+  const p = job?.progress ?? {};
+  const finished = job && isTerminal(job);
+  const stored = (job?.result as { stored?: { created: number; updated: number; unchanged: number } } | null)?.stored;
+  const err = job ? jobErrorText(job.error) : null;
+  return (
+    <Card>
+      <CardHeader
+        title={
+          <span className="flex flex-wrap items-center gap-2">
+            Refresh {job && <StatusBadge status={job.status} />}
+          </span>
+        }
+        description={
+          <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <LiveIndicator mode={mode} />
+            <JobLink id={jobId}>Job details</JobLink>
+          </span>
+        }
+        actions={
+          finished ? (
+            <Button size="sm" onClick={onDismiss}>
+              Dismiss
+            </Button>
+          ) : undefined
+        }
+      />
+      <div className="space-y-3 px-4 py-4 sm:px-5">
+        {error && !job ? <ErrorState error={error} /> : null}
+        {!finished && (
+          <div className="h-1.5 overflow-hidden rounded-full bg-surface-2" aria-hidden>
+            <div className="h-full w-1/3 animate-pulse rounded-full bg-accent" />
+          </div>
+        )}
+        <p className="text-sm">
+          {job?.status === "succeeded" && stored
+            ? `Done: ${stored.created} new, ${stored.updated} updated, ${stored.unchanged} unchanged.`
+            : (p.message ?? (job?.status === "queued" ? "Waiting for a worker…" : "Scraping the live site with the locked version…"))}
+        </p>
+        {finished && job.status !== "succeeded" && err && <Alert>{err}</Alert>}
+        {!finished && logs.length > 0 && (
+          <div className="rounded-md border border-border bg-surface-2 px-3 py-2 font-mono text-xs leading-relaxed" role="log" aria-live="polite">
+            {logs.slice(-5).map((l) => (
+              <div key={l.id} className={l.level === "error" ? "text-danger" : ""}>
+                <span className="text-subtle">{new Date(l.at).toLocaleTimeString()}</span> {l.message}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </Card>
+  );
+}
 
 function JobProgress({
   run,
@@ -371,9 +445,9 @@ function VersionsCard({
                     <Td className="tabular-nums">{v.preview ? v.preview.count : "—"}</Td>
                     <Td>
                       <div className="flex justify-end gap-1.5">
-                        {v.preview && v.preview.items.length > 0 && (
+                        {((v.preview && v.preview.items.length > 0) || hasRecipe(v.implementation_snapshot)) && (
                           <Button size="sm" variant="ghost" onClick={() => setOpen(expanded ? null : v.version)} aria-expanded={expanded}>
-                            {expanded ? "Hide" : "Preview"}
+                            {expanded ? "Hide" : "Recipe & preview"}
                           </Button>
                         )}
                         {canMutate && v.status === "draft" && (
@@ -384,10 +458,11 @@ function VersionsCard({
                       </div>
                     </Td>
                   </tr>
-                  {expanded && v.preview && (
+                  {expanded && (
                     <tr>
                       <td colSpan={6} className="border-b border-border bg-surface-2/50 p-0">
-                        <ItemsTable rows={toItemRows(v.preview.items)} entity={action.entity ?? undefined} />
+                        <RecipeView snapshot={v.implementation_snapshot} />
+                        {v.preview && <ItemsTable rows={toItemRows(v.preview.items)} entity={action.entity ?? undefined} />}
                       </td>
                     </tr>
                   )}
@@ -589,6 +664,98 @@ function ContractCard({ action, contract }: { action: Action; contract: AsyncSta
 // The panel
 // ---------------------------------------------------------------------------
 
+const ITEMS_PAGE = 50;
+
+/** Everything stored for this site + action: one shared store, updated by every run that sees an item. */
+function ActionItemsCard({ site, action }: { site: Site; action: Action }) {
+  const [sort, setSort] = useState<ItemSort>("last_seen");
+  const [page, setPage] = useState({ sort: "last_seen" as ItemSort, offset: 0 });
+  const offset = page.sort === sort ? page.offset : 0;
+  const items = useAsync(
+    () => sitesApi.items(site.site_id, action.name, { sort, limit: ITEMS_PAGE, offset }),
+    `action-items|${site.site_id}|${action.name}|${sort}|${offset}`,
+  );
+  const total = items.data?.total ?? 0;
+  const to = Math.min(offset + ITEMS_PAGE, total);
+  return (
+    <Card>
+      <CardHeader
+        title="Items"
+        description="Everything stored for this action, whichever run scraped it (any workspace, Jobs or a read). Last seen moves on every run; last changed only when the content changed."
+        actions={
+          <div className="flex items-center gap-2">
+            <label htmlFor="action-items-sort" className="text-xs text-subtle">
+              Sort
+            </label>
+            <Select id="action-items-sort" className="h-8 w-36" value={sort} onChange={(e) => setSort(e.target.value as ItemSort)}>
+              <option value="last_seen">Last seen</option>
+              <option value="updated">Last changed</option>
+              <option value="first_seen">First seen</option>
+            </Select>
+            <Button size="sm" onClick={items.reload} disabled={items.loading}>
+              Refresh
+            </Button>
+          </div>
+        }
+      />
+      {items.loading && !items.data ? (
+        <LoadingState />
+      ) : items.error ? (
+        <ErrorState error={items.error} onRetry={items.reload} />
+      ) : !items.data || items.data.items.length === 0 ? (
+        <EmptyState title="Nothing stored yet" description="Items appear after the first read or run of this site." />
+      ) : (
+        <>
+          <StoredItemsTable items={items.data.items} entity={action.entity ?? undefined} showSite={false} />
+          <nav aria-label="Items pages" className="flex items-center justify-between gap-3 px-4 py-3 text-sm sm:px-5">
+            <p className="text-muted tabular-nums">
+              {offset + 1}–{to} of {total}
+            </p>
+            <div className="flex gap-2">
+              <Button size="sm" disabled={offset === 0 || items.loading} onClick={() => setPage({ sort, offset: Math.max(0, offset - ITEMS_PAGE) })}>
+                Previous
+              </Button>
+              <Button size="sm" disabled={to >= total || items.loading} onClick={() => setPage({ sort, offset: offset + ITEMS_PAGE })}>
+                Next
+              </Button>
+            </div>
+          </nav>
+        </>
+      )}
+    </Card>
+  );
+}
+
+type PanelTab = "versions" | "items";
+
+function PanelTabs({ tab, onChange }: { tab: PanelTab; onChange: (t: PanelTab) => void }) {
+  const tabs: { id: PanelTab; label: string }[] = [
+    { id: "versions", label: "Versions & contract" },
+    { id: "items", label: "Items" },
+  ];
+  return (
+    <div role="tablist" aria-label="Action sections" className="flex gap-1 border-b border-border">
+      {tabs.map((t) => (
+        <button
+          key={t.id}
+          type="button"
+          role="tab"
+          id={`action-tab-${t.id}`}
+          aria-selected={tab === t.id}
+          aria-controls={`action-tabpanel-${t.id}`}
+          onClick={() => onChange(t.id)}
+          className={
+            "-mb-px border-b-2 px-3 py-2 text-sm font-medium " +
+            (tab === t.id ? "border-accent text-fg" : "border-transparent text-muted hover:text-fg")
+          }
+        >
+          {t.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function ActionPanel({
   site,
   action,
@@ -611,12 +778,34 @@ export function ActionPanel({
   const [review, setReview] = useState<{ version: number; items: Array<Record<string, unknown>> | null } | null>(null);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
+  const [tab, setTab] = useState<PanelTab>("versions");
+  const [refreshJob, setRefreshJob] = useState<string | null>(null);
+  const [refreshNote, setRefreshNote] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [itemsKey, setItemsKey] = useState(0);
 
   const write = action.kind === "write";
   const learned = action.implementation === "learned";
   const broken = action.status === "broken";
   const canMutate = canAdmin && !write;
   const canLearn = learned && !write;
+  const hasItems = !write && !isLookup(action);          // list reads store items; lookups and writes don't
+  const canRefresh = canAdmin && hasItems && action.locked_version !== null;
+
+  async function refreshNow() {
+    setRefreshing(true);
+    setStartError(null);
+    setRefreshNote(null);
+    try {
+      const res = await sitesApi.refresh(site.site_id, action.name);
+      if (res.visible) setRefreshJob(res.job_id);
+      else setRefreshNote("Joined a refresh another workspace already started. Its results land in this action's items.");
+    } catch (err) {
+      setStartError(errorMessage(err));
+    } finally {
+      setRefreshing(false);
+    }
+  }
 
   const setRun = useCallback(
     (r: RunState | null) => {
@@ -719,14 +908,19 @@ export function ActionPanel({
           }
           description={action.entity ? `Entity: ${action.entity}` : undefined}
           actions={
-            canMutate && !run ? (
+            (canMutate && !run) || canRefresh ? (
               <>
-                {canLearn && (
+                {canRefresh && (
+                  <Button variant="primary" onClick={refreshNow} loading={refreshing} disabled={refreshing || !!refreshJob}>
+                    Refresh now
+                  </Button>
+                )}
+                {canMutate && !run && canLearn && (
                   <Button onClick={() => start("learn")} loading={starting} disabled={starting}>
                     {(versions.data?.length ?? 0) > 0 ? "Learn again" : "Learn"}
                   </Button>
                 )}
-                {broken && (
+                {canMutate && !run && broken && (
                   <Button variant="danger" onClick={() => start("repair")} loading={starting} disabled={starting}>
                     Repair
                   </Button>
@@ -758,6 +952,7 @@ export function ActionPanel({
             </Alert>
           )}
           {startError && <Alert>{startError}</Alert>}
+          {refreshNote && <Alert tone="accent">{refreshNote}</Alert>}
           <dl className="grid grid-cols-2 gap-x-6 gap-y-3 text-sm md:grid-cols-4">
             <div>
               <dt className="text-xs text-subtle">Locked version</dt>
@@ -795,6 +990,18 @@ export function ActionPanel({
         </div>
       </Card>
 
+      {refreshJob && (
+        <RefreshProgress
+          key={refreshJob}
+          jobId={refreshJob}
+          onFinished={() => {
+            setItemsKey((k) => k + 1);
+            onChanged();
+          }}
+          onDismiss={() => setRefreshJob(null)}
+        />
+      )}
+
       {run && (
         <JobProgress
           key={run.jobId}
@@ -825,17 +1032,29 @@ export function ActionPanel({
         />
       )}
 
-      <VersionsCard
-        action={action}
-        versions={versions}
-        canMutate={canMutate}
-        canLearn={canLearn && !run}
-        onLearn={() => start("learn")}
-        onLock={lock}
-        busy={starting}
-      />
+      {hasItems && <PanelTabs tab={tab} onChange={setTab} />}
 
-      <ContractCard action={action} contract={contract} />
+      {(!hasItems || tab === "versions") && (
+        <div role={hasItems ? "tabpanel" : undefined} id="action-tabpanel-versions" aria-labelledby={hasItems ? "action-tab-versions" : undefined} className="space-y-6">
+          <VersionsCard
+            action={action}
+            versions={versions}
+            canMutate={canMutate}
+            canLearn={canLearn && !run}
+            onLearn={() => start("learn")}
+            onLock={lock}
+            busy={starting}
+          />
+
+          <ContractCard action={action} contract={contract} />
+        </div>
+      )}
+
+      {hasItems && tab === "items" && (
+        <div role="tabpanel" id="action-tabpanel-items" aria-labelledby="action-tab-items">
+          <ActionItemsCard key={itemsKey} site={site} action={action} />
+        </div>
+      )}
     </div>
   );
 }

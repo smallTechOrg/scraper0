@@ -1,83 +1,95 @@
-# NOTES — scraper0 v0.1 build journal
+# NOTES — scraper0
 
-Branch `feature/scraper0-v0.1`, started 2026-11-24. This is a rewrite in place of `smallTechOrg/web-scraper`; the old Flask
-code remains on `main`.
+Working notes on how the current system behaves and why. The contracts are in `spec/`.
 
-## How it was built
-- Intake first ([spec/intake.md](spec/intake.md)), then the contracts ([spec/api.md](spec/api.md) and
-  `src/scraper0/connectors/base.py`), then three parallel tracks: core/API/jobs (main), the connector port (agent),
-  and the Next.js frontend (agent).
-- The engine and learning code (`core/`, `events/`) came from the pre-rewrite `event_engine/` and `scraper_core/`, with
-  imports rewritten. The store was rewritten onto the shared SQLAlchemy engine.
+## Model
 
-## Decisions and deviations
-- **Recipes for built-in entities are shared across tenants**: public layouts are learned once for everyone. Custom
-  entities are private (`entity_key = tenant_id:name`).
-- **Cloud Tasks deadline is 30 min max** (< the 60-min Cloud Run timeout). The request keeps running after the deadline, and
-  the retry finds the job already claimed (atomic `UPDATE … WHERE status='queued'`). So background jobs get ~60 min.
-- **`/api/v1/scrape` runs the connector as a job inline**, so legacy calls appear in the dashboard and their events land in
-  stored results. The error shape is a 422 JSON body. (The old Flask app actually returned a 500 HTML page for most
-  handler errors, because ValidationError raised inside the view was unhandled. The backend treats any non-2xx as a failure.)
-- **SMARTONEBLR `tracking_id`** is now an int. Legacy returned a string. The backend DTO is `Long`, and Jackson accepts both.
-- **TeamEverest fixes** found while porting: the site moved the location key into `data-inline-binding-encoded`, so legacy
-  returned `address: null`. Legacy dedupe compared `https` against `http` og:url and never matched.
-- **Budget / no-provider errors are surfaced**: the event connectors re-raise them (the job fails with a clear message),
-  and the generic crawler keeps structured results and reports `result.ai.errors`.
-- **Page-cache fingerprint** = visible text + JSON-LD + meta + image URLs. Visible text alone hashed to the empty string
-  for JSON-LD-only pages, so data edits would have been missed.
-- **Items on a listing page sharing one link** get `link#hash(name,start)` keys, so they no longer overwrite each other.
-- **Captcha**: vision LLM by default, so there's no PyTorch in the image. EasyOCR is still available via `uv sync --extra ocr` +
+- **Onboarding is the only way in.** Sites → actions → versions → lock. Callers use `site_id` + action only.
+  Learned actions are reads of the built-in `event` entity. Writes are code connectors (BBMP).
+- **One recipe format: plans** ([spec/recipes.md](spec/recipes.md)), frozen into each version. Learning uses a crawler
+  with in-memory scratch knowledge for that run only: layout rules, link hints, page cache. Nothing learned outlives
+  the run except the plan.
+- **Minimum AI.** AI is used to learn and repair, and at run time only in plan steps that declare it (`ai`,
+  `captcha`). Each such step is accounted per step. A refresh of a plan without them makes zero AI calls; a test
+  asserts this.
+- **One item store,** shared by every tenant, keyed (site, action, item_key) → `itm_…` ids. Every refresh bumps
+  `last_seen_at`; `updated_at` moves only on content changes. Image links are not content.
+- **Images are links only.** Copying images is the caller's job. Signed links carry `image_expires_at`, and a read
+  rescrapes first when stored links expire within 10 minutes.
+
+## Behaviour worth knowing
+
+- **The preview is a cold run.** A learn ends by running its plans with no browser and no AI. The preview is that
+  output, so a draft shows exactly what refreshes will produce. If that run yields nothing, the version is `broken`.
+- **Failures:** a failed refresh (a step error, a failed `expect`, 0 items after a run that had items) keeps the
+  stored items and counts toward `consecutive_failures`. After 3 the action is `broken`, and a repair learns a
+  new draft for an admin to lock.
+- **Server-rendered sites:** the plan's link patterns come from the detail pages that produced items while learning.
+  `entry.navigate` records the home-page link to the list page, so a moved list page is found again (the run stats
+  then say `entry: navigate`).
+- **Search APIs (POST):** the request body is kept as captured, except that confirmed paging parameters become
+  `{page.value}` and a date equal to today becomes `{today}` (only when changing it changes the results). Credential
+  headers are never stored. A needed token is captured at run time from the response it came from, and if it can't
+  be found the site isn't learned.
+- **Cloud Tasks deadline is 30 min** (< the 60-min Cloud Run timeout). The request keeps running, and the retry finds
+  the job already claimed. Background jobs therefore get about 60 min.
+- **Captcha (BBMP connector):** vision AI by default. EasyOCR is available with `uv sync --extra ocr` and
   `SCRAPER0_CAPTCHA_SOLVER=easyocr|auto`.
+- **Code connectors** still contain their own optional AI filter (`event_filter`/`category_filter` in connector input).
+  v2 reads never pass a filter to them (filtering happens per tenant at read time), so a code action's refresh makes no
+  AI calls.
 
-## After the first user test (2026-11-24): JavaScript sites
-- `https://karmana.in` returned 0 items: it is a React app, so the static HTML is an empty shell (31 visible characters, no links).
-- Added browser rendering for JS shells, JSON API capture, and learned API recipes (see architecture.md).
-- Result on karmana.in: the first crawl renders once (~11 s) and learns `GET /api/activities`, giving 448 activities → 8 upcoming
-  in-person events, with organiser names joined from `/api/changemakers` and links from the site's own anchors. **0 AI calls.**
-  The second crawl uses no browser (~4 s).
-- Also fixed: an address of just "Online" now marks the event online, and event type is decided by the title before the description.
-- Side effect on the build machine: `playwright install chromium` removed older Chromium builds (1228, 1248) from
-  `~/Library/Caches/ms-playwright`. Other repos using Playwright need `uv run playwright install chromium` again.
+## Schema
 
-## Verified
-- Offline suite: `uv run pytest`, 140 passed (API end-to-end, learning, engine, ingest, 70 connector tests), on SQLite
-  **and on Postgres 14** with the `scraper0` user at `CONNECTION LIMIT 3` (`SCRAPER0_TEST_POSTGRES_URL=…`). `ruff` is clean.
-  Migrations are idempotent on Postgres, and `alembic check` shows no drift.
-- Frontend: `tsc`, `eslint` and `next build` are clean. In a real browser against the API on Postgres: login, dashboard,
-  New job → TEAMEVEREST connector → live job page with 2 real events stored, and the admin tenants page. No console errors.
-- Live: the server boots, migrates and bootstraps. The legacy `POST /api/v1/scrape` TEAMEVEREST call returned 2 real events
-  (with addresses), appeared as a job in the dashboard API, and filled the change feed. Connector network tests:
-  TEAMEVEREST 2, MYBHARATGOVIN 442, IVOLUNTEERIN 21 events.
+There is a single Alembic baseline (`migrations/versions/0001_baseline.py`). A database built from an older history
+must be reset before deploying.
 
-## Not verified yet
-- **Real AI calls** (no key on the build machine): providers, vision, captcha and recipe learning from a real model.
-  Run `uv run pytest -m llm` once a key is in `.env`. Recipe induction was validated on live TeamEverest pages, with the
-  legacy parser standing in for the AI.
-- **BBMP report/track live**: needs portal credentials. Playwright is mocked in tests.
-- **Docker image builds and the Cloud Run deploy**: Docker isn't installed on the build machine, and nothing has been
-  deployed. Run `deploy/deploy.sh`.
+## Running the checks
 
-## Next
-- List-page recipes (many items per page from repeated cards): the biggest remaining saving on fetches.
-- JS sites whose data needs clicks or login (infinite scroll beyond one screen, POST/GraphQL APIs, authenticated APIs).
-- hashtaglocal-backend: send `X-API-Key`, then flip `SCRAPER0_LEGACY_KEYLESS=false`. Optionally consume `/v1/items/changes`.
+```bash
+uv run pytest                     # offline, SQLite
+SCRAPER0_TEST_POSTGRES_URL=postgresql+psycopg://scraper0:pw@127.0.0.1:55432/scraper0 uv run pytest   # Postgres, 3-connection limit
+uv run pytest -m network          # live portal checks
+uv run ruff check src tests
+cd frontend && npx tsc --noEmit && npm run lint && npm run build
+```
 
-## v0.2: sites and actions API (2026-11-26)
-Contract: [spec/api-v2.md](spec/api-v2.md) (deviations recorded at its end); design: [spec/sites-and-actions.md](spec/sites-and-actions.md).
-- **Code:** `api/routes_v2.py` (HTTP), `services/sites.py` (site ids, schemas, seeding, versions, lock, contract),
-  `services/site_calls.py` (read: freshness, one refresh per site+action, `from` / online filtering, per-tenant AI
-  verdict cache; lookup; idempotent write), `services/site_runs.py` (jobs `site_learn`, `site_refresh`, `site_write`
-  and the shared item store). Migration `0002` adds `sites`, `site_actions`, `action_versions`, `site_items`,
-  `ai_verdicts`, `write_records`. Startup seeds the five code actions as locked version 1 (idempotent).
-- **One refresh in flight:** the read claims `site_actions.refresh_job_id` with a conditional UPDATE in the same
-  transaction that inserts the job; concurrent reads join that job. A claim left by a crashed worker is cleared when
-  its job is terminal; one that was never dispatched is failed after 15 min.
-- **Refresh scrapes everything** (online, past-today; connectors with empty filter data), normalised by the engine's
-  postprocess, upserted by `item_key` (link, or `link#hash` when items share a link). `updated_at` moves only when the
-  content hash changes (image URL excluded, as in v1). AI runs per read, per tenant, batched 8 per call, with a generic
-  prompt built from the caller's `categories` (not hashtaglocal's hardcoded list), and is cached in `ai_verdicts`.
-- **Writes:** `write_records` per (tenant, site, action, key). `auth` travels Fernet-encrypted in the job input only.
-  SMARTONEBLR REPORT_ISSUE already reports "Submitting complaint" before the click; that marks the submit step.
-- **Verified:** `uv run pytest` 154 passed (14 new in `tests/test_v2.py`) on SQLite and on Postgres 14 (`scraper0` user,
-  `CONNECTION LIMIT 3`); migration up/down/up and `alembic check` clean on both; `ruff` clean.
-- **Not verified:** live learn of a real site through v2, real AI filtering, BBMP writes live (same gaps as v0.1).
+`playwright install chromium` may remove older Chromium builds from `~/Library/Caches/ms-playwright`, which other
+repos on the same machine may need.
+
+
+## Learner gaps closed (2026-11-28)
+
+After the first learned-vs-connector comparison, these generic mechanisms were added (`spec/recipes.md` has the
+detail; `tests/test_learner_gaps.py` has an offline fake site for each):
+
+- **Values beyond visible text:** rules read attributes, meta tags, encoded values and inline JSON (`decode`).
+- **Templates, not URL patterns:** rules are shared across URL patterns of one template; the AI budget is per
+  template and pattern; detail pages go to the AI one at a time.
+- **Why learning cost 30 AI calls before:** a static site was rendered page by page once one page had been
+  rendered, and every rendered page asked the AI to map its analytics calls. Both are fixed.
+- **Paging:** stops at the API's total; caps are settings and reported when hit; page size is raised; unstable
+  order gets a confirmed tiebreaker or is swept.
+- **Links:** the item's own URL key, script URLs, or click-and-see in the browser, verified by a GET.
+- **Listing discovery:** a thin seed gives way to the site's listing page.
+- **Placeholder images** count as no image.
+- **AI answers:** unbalanced JSON is repaired; site chrome (logos, header images) is not offered as a picture.
+
+Not covered: values that exist only after a script computes them (a derived end time), and sites whose listing
+has no link that names it.
+
+## Action plans: browser steps, sessions, captcha, writes (2026-11-28)
+
+- `core/action_plans.py` runs lookups and writes from data in a browser: `browser`, `session`, `captcha`, `extract`,
+  `expect`, `any_of`, with `commit` and `verify` for writes. List plans (`core/plans.py`) are unchanged; `plans.validate`
+  routes `"kind": "action"` plans to the new module.
+- `Renderer.session(fn)` runs a whole browser session on the existing browser thread, with the same SSRF guard.
+  Sessions are serial with renders: a long write holds the browser while it runs.
+- The BBMP connector is translated into two plans (`site_plans/smartoneblr-com/`), seeded as draft actions
+  `track_issue_plan` and `report_issue_plan`. The code connectors stay until the plans are locked and proven.
+- Checked against the real portal, read-only: the track plan returns the same output as the code connector for a
+  real complaint number, and the report plan's login-modal targets all match. **The report plan has never been run
+  past the login modal on the real portal** (it files real complaints, and there are no credentials here).
+- The captcha solver still lives in `connectors/bbmp/captcha.py`; move it to `core/` when the connector goes.
+- Browser tests are marked `browser` (run with `uv run pytest -m browser`); they use `tests/fake_portal.py`.
+

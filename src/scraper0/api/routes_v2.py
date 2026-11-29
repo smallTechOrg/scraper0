@@ -4,10 +4,10 @@ from __future__ import annotations
 from fastapi import APIRouter, Body, Request, Response
 from sqlalchemy import func, or_, select
 
-from scraper0.api.deps import APIError, Principal, require_admin, resolve
+from scraper0.api.deps import APIError, Principal, require_admin, require_platform_admin, resolve
 from scraper0.db.models import Site
 from scraper0.db.session import session_scope
-from scraper0.services import site_calls
+from scraper0.services import recipe_export, site_calls
 from scraper0.services import sites as sites_svc
 from scraper0.services.sites import SiteError
 
@@ -46,6 +46,14 @@ def _base(request: Request) -> str:
     proto = (request.headers.get("x-forwarded-proto") or request.url.scheme).split(",")[0].strip()
     host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc).split(",")[0]
     return f"{proto}://{host.strip()}"
+
+
+# ------------------------------------------------------------------ export (all locked recipes)
+
+@router.get("/export")
+def export_all(request: Request):
+    require_platform_admin(request)
+    return {"data": recipe_export.bundle()}
 
 
 # ------------------------------------------------------------------ sites
@@ -92,6 +100,21 @@ def get_action(site_id: str, name: str, request: Request):
         return {"data": sites_svc.action_public(_call(sites_svc.get_action, s, site_id, name))}
 
 
+@router.get("/sites/{site_id}/actions/{name}/items")
+def action_items(site_id: str, name: str, request: Request, q: str | None = None, sort: str = "last_seen",
+                 limit: int = 50, offset: int = 0):
+    """Everything stored for this site + action (shared items), whichever run scraped it."""
+    from scraper0.services import items as item_svc
+    _viewer(request)
+    with session_scope() as s:
+        _call(sites_svc.get_action, s, site_id, name)
+    if sort not in item_svc.SORTS:
+        raise APIError(422, "invalid_input", f"sort must be one of {', '.join(item_svc.SORTS)}")
+    rows, total = item_svc.list_items(None, q, max(1, min(limit, 500)), max(0, offset), site_id=site_id,
+                                      action=name, sort=sort)
+    return {"data": rows, "total": total}
+
+
 def _learn(site_id: str, name: str, request: Request, response: Response):
     p = _admin(request)
     if p.tenant is None:
@@ -110,17 +133,53 @@ def repair(site_id: str, name: str, request: Request, response: Response):
     return _learn(site_id, name, request, response)
 
 
+@router.post("/sites/{site_id}/actions/{name}/refresh")
+def refresh(site_id: str, name: str, request: Request, response: Response):
+    """Refresh the locked version now, ignoring freshness (replaces "run connector" from the dashboard).
+    Joins a refresh that is already running for this site + action."""
+    p = _admin(request)
+    if p.tenant is None:
+        raise APIError(400, "no_tenant", "pick a tenant (X-Tenant) to run the refresh as")
+    from scraper0.db.models import Job, now
+    t0 = now()
+    job_id = _call(site_calls.refresh_now, p.tenant.id, site_id, name)
+    if job_id is None:
+        raise APIError(503, "dispatch_failed", "the refresh could not be started; try again")
+    with session_scope() as s:
+        j = s.get(Job, job_id)
+        created = site_calls._aware(j.created_at) if j is not None else None
+        joined = created is not None and created < site_calls._aware(t0)
+        visible = j is not None and j.tenant_id == p.tenant.id     # GET /v1/jobs/{id} works for this tenant
+    response.status_code = 202
+    return {"data": {"job_id": job_id, "joined": joined, "visible": visible}}
+
+
 @router.get("/sites/{site_id}/actions/{name}/versions")
 def versions(site_id: str, name: str, request: Request):
     _viewer(request)
     return {"data": _call(sites_svc.list_versions, site_id, name)}
 
 
+@router.post("/sites/{site_id}/actions/{name}/versions", status_code=201)
+def add_version(site_id: str, name: str, request: Request, body: dict = Body(...)):
+    """A new draft version of a plan action: {"plan": <action plan>}."""
+    _admin(request)
+    return {"data": _call(sites_svc.add_plan_version, site_id, name, body.get("plan"))}
+
+
 @router.post("/sites/{site_id}/actions/{name}/versions/{n}/lock")
 def lock(site_id: str, name: str, n: int, request: Request):
     p = _admin(request)
     _call(sites_svc.lock_version, site_id, name, n, _who(p))
+    recipe_export.export_on_lock(site_id, name)
     return {"data": _call(sites_svc.contract, site_id, name, _base(request))}
+
+
+@router.get("/sites/{site_id}/actions/{name}/export")
+def export_action(site_id: str, name: str, request: Request):
+    """The locked version as a recipe document (the same JSON `scraper0 export-recipes` writes)."""
+    _admin(request)
+    return {"data": _call(recipe_export.export_action, site_id, name)}
 
 
 @router.get("/sites/{site_id}/actions/{name}/contract")

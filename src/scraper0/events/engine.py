@@ -21,7 +21,7 @@ from scraper0.core.fetch import Fetcher
 from scraper0.events.schema import EVENT_TYPES, Event, clean, score
 from scraper0.core.crawler import Cancelled, CrawlOptions, Crawler
 from scraper0.core.entities import EVENT_SPEC
-from scraper0.core.store import Store, default_store
+from scraper0.core.store import Store
 from scraper0.core.urls import strip_utm_params
 
 import structlog
@@ -29,7 +29,9 @@ import structlog
 log = structlog.get_logger(__name__)
 
 # detail-ish paths for events (used to decide which listing links are worth fetching)
-EVENT_LINK_HINT = re.compile(discovery._DETAIL_HINT.pattern + "|" + discovery._EVENT_PATH.pattern, re.I)
+EVENT_LINK_HINT = re.compile(
+    "|".join([discovery._DETAIL_HINT.pattern, discovery._EVENT_PATH.pattern,
+              discovery.detail_link_hint([EVENT_SPEC.name, *EVENT_SPEC.synonyms]).pattern]), re.I)
 
 
 @dataclass
@@ -110,7 +112,7 @@ class Engine:
         self.fetcher = fetcher
         self.llm = llm or no_llm
         self.filter_llm = filter_llm or self.llm
-        self.store = store or default_store()
+        self.store = store or Store()          # scratch knowledge for this engine's runs only
         self.last_crawl_stats: list[dict] = []
 
     def _crawler(self, portal: str) -> Crawler:
@@ -129,7 +131,8 @@ class Engine:
         items, stats = self._crawler(o.portal).crawl(seed, EVENT_SPEC, copts)
         self.last_crawl_stats.append({"source": seed, "pages": stats.pages, "by_method": stats.by_method,
                                       "llm_calls": stats.llm_calls, "recipes_learned": stats.recipes_learned,
-                                      "rendered": stats.rendered})
+                                      "rendered": stats.rendered, "plan": stats.plan, "notes": stats.notes,
+                                      "entry": stats.entry})
         return [item_to_event(i, o.portal) for i in items]
 
     # ---------------------------------------------------------------- pipeline

@@ -13,7 +13,7 @@ from scraper0.config import get_settings
 from scraper0.core.dates import IST, to_iso
 from scraper0.core.llm import LLMResult
 from scraper0.core.render import RenderResult
-from scraper0.db.models import Job, SiteItem, WriteRecord
+from scraper0.db.models import Item, Job, WriteRecord
 from scraper0.db.session import session_scope
 
 H = {"X-Requested-With": "scraper0"}
@@ -28,7 +28,6 @@ def settings(monkeypatch):
     st = get_settings()
     monkeypatch.setattr(st, "bootstrap_admin_email", ADMIN[0])
     monkeypatch.setattr(st, "bootstrap_admin_password", SecretStr(ADMIN[1]))
-    monkeypatch.setattr(st, "bootstrap_legacy_tenant", "")
     return st
 
 
@@ -156,8 +155,11 @@ def test_create_site_reuses_existing_and_seeded_actions(app, tenants):
     seed()                                                                                  # idempotent
     sites = {s["site_id"]: s for s in acme.get("/v2/sites").json()["data"]}
     assert {"teameverest-ngo", "mybharat-gov-in", "ivolunteer-in", "smartoneblr-com", "karmana-in"} <= set(sites)
-    assert sites["smartoneblr-com"]["actions"] == [{"name": "report_issue", "kind": "write", "status": "locked"},
-                                                   {"name": "track_issue", "kind": "read", "status": "locked"}]
+    assert sites["smartoneblr-com"]["actions"] == [
+        {"name": "report_issue", "kind": "write", "mode": "write", "status": "locked"},
+        {"name": "report_issue_plan", "kind": "write", "mode": "write", "status": "draft"},   # the same actions as data
+        {"name": "track_issue", "kind": "read", "mode": "lookup", "status": "locked"},
+        {"name": "track_issue_plan", "kind": "read", "mode": "lookup", "status": "draft"}]
     assert [s["site_id"] for s in acme.get("/v2/sites?q=bharat").json()["data"]] == ["mybharat-gov-in"]
     a = acme.get("/v2/sites/teameverest-ngo/actions/fetch_events").json()["data"]
     assert a["implementation"] == "code" and a["locked_version"] == 1 and a["status"] == "locked"
@@ -213,6 +215,7 @@ class ActsSite:
         site = self
 
         class F:
+            from conftest import no_cookie as cookie, request_via_get as request  # noqa: E402
             render_hosts = set()
 
             def get(self, url):
@@ -225,8 +228,10 @@ class ActsSite:
             def render(self, url):
                 site.renders += 1
                 cards = "".join(f'<a href="/activities?activity_id={a["id"]}">{a["name"]}</a>' for a in site.acts)
-                return RenderResult(html=f"<html><body>{cards}</body></html>", final_url=url,
-                                    json_responses=[("https://acts.org/api/activities", json.dumps(site.acts))])
+                from conftest import json_calls
+                jr = [("https://acts.org/api/activities", json.dumps(site.acts))]
+                return RenderResult(html=f"<html><body>{cards}</body></html>", final_url=url, json_responses=jr,
+                                    requests=json_calls(jr))
         return F()
 
 
@@ -249,27 +254,25 @@ def test_learn_lock_contract_and_read_from_snapshot(app, tenants, acts):
     assert v["status"] == "draft" and v["preview"]["count"] == 3 and len(v["preview"]["items"]) == 3
     assert v["preview"]["items"][0]["category"] is None and v["preview"]["items"][0]["name"] == "Ulsoor Lake Cleanup"
     snap = v["implementation_snapshot"]
-    assert snap["strategy"] == "json_api" and snap["recipes"][0]["rules"]["api_url"] == "https://acts.org/api/activities"
-    assert acts.renders == 1
+    [entry] = snap["plans"]
+    step = entry["plan"]["steps"][0]
+    assert step["type"] == "request" and step["url"] == "https://acts.org/api/activities"
+    assert acts.renders == 2           # the page, plus its /activities list page once (looking for detail links)
 
     c = acme.post("/v2/sites/acts-org/actions/fetch_events/versions/1/lock", headers=H).json()["data"]
     assert c["version"] == 1 and c["endpoint"] == "http://testserver/v2/sites/acts-org/actions/fetch_events/read"
     assert '"X-API-Key: $SCRAPER0_API_KEY"' in c["curl"] and '"freshness_hours": 48' in c["curl"]
     assert acme.get("/v2/sites/acts-org/actions/fetch_events").json()["data"]["status"] == "locked"
 
-    # the live recipe is relearned/broken later: the locked version keeps working from its snapshot
-    from scraper0.core.store import default_store
-    for rec in default_store().list_recipes("acts.org"):
-        default_store().save_recipe(rec["domain"], rec["path_pattern"], rec["entity"], "json_api",
-                                    {"api_url": "https://acts.org/api/gone", "mapping": {}}, rec["sample_url"])
+    # the locked version runs its frozen plan: no browser, no AI
     d = read(key, site="acts-org").json()["data"]
     assert d["complete"] is True and d["refresh_job_id"] and d["health"] == "ok" and d["version"] == 1
     assert [i["data"]["name"] for i in d["items"]] == ["Ulsoor Lake Cleanup", "Cubbon Tree Walk"]   # online dropped
-    assert acts.renders == 1                                                                 # no browser on refresh
+    assert acts.renders == 2                                                                 # no browser on refresh
     it = d["items"][1]
     assert re.fullmatch(r"itm_[0-9a-f]{24}", it["id"])
     assert set(it["data"]) == {"name", "start_time", "end_time", "address", "link", "organisation", "image", "category",
-                               "description", "latitude", "longitude", "is_online", "price", "source_url"}
+                               "description", "latitude", "longitude", "is_online", "price", "source_url", "image_expires_at"}
     assert it["data"]["link"] == "https://acts.org/activities?activity_id=act-0002" and it["data"]["category"] is None
 
     # second version: lock retires the first
@@ -303,7 +306,7 @@ def test_read_freshness_stable_ids_and_updates(app, tenants, everest):
     assert got["Lake Cleanup"] == ids["Lake Cleanup"] and got["Dawn Walk"] == ids["Dawn Walk"]
     assert got["Tree Planting"][0] == ids["Tree Planting"][0] and got["Tree Planting"][1] != ids["Tree Planting"][1]
     with session_scope() as s:                                              # old events are not stored at all
-        assert {i.data["name"] for i in s.query(SiteItem)} == {"Dawn Walk", "Lake Cleanup", "Tree Planting", "Waste Webinar"}
+        assert {i.data["name"] for i in s.query(Item)} == {"Dawn Walk", "Lake Cleanup", "Tree Planting", "Waste Webinar"}
 
     d5 = read(key, options={"include_online": True, "from": ymd(2)}).json()["data"]
     assert [i["data"]["name"] for i in d5["items"]] == ["Waste Webinar", "Tree Planting"]
@@ -574,3 +577,214 @@ def test_write_timeout_is_outcome_unknown_and_running_replays(app, tenants, repo
     report.gate.set()
     t.join(10)
     assert out["r"].status_code == 200 and out["r"].json()["data"]["replayed"] is False and report.calls == 2
+
+
+def test_repair_relearns_from_the_live_site(app, tenants, acts):
+    """Learn/repair must look at the site again, not replay the stored recipe."""
+    acme = tenants["acme"]
+    acme.post("/v2/sites", json={"base_url": "https://acts.org"}, headers=H)
+    acme.post("/v2/sites/acts-org/actions", json={"name": "fetch_events", "kind": "read", "entity": "event"}, headers=H)
+    acme.post("/v2/sites/acts-org/actions/fetch_events/learn", headers=H)
+    first = acts.renders
+    r = acme.post("/v2/sites/acts-org/actions/fetch_events/repair", headers=H)
+    assert r.status_code == 202
+    job = acme.get(f"/v1/jobs/{r.json()['data']['job_id']}").json()["data"]
+    assert job["status"] == "succeeded" and job["result"]["preview"]["count"] == 3
+    assert acts.renders > first                                       # rendered again: really re-learned
+
+
+# ------------------------------------------------------------------ one item store, shared via sites
+
+def connector_job(c, site="teameverest-ngo"):
+    """Refresh now (dashboard button): runs the locked version — here TeamEverest's code connector."""
+    r = c.post(f"/v2/sites/{site}/actions/fetch_events/refresh", headers=H)
+    assert r.status_code == 202, r.text
+    j = c.get(f"/v1/jobs/{r.json()['data']['job_id']}").json()["data"]
+    assert j["status"] == "succeeded", j
+    return j
+
+
+def by_name(rows):
+    return {i["data"]["name"]: i for i in rows}
+
+
+def test_rerun_bumps_last_seen_not_updated(app, tenants, everest):
+    acme, zed = tenants["acme"], tenants["zed"]
+    j1 = connector_job(acme)
+    assert j1["result"]["stored"] == {"created": 4, "updated": 0, "unchanged": 0}     # the past one is not stored
+    first = by_name(acme.get("/v1/items").json()["data"])
+    lake = first["Lake Cleanup"]
+    assert lake["site_id"] == "teameverest-ngo" and lake["action"] == "fetch_events"
+    time.sleep(0.02)
+    j2 = connector_job(zed)                                                  # another tenant, same site: same rows
+    assert j2["result"]["stored"] == {"created": 0, "updated": 0, "unchanged": 4}
+    again = by_name(zed.get("/v1/items").json()["data"])["Lake Cleanup"]
+    assert again["id"] == lake["id"] and again["updated_at"] == lake["updated_at"]
+    assert again["last_seen_at"] > lake["last_seen_at"] and again["job_id"] == j2["id"]
+    everest.events[0]["description"] = "Gloves provided."
+    time.sleep(0.02)
+    assert connector_job(acme)["result"]["stored"]["updated"] == 1
+    assert by_name(acme.get("/v1/items").json()["data"])["Lake Cleanup"]["updated_at"] > lake["updated_at"]
+
+
+def test_refreshes_and_reads_share_item_ids(app, tenants, everest, acts, monkeypatch):
+    acme, key = tenants["acme"], tenants["acme_key"]
+    v2 = {i["data"]["name"]: i["id"] for i in read(key).json()["data"]["items"]}
+    connector_job(acme)
+    v1 = {i["data"]["name"]: i["id"] for i in acme.get("/v1/items?site=teameverest-ngo").json()["data"]}
+    assert v2 and all(v1[n] == i for n, i in v2.items())
+    # a learned site: "Refresh now" updates the rows the v2 read returns
+    acme.post("/v2/sites", json={"base_url": "https://acts.org"}, headers=H)
+    acme.post("/v2/sites/acts-org/actions", json={"name": "fetch_events", "kind": "read", "entity": "event"}, headers=H)
+    acme.post("/v2/sites/acts-org/actions/fetch_events/learn", headers=H)
+    acme.post("/v2/sites/acts-org/actions/fetch_events/versions/1/lock", headers=H)
+    first = read(key, site="acts-org").json()["data"]["items"]
+    acts.acts[0]["description"] = "<p>Now with a picnic.</p>"
+    r = connector_job(acme, site="acts-org")
+    assert r["kind"] == "site_refresh" and r["result"]["stored"]["updated"] == 1, r["result"]["stored"]
+    rows = acme.get("/v2/sites/acts-org/actions/fetch_events/items").json()
+    assert rows["total"] == 3 and {i["id"] for i in rows["data"]} >= {i["id"] for i in first}
+    after = by_name(read(key, site="acts-org", freshness_hours=48).json()["data"]["items"])
+    assert "picnic" in after["Ulsoor Lake Cleanup"]["data"]["description"]
+
+
+def test_items_and_change_feed_are_shared_across_tenants(app, tenants, everest):
+    acme, zed = tenants["acme"], tenants["zed"]
+    connector_job(zed)
+    mine, theirs = acme.get("/v1/items").json(), zed.get("/v1/items").json()
+    assert mine["total"] == theirs["total"] == 4
+    feed_a = acme.get("/v1/items/changes").json()["data"]
+    feed_z = zed.get("/v1/items/changes").json()["data"]
+    assert len(feed_a) == len(feed_z) == 4 and {c["item"]["id"] for c in feed_z} == {c["item"]["id"] for c in feed_a}
+
+
+def test_items_filters_and_sort(app, tenants, everest):
+    acme = tenants["acme"]
+    connector_job(acme)
+    from scraper0.services.site_runs import store_items
+    from scraper0.services.sites import seed_code_actions
+    seed_code_actions()
+    with session_scope() as s:                                               # a second site with one item
+        from scraper0.db.models import Site, SiteAction
+        s.add(Site(site_id="other-org", base_url="https://other.org", name="other.org"))
+        s.add(SiteAction(site_id="other-org", name="fetch_events", kind="read", entity="event",
+                         implementation="learned", mode="list", seed_urls=["https://other.org"], status="locked"))
+    time.sleep(0.01)
+    store_items("other-org", "fetch_events", 1, "j", [{"name": "Elsewhere Walk", "start_time": day(2),
+                                                       "link": "https://other.org/e/1"}])
+    assert acme.get("/v1/items?site=teameverest-ngo").json()["total"] == 4
+    assert acme.get("/v1/items?site=other-org&action=fetch_events").json()["total"] == 1
+    assert acme.get("/v1/items?action=nope").json()["total"] == 0
+    assert acme.get("/v1/items?sort=first_seen").json()["data"][0]["data"]["name"] == "Elsewhere Walk"
+    assert acme.get("/v1/items?sort=bogus").status_code == 422
+    sites = {s["site_id"]: s["items"] for s in acme.get("/v1/items/sites").json()["data"]}
+    assert sites == {"other-org": 1, "teameverest-ngo": 4}
+    page = acme.get("/v2/sites/teameverest-ngo/actions/fetch_events/items?limit=2&sort=updated").json()
+    assert page["total"] == 4 and len(page["data"]) == 2
+    assert acme.get("/v2/sites/teameverest-ngo/actions/nope/items").status_code == 404
+
+
+# ------------------------------------------------------------------ signed image links
+
+def _s3(minutes: int) -> str:
+    from datetime import timezone
+    signed = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return (f"https://b.s3.amazonaws.com/x.jpg?X-Amz-Date={signed}&X-Amz-Expires={minutes * 60}"
+            "&X-Amz-Signature=abc")
+
+
+def _age_last_scrape(minutes: int):
+    with session_scope() as s:
+        a = s.scalars(select_action("teameverest-ngo", "fetch_events")).one()
+        a.last_scraped_at = a.last_scraped_at - timedelta(minutes=minutes)
+
+
+def select_action(site_id, name):
+    from sqlalchemy import select
+
+    from scraper0.db.models import SiteAction
+    return select(SiteAction).where(SiteAction.site_id == site_id, SiteAction.name == name)
+
+
+def test_expiring_image_links_trigger_a_rescrape(app, tenants, everest):
+    """scraper0 stores image links only. Signed links that are about to expire make a read rescrape first, so
+    the caller gets links it can still copy; links with no expiry (or a far one) don't."""
+    key = tenants["acme_key"]
+    for e in everest.events:
+        e["image"] = _s3(5)                                            # expires in 5 minutes
+    d = read(key).json()["data"]
+    assert everest.calls == 1
+    it = d["items"][0]["data"]
+    assert it["image"].startswith("https://b.s3.amazonaws.com/") and it["image_expires_at"].endswith("Z")
+
+    read(key)                                                          # scraped moments ago: no loop
+    assert everest.calls == 1
+    _age_last_scrape(20)                                               # still well inside freshness_hours=48
+    for e in everest.events:
+        e["image"] = _s3(120)
+    d = read(key).json()["data"]
+    assert everest.calls == 2 and d["complete"] is True                # rescraped for the expiring links
+    _age_last_scrape(20)
+    read(key)
+    assert everest.calls == 2                                          # links now valid for 2 h: stored items
+
+
+def test_unsigned_image_links_have_no_expiry(app, tenants, everest):
+    d = read(tenants["acme_key"]).json()["data"]
+    assert all(i["data"]["image_expires_at"] is None for i in d["items"])
+    _age_last_scrape(60)
+    read(tenants["acme_key"])
+    assert everest.calls == 1
+
+
+def test_items_stored_before_the_expiry_field_still_rescrape(app, tenants, everest):
+    from sqlalchemy import select as sel
+    for e in everest.events:
+        e["image"] = _s3(5)
+    read(tenants["acme_key"])
+    with session_scope() as s:                                         # as migrated rows look: no field
+        for it in s.scalars(sel(Item)):
+            it.data = {k: v for k, v in it.data.items() if k != "image_expires_at"}
+    _age_last_scrape(20)
+    d = read(tenants["acme_key"]).json()["data"]
+    assert everest.calls == 2 and d["items"][0]["data"]["image_expires_at"]
+
+
+def test_locked_learned_version_refreshes_with_zero_ai_and_failures_keep_items(app, tenants, acts, monkeypatch):
+    """Minimum AI: learning may use AI; a locked plan's refresh never does. A failing plan is a failed refresh:
+    stored items stay, and it counts toward broken."""
+    acme, key = tenants["acme"], tenants["acme_key"]
+    acme.post("/v2/sites", json={"base_url": "https://acts.org"}, headers=H)
+    acme.post("/v2/sites/acts-org/actions", json={"name": "fetch_events", "kind": "read", "entity": "event"}, headers=H)
+    acme.post("/v2/sites/acts-org/actions/fetch_events/learn", headers=H)
+    acme.post("/v2/sites/acts-org/actions/fetch_events/versions/1/lock", headers=H)
+
+    def no_ai(self, *a, **k):
+        raise AssertionError("a locked plan must not call the AI")
+    monkeypatch.setattr("scraper0.services.ai.AIClient._call", no_ai)
+    renders = acts.renders
+    r = acme.post("/v2/sites/acts-org/actions/fetch_events/refresh", headers=H)
+    job = acme.get(f"/v1/jobs/{r.json()['data']['job_id']}").json()["data"]
+    assert job["status"] == "succeeded" and job["result"]["ai"]["calls"] == 0 and acts.renders == renders
+    [run] = job["result"]["plan_runs"]
+    assert run["ai_calls"] == 0 and run["entry"] == "direct" and run["outcomes"]["list"] == "ok"
+    before = read(key, site="acts-org").json()["data"]["items"]
+
+    acts.acts = []                                                           # the API now returns nothing
+    r = acme.post("/v2/sites/acts-org/actions/fetch_events/refresh", headers=H)
+    job = acme.get(f"/v1/jobs/{r.json()['data']['job_id']}").json()["data"]
+    assert job["status"] == "failed" and "expect failed" in job["error"]
+    a = acme.get("/v2/sites/acts-org/actions/fetch_events").json()["data"]
+    assert a["consecutive_failures"] == 1
+    assert [i["id"] for i in read(key, site="acts-org").json()["data"]["items"]] == [i["id"] for i in before]
+
+
+def test_job_list_reports_items_per_job(app, tenants, everest):
+    """The Jobs page shows how many items each run got, so sources that return nothing stand out."""
+    from scraper0.jobs.runner import job_items
+    read(tenants["acme_key"])
+    jobs = tenants["acme"].get("/v1/jobs").json()["data"]
+    refresh = next(j for j in jobs if j["kind"] == "site_refresh")
+    assert refresh["items"] == 4 and set(refresh["stored"]) == {"created", "updated", "unchanged"}
+    assert job_items({"preview": {"count": 3}}) == (3, None)
+    assert job_items({"output": {"tracking_id": 1}}) == (None, None) and job_items(None) == (None, None)

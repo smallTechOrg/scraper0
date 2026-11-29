@@ -7,7 +7,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -160,54 +160,11 @@ class EntitySpecRow(Base):
     updated_at: Mapped[datetime] = mapped_column(TS, default=now)
 
 
-class Recipe(Base):
-    __tablename__ = "recipes"
-    __table_args__ = (UniqueConstraint("domain", "path_pattern", "entity_key", name="uq_recipe"),)
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    domain: Mapped[str] = mapped_column(String(255), index=True)
-    path_pattern: Mapped[str] = mapped_column(String(500))
-    entity_key: Mapped[str] = mapped_column(String(120))
-    strategy: Mapped[str] = mapped_column(String(32), default="selectors")
-    rules: Mapped[dict] = mapped_column(JSON)
-    sample_url: Mapped[str | None] = mapped_column(Text, nullable=True)
-    successes: Mapped[int] = mapped_column(Integer, default=0)
-    failures: Mapped[int] = mapped_column(Integer, default=0)
-    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
-    status: Mapped[str] = mapped_column(String(16), default="active")            # active | stale
-    spec_version: Mapped[int] = mapped_column(Integer, default=1)
-    created_at: Mapped[datetime] = mapped_column(TS, default=now)
-    updated_at: Mapped[datetime] = mapped_column(TS, default=now)
-
-
-class CrawlHint(Base):
-    __tablename__ = "crawl_hints"
-    __table_args__ = (UniqueConstraint("seed", "entity_key", name="uq_hint"),)
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    seed: Mapped[str] = mapped_column(String(2000))
-    entity_key: Mapped[str] = mapped_column(String(120))
-    patterns: Mapped[dict] = mapped_column(JSON)
-    updated_at: Mapped[datetime] = mapped_column(TS, default=now)
-
-
-class PageCache(Base):
-    __tablename__ = "page_cache"
-    __table_args__ = (UniqueConstraint("url", "entity_key", name="uq_page"),)
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    url: Mapped[str] = mapped_column(String(2000))
-    entity_key: Mapped[str] = mapped_column(String(120))
-    content_hash: Mapped[str] = mapped_column(String(64))
-    items: Mapped[list] = mapped_column(JSON)
-    extraction: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    fetched_at: Mapped[datetime] = mapped_column(TS, default=now)
-
-
-# ------------------------------------------------------------------ jobs, sources, results
-
 class Job(Base):
     __tablename__ = "jobs"
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     tenant_id: Mapped[str] = mapped_column(String(32), index=True)
-    kind: Mapped[str] = mapped_column(String(32))                                # crawl | connector | ingest
+    kind: Mapped[str] = mapped_column(String(32))                                # site_* | connector (old: crawl, ingest)
     status: Mapped[str] = mapped_column(String(16), default="queued", index=True)  # queued|running|succeeded|failed|cancelled
     input: Mapped[dict] = mapped_column(JSON)
     result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
@@ -222,15 +179,6 @@ class Job(Base):
     heartbeat_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
 
 
-class JobFile(Base):
-    """Uploaded bytes for an ingest job; deleted when the job finishes (any worker can run the job)."""
-    __tablename__ = "job_files"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    job_id: Mapped[str] = mapped_column(String(32), index=True)
-    filename: Mapped[str] = mapped_column(String(300))
-    data: Mapped[bytes] = mapped_column(LargeBinary)
-
-
 class JobEvent(Base):
     __tablename__ = "job_events"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -241,12 +189,13 @@ class JobEvent(Base):
 
 
 class Source(Base):
+    """A tenant's schedule on a site action: the tick refreshes it every interval_minutes."""
     __tablename__ = "sources"
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     tenant_id: Mapped[str] = mapped_column(String(32), index=True)
     name: Mapped[str] = mapped_column(String(200))
-    kind: Mapped[str] = mapped_column(String(32))                                # crawl | connector
-    config: Mapped[dict] = mapped_column(JSON)
+    site_id: Mapped[str] = mapped_column(String(255))                            # an onboarded site …
+    action: Mapped[str] = mapped_column(String(64))                              # … and its locked list action
     interval_minutes: Mapped[int] = mapped_column(Integer, default=1440)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     next_run_at: Mapped[datetime | None] = mapped_column(TS, nullable=True, index=True)
@@ -255,28 +204,31 @@ class Source(Base):
 
 
 class Item(Base):
+    """Every stored item. Items belong to a site + action and are shared by every tenant: each refresh of that
+    action, whoever triggers it, updates the same rows. id = itm_ + sha256(site_id|action|item_key)[:24]."""
     __tablename__ = "items"
-    __table_args__ = (UniqueConstraint("tenant_id", "entity_key", "item_key", name="uq_item"),)
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    tenant_id: Mapped[str] = mapped_column(String(32))
+    __table_args__ = (UniqueConstraint("site_id", "action", "item_key", name="uq_item_site"),
+                      Index("ix_items_action", "site_id", "action", "seen_seq"),
+                      Index("ix_items_last_seen", "last_seen_at"))
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    site_id: Mapped[str] = mapped_column(String(255))
+    action: Mapped[str] = mapped_column(String(64))
     entity_key: Mapped[str] = mapped_column(String(120))
     item_key: Mapped[str] = mapped_column(String(500))                           # canonical link or fingerprint
     data: Mapped[dict] = mapped_column(JSON)
     content_hash: Mapped[str] = mapped_column(String(64))
-    source_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     first_seen_at: Mapped[datetime] = mapped_column(TS, default=now)
-    last_seen_at: Mapped[datetime] = mapped_column(TS, default=now)
-    changed_at: Mapped[datetime] = mapped_column(TS, default=now)
+    last_seen_at: Mapped[datetime] = mapped_column(TS, default=now)              # any run that saw it
+    updated_at: Mapped[datetime] = mapped_column(TS, default=now)                # its content last changed
+    seen_seq: Mapped[int] = mapped_column(Integer, default=0)                    # SiteAction.scrape_seq of the last refresh that saw it
+    job_id: Mapped[str | None] = mapped_column(String(32), nullable=True)        # last job that saw it
 
 
 class ItemChange(Base):
-    """Append-only change log; its id is the change-feed cursor."""
+    """Append-only change log for all items; its id is the change-feed cursor."""
     __tablename__ = "item_changes"
-    __table_args__ = (Index("ix_changes_tenant_id", "tenant_id", "id"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    tenant_id: Mapped[str] = mapped_column(String(32))
-    item_id: Mapped[int] = mapped_column(Integer)
-    entity_key: Mapped[str] = mapped_column(String(120))
+    item_id: Mapped[str] = mapped_column(String(32), index=True)
     change: Mapped[str] = mapped_column(String(16))                              # created | updated
     created_at: Mapped[datetime] = mapped_column(TS, default=now)
 
@@ -336,25 +288,6 @@ class ActionVersion(Base):
     created_at: Mapped[datetime] = mapped_column(TS, default=now)
     locked_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
     locked_by: Mapped[str | None] = mapped_column(String(320), nullable=True)
-
-
-class SiteItem(Base):
-    """Items of a list read action, shared by every tenant. id = itm_ + sha256(site_id|action|item_key)[:24]."""
-    __tablename__ = "site_items"
-    __table_args__ = (UniqueConstraint("site_id", "action", "item_key", name="uq_site_item"),
-                      Index("ix_site_items_action", "site_id", "action", "seen_seq"))
-    id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    site_id: Mapped[str] = mapped_column(String(255))
-    action: Mapped[str] = mapped_column(String(64))
-    item_key: Mapped[str] = mapped_column(String(500))
-    data: Mapped[dict] = mapped_column(JSON)
-    content_hash: Mapped[str] = mapped_column(String(64))
-    first_seen_at: Mapped[datetime] = mapped_column(TS, default=now)
-    last_seen_at: Mapped[datetime] = mapped_column(TS, default=now)
-    updated_at: Mapped[datetime] = mapped_column(TS, default=now)
-    seen_seq: Mapped[int] = mapped_column(Integer, default=0)                   # SiteAction.scrape_seq when last seen
-    version: Mapped[int | None] = mapped_column(Integer, nullable=True)        # action version that scraped it
-    job_id: Mapped[str | None] = mapped_column(String(32), nullable=True)      # last refresh job that saw it
 
 
 class AIVerdict(Base):

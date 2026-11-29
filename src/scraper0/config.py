@@ -47,18 +47,12 @@ class Settings(BaseSettings):
     bootstrap_admin_password: SecretStr | None = None
     bootstrap_groq_api_key: SecretStr | None = None
     bootstrap_groq_model: str = "meta-llama/llama-4-scout-17b-16e-instruct"
-    bootstrap_legacy_tenant: str = "hashtaglocal"
-
-    # --- legacy /api/v1/scrape: keyless calls map to this tenant while hashtaglocal-backend migrates
-    legacy_keyless: bool = False
-    legacy_tenant_slug: str = "hashtaglocal"
-    # X-Backend-Url allowlist for FETCH_EVENTS dedupe callbacks (SSRF guard), comma-separated
-    allowed_backend_urls: str = ""
 
     # --- jobs: thread (local worker), inline (run inside the submitting request), cloud_tasks (Cloud Run)
     job_mode: JobMode = "thread"
     job_workers: int = Field(2, ge=1, le=8)
     internal_token: SecretStr | None = None          # shared secret for /internal/* (Cloud Tasks / Scheduler)
+    recipe_export_dir: str | None = None             # when set, locking a version writes its recipe file here
     public_base_url: str = "http://127.0.0.1:5001"   # where Cloud Tasks calls back
     cloud_tasks_queue: str | None = None             # projects/<p>/locations/<l>/queues/<q>
     cloud_tasks_service_account: str | None = None
@@ -73,16 +67,16 @@ class Settings(BaseSettings):
     captcha_solver: Literal["llm", "easyocr", "auto"] = "llm"   # auto = easyocr when installed, else llm
     browser_headless: bool = True
 
-    # --- uploads
+    # --- BBMP complaint attachments (downloaded from media_url)
     max_upload_mb: int = 40
+    # Safety caps for one run of a recipe plan (core/plans.py). Paging normally ends at the API's reported total.
+    plan_max_requests: int = Field(300, ge=1, le=5000)
+    plan_max_pages: int = Field(200, ge=1, le=2000)
+    plan_max_items: int = Field(5000, ge=1, le=100000)
 
     @property
     def is_sqlite(self) -> bool:
         return self.database_url.startswith("sqlite")
-
-    @property
-    def backend_url_allowlist(self) -> set[str]:
-        return {u.strip().rstrip("/") for u in self.allowed_backend_urls.split(",") if u.strip()}
 
 
 @lru_cache
