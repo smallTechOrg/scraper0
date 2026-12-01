@@ -4,7 +4,8 @@ name: deploy-staging
 #   gh workflow run deploy-staging.yml --ref <branch> [-f target=both|api|dashboard]
 #   or Actions → deploy-staging → Run workflow → pick the branch (the button appears once this file is on main)
 # Only the container images change: service settings, secrets, database, queue and scheduler are
-# set up once by deploy/deploy.sh and are left untouched here.
+# set up once by deploy/deploy.sh and are left untouched here. One exception: SCRAPER0_SECRET_KEY_PREVIOUS is
+# mounted from scraper0-staging-secret-key-previous while that secret exists (key rotation, docs/deploy.md).
 # Auth: GitHub OIDC → Workload Identity (provider scraper0-github, this repo only) → scraper0-deploy-staging,
 # which can only deploy the two scraper0 staging services and push to the scraper0 image repository.
 
@@ -31,6 +32,7 @@ env:
   REPO: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT }}/scraper0
   API_SERVICE: scraper0-staging-api
   WEB_SERVICE: scraper0-staging-web
+  PREVIOUS_KEY_SECRET: scraper0-staging-secret-key-previous
 
 jobs:
   test:
@@ -70,11 +72,26 @@ jobs:
           tags: ${{ env.REPO }}/api:${{ steps.tag.outputs.tag }}
           cache-from: type=gha,scope=api
           cache-to: type=gha,mode=max,scope=api
-      - name: Deploy API (image only)
+      - name: Deploy API (image, + SCRAPER0_SECRET_KEY_PREVIOUS while a key rotation is in progress)
         if: (inputs.target || 'both') != 'dashboard'
         run: |
+          # Key rotation (docs/deploy.md): mount scraper0-staging-secret-key-previous when it exists, drop the
+          # mount once it is deleted. Only metadata is read here, never a secret value.
+          rotation=()
+          if err="$(gcloud secrets describe "$PREVIOUS_KEY_SECRET" --format='value(name)' 2>&1 >/dev/null)"; then
+            echo "Key rotation in progress: mounting SCRAPER0_SECRET_KEY_PREVIOUS from $PREVIOUS_KEY_SECRET"
+            rotation=(--update-secrets "SCRAPER0_SECRET_KEY_PREVIOUS=${PREVIOUS_KEY_SECRET}:latest")
+          elif grep -q NOT_FOUND <<<"$err"; then
+            if gcloud run services describe "$API_SERVICE" --region "$REGION" --format=json \
+                | jq -e '[.spec.template.spec.containers[0].env[]?.name] | index("SCRAPER0_SECRET_KEY_PREVIOUS")' >/dev/null; then
+              echo "Key rotation finished: removing SCRAPER0_SECRET_KEY_PREVIOUS"
+              rotation=(--remove-secrets SCRAPER0_SECRET_KEY_PREVIOUS)
+            fi
+          else
+            echo "::warning::Cannot check secret $PREVIOUS_KEY_SECRET (the deployer needs roles/secretmanager.viewer); SCRAPER0_SECRET_KEY_PREVIOUS left as it is"
+          fi
           gcloud run services update "$API_SERVICE" --region "$REGION" --quiet \
-            --image "$REPO/api:${{ steps.tag.outputs.tag }}"
+            --image "$REPO/api:${{ steps.tag.outputs.tag }}" "${rotation[@]}"
 
       - name: API URL (compiled into the dashboard)
         id: api

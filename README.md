@@ -40,7 +40,7 @@ The local database is SQLite under `./data`. Jobs run in a local worker pool, an
 uv run pytest                     # offline suite (no network, no AI)
 uv run pytest -m network          # live portal checks
 uv run ruff check src tests
-uv run scraper0 --help            # migrate | tick | create-admin | create-tenant | create-api-key | gen-secret-key
+uv run scraper0 --help            # migrate | tick | create-admin | create-tenant | create-api-key | gen-secret-key | reencrypt-secrets
 ```
 
 ## Using the API

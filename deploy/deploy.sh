@@ -6,6 +6,7 @@
 # Creates (if missing) everything for the stage, all named scraper0-<stage>-*:
 #   - database + user on the shared Cloud SQL instance (private IP, Direct VPC egress)
 #   - secrets (generated, never printed): db url, Fernet key, internal token, admin password
+#     (+ scraper0-<stage>-secret-key-previous is mounted when it exists: key rotation, docs/deploy.md)
 #   - a service account that can read only those secrets and enqueue to its own queue
 #   - Cloud Tasks queue, API + web Cloud Run services, Cloud Scheduler tick
 set -euo pipefail
@@ -90,6 +91,16 @@ for s in db-url secret-key internal-token admin-password; do
   gc secrets add-iam-policy-binding "$(secret_name $s)" --member "serviceAccount:$SA" \
     --role roles/secretmanager.secretAccessor >/dev/null
 done
+API_SECRETS="SCRAPER0_DATABASE_URL=$(secret_name db-url):latest,SCRAPER0_SECRET_KEY=$(secret_name secret-key):latest,SCRAPER0_INTERNAL_TOKEN=$(secret_name internal-token):latest,SCRAPER0_BOOTSTRAP_ADMIN_PASSWORD=$(secret_name admin-password):latest"
+# Key rotation (docs/deploy.md): while scraper0-<stage>-secret-key-previous exists, mount it as
+# SCRAPER0_SECRET_KEY_PREVIOUS. Never created here. Once it is deleted, the next deploy drops the mount
+# (--set-secrets below replaces the whole list).
+if gc secrets describe "$(secret_name secret-key-previous)" >/dev/null 2>&1; then
+  echo "    key rotation in progress: mounting SCRAPER0_SECRET_KEY_PREVIOUS from $(secret_name secret-key-previous)"
+  gc secrets add-iam-policy-binding "$(secret_name secret-key-previous)" --member "serviceAccount:$SA" \
+    --role roles/secretmanager.secretAccessor >/dev/null
+  API_SECRETS+=",SCRAPER0_SECRET_KEY_PREVIOUS=$(secret_name secret-key-previous):latest"
+fi
 
 echo "==> Cloud Tasks queue"
 gc tasks queues describe "$QUEUE" --location "$REGION" >/dev/null 2>&1 || \
@@ -108,7 +119,7 @@ gc run deploy "$API_SERVICE" --image "$REPO/api:$TAG" --region "$REGION" --servi
   --min-instances 0 --max-instances 1 --cpu-boost \
   --network "$VPC_NETWORK" --subnet "$VPC_SUBNET" --vpc-egress private-ranges-only \
   --set-env-vars "^|^SCRAPER0_ENV=${STAGE}|SCRAPER0_JOB_MODE=cloud_tasks|SCRAPER0_DB_POOL_SIZE=2|SCRAPER0_DB_MAX_OVERFLOW=1|SCRAPER0_COOKIE_SECURE=true|SCRAPER0_BOOTSTRAP_ADMIN_EMAIL=${ADMIN_EMAIL}|SCRAPER0_CLOUD_TASKS_QUEUE=projects/${PROJECT}/locations/${REGION}/queues/${QUEUE}" \
-  --set-secrets "SCRAPER0_DATABASE_URL=$(secret_name db-url):latest,SCRAPER0_SECRET_KEY=$(secret_name secret-key):latest,SCRAPER0_INTERNAL_TOKEN=$(secret_name internal-token):latest,SCRAPER0_BOOTSTRAP_ADMIN_PASSWORD=$(secret_name admin-password):latest"
+  --set-secrets "$API_SECRETS"
 API_URL="$(gc run services describe "$API_SERVICE" --region "$REGION" --format 'value(status.url)')"
 
 echo "==> build + deploy dashboard (API URL is compiled into the Next.js rewrites)"
