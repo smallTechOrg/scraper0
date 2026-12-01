@@ -48,6 +48,78 @@ s scraper0-groq-key      ''   # optional: a Groq key to pre-seed a shared provid
 **Back up `scraper0-secret-key`.** Without it, stored AI keys and BBMP sessions can't be decrypted. You would have to
 re-enter the keys, and the BBMP sessions just log in again.
 
+### Rotating `SCRAPER0_SECRET_KEY`
+
+The Fernet key encrypts, at rest:
+
+| Column | What |
+|---|---|
+| `ai_providers.api_key_enc` | AI provider API keys (shared and tenant BYO) |
+| `connector_state.value_enc` | connector and site sessions (e.g. BBMP login cookies) |
+| `jobs.input["auth_enc"]` | portal credentials submitted with jobs |
+
+`SCRAPER0_SECRET_KEY_PREVIOUS` (optional) holds the key being retired. The API encrypts only with
+`SCRAPER0_SECRET_KEY` and decrypts with either. While it is set, every API startup re-encrypts all three columns under
+the current key: one transaction per table, values already under the current key are skipped (so it is idempotent), and
+values that neither key decrypts are left untouched. The log has one `secret_key_reencrypt` line per column with counts
+only (`total`, `current`, `reencrypted`, `undecryptable`), never values.
+
+In Cloud Run, `SCRAPER0_SECRET_KEY_PREVIOUS` comes from the Secret Manager secret
+`scraper0-<stage>-secret-key-previous`. `deploy/deploy.sh` mounts it (and grants the runtime service account access to
+it) only while that secret exists, and drops the mount once it is gone. The staging workflow does the same, provided the
+deployer service account can read secret metadata (`roles/secretmanager.viewer`); otherwise it warns and leaves the
+mount as it is.
+
+Never print a key. Every command below pipes values straight from one secret into another.
+
+```bash
+P=ai-agent-boilerplate0; STAGE=staging; N=scraper0-$STAGE        # or STAGE=production
+gc() { gcloud --project "$P" "$@"; }
+
+# 1. Keep the current key as the "previous" key.
+gc secrets versions access latest --secret $N-secret-key | gc secrets create $N-secret-key-previous --data-file=-
+
+# 2. Deploy. The new revision mounts SCRAPER0_SECRET_KEY_PREVIOUS (still equal to the current key, so the
+#    startup pass finds nothing to re-encrypt).
+STAGE=$STAGE ADMIN_EMAIL=<admin email> ./deploy/deploy.sh
+
+# 3. Add the new key as the latest version of the current secret.
+uv run --quiet scraper0 gen-secret-key | tr -d '\n' | gc secrets versions add $N-secret-key --data-file=-
+
+# 4. Deploy again. The new revision reads the new key, decrypts old values with the previous one, and re-encrypts
+#    every column on startup.
+STAGE=$STAGE ADMIN_EMAIL=<admin email> ./deploy/deploy.sh
+
+# 5. Check the counts: `undecryptable` should be 0 for every column.
+gc logging read "resource.labels.service_name=\"$N-api\" AND jsonPayload.event=\"secret_key_reencrypt\"" \
+  --limit 6 --format 'value(timestamp, jsonPayload.column, jsonPayload.total, jsonPayload.reencrypted, jsonPayload.undecryptable)'
+
+# 6. Retire the old key: delete the previous secret, deploy (the mount is dropped), and disable the old version(s)
+#    of the current secret.
+gc secrets delete $N-secret-key-previous
+STAGE=$STAGE ADMIN_EMAIL=<admin email> ./deploy/deploy.sh
+gc secrets versions list $N-secret-key                 # then: gc secrets versions disable <old version> --secret $N-secret-key
+```
+
+Step 2 comes before step 3 on purpose: Cloud Run resolves `:latest` whenever an instance starts, so once the new key
+version exists, any cold start must already have the previous key mounted.
+
+Before step 6, make sure a startup after the last old-key write reported `reencrypted=0`: a revision that was still
+draining during step 4 may have written a few values with the old key. Any later cold start, or one more deploy,
+re-runs the pass. To run it by hand against a database you can reach (exit code 1 if anything can't be decrypted):
+
+```bash
+export SCRAPER0_ENV=$STAGE SCRAPER0_DATABASE_URL=<a URL you can reach>
+export SCRAPER0_SECRET_KEY="$(gc secrets versions access latest --secret $N-secret-key)"
+export SCRAPER0_SECRET_KEY_PREVIOUS="$(gc secrets versions access latest --secret $N-secret-key-previous)"
+uv run scraper0 reencrypt-secrets      # prints counts only
+unset SCRAPER0_SECRET_KEY SCRAPER0_SECRET_KEY_PREVIOUS
+```
+
+A value counted as `undecryptable` was encrypted with neither key, so it was already unreadable before the rotation.
+To fix it, re-enter that AI provider's key in the dashboard. Sessions log in again on their own, and a job whose
+credentials can't be read fails and has to be resubmitted.
+
 ## 3. Deploy
 
 ```bash

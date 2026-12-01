@@ -35,6 +35,9 @@ class Settings(BaseSettings):
 
     # --- crypto: Fernet key encrypting AI keys / portal credentials at rest. Required outside local/test.
     secret_key: SecretStr | None = None
+    # Set only during a rotation: the key being retired. Still decrypts; never encrypts. On startup every stored
+    # value is re-encrypted under secret_key (services/key_rotation.py), then this can be removed.
+    secret_key_previous: SecretStr | None = None
 
     # --- dashboard sessions
     session_days: int = 14

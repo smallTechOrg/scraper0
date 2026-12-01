@@ -1,4 +1,4 @@
-"""scraper0 command line: serve | migrate | tick | export-recipes | import-recipes | create-admin | create-tenant | create-api-key | gen-secret-key."""
+"""scraper0 command line: serve | migrate | tick | export-recipes | import-recipes | create-admin | create-tenant | create-api-key | gen-secret-key | reencrypt-secrets."""
 from __future__ import annotations
 
 import argparse
@@ -34,6 +34,8 @@ def main(argv: list[str] | None = None) -> None:
     i.add_argument("path")
     i.add_argument("--lock", action="store_true", help="lock the imported versions (default: add them as drafts)")
     sub.add_parser("gen-secret-key", help="print a new Fernet key for SCRAPER0_SECRET_KEY")
+    sub.add_parser("reencrypt-secrets", help="re-encrypt stored secrets under SCRAPER0_SECRET_KEY (decrypting with "
+                   "SCRAPER0_SECRET_KEY_PREVIOUS); prints counts only; exit 1 if any value can't be decrypted")
     args = ap.parse_args(argv)
 
     if args.cmd == "gen-secret-key":
@@ -58,6 +60,18 @@ def main(argv: list[str] | None = None) -> None:
     from scraper0.db.session import session_scope
     if args.cmd == "migrate":
         print("migrated")
+    elif args.cmd == "reencrypt-secrets":
+        from scraper0.services.key_rotation import reencrypt_all
+        bad = False
+        for column, c in reencrypt_all().items():
+            if "failed" in c:
+                print(f"{column}: failed ({c['failed']})")
+            else:
+                print(f"{column}: {c['total']} encrypted, {c['current']} already current, "
+                      f"{c['reencrypted']} re-encrypted, {c['undecryptable']} undecryptable")
+            bad = bad or "failed" in c or c.get("undecryptable", 0) > 0
+        if bad:
+            sys.exit(1)
     elif args.cmd == "tick":
         from scraper0.jobs.scheduler import tick
         print(tick())

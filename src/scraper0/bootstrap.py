@@ -57,7 +57,18 @@ def seed() -> None:
     seed_plan_actions()          # shipped action plans as draft actions (an admin locks them)
 
 
+def rotate_secret_key() -> None:
+    """While SCRAPER0_SECRET_KEY_PREVIOUS is set, re-encrypt stored secrets under the current key (idempotent).
+    Never blocks startup: values the old key still decrypts keep working until the next boot retries."""
+    from scraper0.core.crypto import has_previous_key
+    if not has_previous_key():
+        return
+    from scraper0.services.key_rotation import reencrypt_all
+    reencrypt_all()
+
+
 def startup() -> None:
     if get_settings().auto_migrate:
         migrate()
+    rotate_secret_key()
     seed()
