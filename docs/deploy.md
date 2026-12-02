@@ -43,6 +43,16 @@ s scraper0-secret-key    "$(uv run scraper0 gen-secret-key)"        # Fernet key
 s scraper0-internal-token "$(openssl rand -base64 36)"
 ```
 
+### router0 token (once per stage)
+
+Every LLM call goes through router0. scraper0 has its own router0 token per stage in Secret Manager
+`scraper0-<stage>-router0-api-key` (value added by hand; `scraper0-<stage>-run` may read it, infra
+`product_scraper0.tf`). `deploy/deploy.sh` and `deploy-staging.yml` mount it as `SCRAPER0_ROUTER0_API_KEY`, and every
+API start writes it into every router0 AI-provider row whose stored key differs (`bootstrap.sync_router0_key`; the log
+line `router0_key_synced` has counts and row ids only). So while it is set it is the source of truth: a key changed in
+the dashboard is replaced at the next start, for shared rows and tenant rows alike. Rotate: add a secret version, then
+redeploy (or start a new revision).
+
 ### Sign-in: the Zer0 client secret (once)
 
 scraper0 signs people in with Google through Zer0, like every Zer0 agent. It is Zer0's OIDC client `scraper0` (one

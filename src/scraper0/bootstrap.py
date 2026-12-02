@@ -56,8 +56,34 @@ def rotate_secret_key() -> None:
     reencrypt_all()
 
 
+def sync_router0_key() -> dict:
+    """While SCRAPER0_ROUTER0_API_KEY is set it is the key of every router0 AI-provider row (shared and per tenant):
+    a row whose stored key differs, or cannot be decrypted, is re-encrypted with it. Idempotent; runs at every start,
+    so rotating is a new secret version plus a redeploy. Logs row ids and counts only, never a key."""
+    st = get_settings()
+    key = st.router0_api_key.get_secret_value().strip() if st.router0_api_key else ""
+    if not key:
+        return {"total": 0, "updated": 0}
+    from scraper0.core.crypto import CryptoError, decrypt, encrypt
+    from scraper0.core.llm import ROUTER0
+    updated: list[str] = []
+    with session_scope() as s:
+        rows = list(s.scalars(select(AIProvider).where(AIProvider.kind == ROUTER0).order_by(AIProvider.id)))
+        for p in rows:
+            try:
+                same = decrypt(p.api_key_enc) == key
+            except CryptoError:
+                same = False
+            if not same:
+                p.api_key_enc = encrypt(key)
+                updated.append(p.id)
+    log.info("router0_key_synced", total=len(rows), updated=len(updated), updated_ids=updated)
+    return {"total": len(rows), "updated": len(updated)}
+
+
 def startup() -> None:
     if get_settings().auto_migrate:
         migrate()
     rotate_secret_key()
     seed()
+    sync_router0_key()

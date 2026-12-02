@@ -85,6 +85,8 @@ PATCH  /v1/ai/providers/{id} (admin)      {enabled?, is_default?, model?, vision
 DELETE /v1/ai/providers/{id} (admin)      → 204
 POST   /v1/ai/providers/{id}/test (admin) → {"data": {"ok": bool, "latency_ms", "error"?}}
 GET    /v1/ai/usage?days=30               → {"data": {"total_usd", "by_day": [{day, usd, calls}], "by_purpose": [{purpose, usd, calls}], "budget_usd"}}
+While `SCRAPER0_ROUTER0_API_KEY` is set (scraper0's own router0 token), every API start writes it into every router0
+provider row, shared and per tenant; a key set through these endpoints lasts only until the next start.
 ProviderPublic = {id, name, kind, model, vision_model, base_url, enabled, is_default, price_in_per_mtok, price_out_per_mtok, key_hint ("…ab12"), scope ("shared"|"tenant")}
 kind = router0 (rows from before router0 keep their old kind, disabled and never used); base_url = the router0 endpoint
 
