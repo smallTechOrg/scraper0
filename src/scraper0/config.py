@@ -48,8 +48,11 @@ class Settings(BaseSettings):
     # --- bootstrap (first boot only; then managed in the dashboard)
     bootstrap_admin_email: str | None = None
     bootstrap_admin_password: SecretStr | None = None
-    bootstrap_groq_api_key: SecretStr | None = None
-    bootstrap_groq_model: str = "meta-llama/llama-4-scout-17b-16e-instruct"
+    bootstrap_router0_api_key: SecretStr | None = None   # seeds a shared router0 provider on an empty install
+    bootstrap_router0_model: str = "claude-haiku-5-5"
+
+    # --- AI: every LLM call goes through router0, smallTech's OpenAI-compatible gateway (core/llm.py)
+    router0_base_url: str = "https://api.router0.smalltech.in/v1"
 
     # --- jobs: thread (local worker), inline (run inside the submitting request), cloud_tasks (Cloud Run)
     job_mode: JobMode = "thread"

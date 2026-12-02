@@ -87,7 +87,7 @@ export default function AiPage() {
                   emptyTitle="No keys of your own"
                   emptyDescription={
                     canAdmin
-                      ? "Add a Groq, Anthropic or OpenAI-compatible key to use your own account."
+                      ? "Add your own router0 key to use your own router0 account."
                       : "A workspace admin can add your own provider key."
                   }
                   emptyAction={

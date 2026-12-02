@@ -1,8 +1,6 @@
-"""Startup: migrate, then seed what an empty install needs (platform admin, shared Groq provider, code actions).
+"""Startup: migrate, then seed what an empty install needs (platform admin, shared router0 provider, code actions).
 Every step is idempotent."""
 from __future__ import annotations
-
-import os
 
 import structlog
 from sqlalchemy import select
@@ -12,9 +10,6 @@ from scraper0.db.models import AIProvider, User
 from scraper0.db.session import get_engine, session_scope
 
 log = structlog.get_logger(__name__)
-
-GROQ_PRICES = (0.11, 0.34)   # llama-4-scout USD / 1M tokens (editable in the dashboard)
-
 
 def migrate() -> None:
     from alembic import command
@@ -44,13 +39,12 @@ def seed() -> None:
             if s.scalar(select(User).where(User.email == email)) is None:
                 auth_svc.create_user(s, email, st.bootstrap_admin_password.get_secret_value(), "Admin", True)
                 log.info("bootstrap_admin_created", email=email)
-        key = st.bootstrap_groq_api_key.get_secret_value() if st.bootstrap_groq_api_key else os.getenv("GROQ_API_KEY")
+        key = st.bootstrap_router0_api_key.get_secret_value() if st.bootstrap_router0_api_key else None
         if key and s.scalar(select(AIProvider).where(AIProvider.tenant_id.is_(None))) is None:
-            ai_svc.create_provider(s, None, {"name": "Groq (shared)", "kind": "groq", "model": st.bootstrap_groq_model,
-                                             "vision_model": st.bootstrap_groq_model, "api_key": key,
-                                             "price_in_per_mtok": GROQ_PRICES[0], "price_out_per_mtok": GROQ_PRICES[1],
+            ai_svc.create_provider(s, None, {"name": "router0 (shared)", "model": st.bootstrap_router0_model,
+                                             "vision_model": st.bootstrap_router0_model, "api_key": key,
                                              "is_default": True})
-            log.info("bootstrap_groq_provider_created")
+            log.info("bootstrap_router0_provider_created")
     from scraper0.services.sites import seed_code_actions
     seed_code_actions()          # v2: connector actions as locked version 1
     from scraper0.services.sites import seed_plan_actions

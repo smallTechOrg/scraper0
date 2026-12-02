@@ -81,9 +81,9 @@ def _seed():
         s.add(t)
         s.flush()
         s.add_all([
-            AIProvider(id="p-old", tenant_id=None, name="a", kind="groq", model="m", api_key_enc=enc(old, "gsk-old")),
-            AIProvider(id="p-new", tenant_id=t.id, name="b", kind="groq", model="m", api_key_enc=enc(new, "gsk-new")),
-            AIProvider(id="p-bad", tenant_id=t.id, name="c", kind="groq", model="m", api_key_enc=enc(other, "gsk-x")),
+            AIProvider(id="p-old", tenant_id=None, name="a", kind="router0", model="m", api_key_enc=enc(old, "r0-old")),
+            AIProvider(id="p-new", tenant_id=t.id, name="b", kind="router0", model="m", api_key_enc=enc(new, "r0-new")),
+            AIProvider(id="p-bad", tenant_id=t.id, name="c", kind="router0", model="m", api_key_enc=enc(other, "r0-x")),
             ConnectorState(tenant_id=t.id, connector="bbmp", key="session", value_enc=enc(old, '{"cookies": 1}')),
             ConnectorState(tenant_id=t.id, connector="site:x", key="session", value_enc=enc(new, "s2")),
             Job(id="j-old", tenant_id=t.id, kind="site_write",
@@ -110,12 +110,12 @@ def test_reencrypt_all_rotates_every_column_idempotently(use_keys):
     }
     logged = json.dumps(logs)
     assert len(logs) == 3 and all(e["event"] == "secret_key_reencrypt" for e in logs)
-    for secret in ("gsk-old", "hunter2", "cookies", OLD, NEW, "p-old", "j-old", tenant_id):
+    for secret in ("r0-old", "hunter2", "cookies", OLD, NEW, "p-old", "j-old", tenant_id):
         assert secret not in logged                                  # counts only
 
     new = Fernet(NEW.encode())                                       # readable with the new key alone
     with session_scope() as s:
-        assert new.decrypt(s.get(AIProvider, "p-old").api_key_enc.encode()) == b"gsk-old"
+        assert new.decrypt(s.get(AIProvider, "p-old").api_key_enc.encode()) == b"r0-old"
         state = s.get(ConnectorState, (tenant_id, "bbmp", "session")).value_enc
         assert new.decrypt(state.encode()) == b'{"cookies": 1}'
         job = s.get(Job, "j-old")
@@ -176,4 +176,4 @@ def test_cli_reencrypt_secrets(use_keys, monkeypatch, capsys):
     assert e.value.code == 1
     out = capsys.readouterr().out
     assert "ai_providers.api_key_enc: 3 encrypted, 1 already current, 1 re-encrypted, 1 undecryptable" in out
-    assert "gsk-old" not in out and "hunter2" not in out and NEW not in out
+    assert "r0-old" not in out and "hunter2" not in out and NEW not in out

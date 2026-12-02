@@ -69,8 +69,8 @@ export interface CreatedApiKey {
   key: string;
 }
 
-export type ProviderKind = "groq" | "anthropic" | "openai_compat";
-export const PROVIDER_KINDS: ProviderKind[] = ["groq", "anthropic", "openai_compat"];
+/** Every LLM call goes through router0. Older kinds may still be listed (disabled, never used). */
+export type ProviderKind = "router0" | (string & {});
 
 export interface ProviderPublic {
   id: string;
@@ -89,16 +89,14 @@ export interface ProviderPublic {
 
 export interface ProviderCreate {
   name: string;
-  kind: ProviderKind;
   model: string;
   vision_model?: string;
-  base_url?: string;
   api_key: string;
   price_in_per_mtok?: number;
   price_out_per_mtok?: number;
 }
 
-export type ProviderPatch = Partial<Omit<ProviderCreate, "kind">> & {
+export type ProviderPatch = Partial<ProviderCreate> & {
   enabled?: boolean;
   is_default?: boolean;
 };

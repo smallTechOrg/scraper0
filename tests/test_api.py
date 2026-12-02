@@ -100,9 +100,9 @@ def onboard(app, admin: TestClient, slug="acme", budget=5.0):
     return c, r.json()["data"]["user"]
 
 
-def add_shared_groq(admin):
+def add_shared_router0(admin):
     r = admin.post("/v1/admin/ai/providers", headers=H, json={
-        "name": "Groq", "kind": "groq", "model": "llama", "api_key": "gsk_secret_value_1234",
+        "name": "router0", "model": "claude-haiku-5-5", "api_key": "r0_secret_value_1234",
         "price_in_per_mtok": 1.0, "price_out_per_mtok": 2.0})
     assert r.status_code == 201, r.text
     return r.json()["data"]
@@ -186,11 +186,12 @@ def test_api_keys_and_isolation(app, site, fake_llm):
 
 def test_shared_provider_metering_budget_and_byo(app, fake_llm):
     admin = login(app)
-    add_shared_groq(admin)
+    add_shared_router0(admin)
     ann, _ = onboard(app, admin, budget=0.004)
     pv = ann.get("/v1/ai/providers").json()["data"]
     assert pv["active"]["scope"] == "shared" and pv["active"]["key_hint"] == "…1234"
-    assert "gsk_secret" not in json.dumps(pv)
+    assert "r0_secret" not in json.dumps(pv)
+    assert pv["active"]["kind"] == "router0" and pv["active"]["base_url"] == "https://api.router0.smalltech.in/v1"
     tid = ann.get("/v1/tenant").json()["data"]["id"]
     from scraper0.services.ai import AIClient, BudgetExceeded
     ai = AIClient(tid)
@@ -202,8 +203,8 @@ def test_shared_provider_metering_budget_and_byo(app, fake_llm):
     u = ann.get("/v1/ai/usage").json()["data"]
     assert u["by_purpose"][0]["calls"] == 3 and abs(u["total_usd"] - 0.0042) < 1e-9
     # BYO key: takes over and is not limited by the shared budget
-    r = ann.post("/v1/ai/providers", headers=H, json={"name": "Mine", "kind": "anthropic", "model": "claude-haiku-5-5",
-                                                       "api_key": "sk-ant-mine-9999"})
+    r = ann.post("/v1/ai/providers", headers=H, json={"name": "Mine", "model": "claude-sonnet-5-5",
+                                                       "api_key": "r0-mine-9999"})
     assert r.status_code == 201
     assert ann.get("/v1/ai/providers").json()["data"]["active"]["name"] == "Mine"
     ai.text("hi")
@@ -213,11 +214,16 @@ def test_shared_provider_metering_budget_and_byo(app, fake_llm):
 
 def test_provider_validation(app):
     admin = login(app)
-    bad = admin.post("/v1/admin/ai/providers", headers=H, json={"name": "x", "kind": "openai_compat", "model": "m",
-                                                                "api_key": "k", "base_url": "http://insecure"})
+    # Only router0: no other kind, and the endpoint can't be changed.
+    for kind in ("groq", "anthropic", "openai_compat", "nope"):
+        assert admin.post("/v1/admin/ai/providers", headers=H, json={"name": "x", "kind": kind, "model": "m",
+                                                                     "api_key": "k"}).status_code == 422
+    bad = admin.post("/v1/admin/ai/providers", headers=H, json={"name": "x", "model": "m", "api_key": "k",
+                                                                "base_url": "https://api.openai.example/v1"})
     assert bad.status_code == 422
-    assert admin.post("/v1/admin/ai/providers", headers=H, json={"name": "x", "kind": "nope", "model": "m",
-                                                                 "api_key": "k"}).status_code == 422
+    ok = admin.post("/v1/admin/ai/providers", headers=H, json={"name": "x", "kind": "router0", "model": "m",
+                                                               "api_key": "k"})
+    assert ok.status_code == 201 and ok.json()["data"]["kind"] == "router0"
 
 
 # ------------------------------------------------------------------ jobs, change feed, SSE

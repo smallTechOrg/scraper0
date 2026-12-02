@@ -71,8 +71,8 @@ def tenants(app):
 
 
 def add_shared_ai(admin):
-    r = admin.post("/v1/admin/ai/providers", headers=H, json={"name": "Groq", "kind": "groq", "model": "llama",
-                                                               "api_key": "gsk_secret_value_1234"})
+    r = admin.post("/v1/admin/ai/providers", headers=H, json={"name": "router0", "model": "claude-haiku-5-5",
+                                                               "api_key": "r0_secret_value_1234"})
     assert r.status_code == 201, r.text
 
 

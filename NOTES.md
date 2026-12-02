@@ -41,8 +41,14 @@ Working notes on how the current system behaves and why. The contracts are in `s
 
 ## Schema
 
-There is a single Alembic baseline (`migrations/versions/0001_baseline.py`). A database built from an older history
-must be reset before deploying.
+Alembic: the baseline (`migrations/versions/0001_baseline.py`) and `0002_router0_only` (AI providers that call router0
+become kind `router0`; any other provider is disabled). A database built from an older history than the baseline must
+be reset before deploying.
+
+## AI: router0 only
+
+Every LLM call goes through router0 (`core/llm.py`). Groq, Anthropic and arbitrary OpenAI-compatible endpoints were
+removed; a provider row is a router0 key plus router0 model names, and rows of another kind are never used.
 
 ## Running the checks
 

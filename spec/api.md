@@ -51,13 +51,13 @@ POST   /v1/api-keys        (admin)        {name} → 201 {"data": {id, name, pre
 DELETE /v1/api-keys/{id}   (admin)        → 204 (revoke)
 
 GET    /v1/ai/providers                   → {"data": {"shared": [ProviderPublic], "own": [ProviderPublic], "active": ProviderPublic|null}}
-POST   /v1/ai/providers    (admin)        {name, kind, model, vision_model?, base_url?, api_key, price_in_per_mtok?, price_out_per_mtok?} → 201  (BYO key)
+POST   /v1/ai/providers    (admin)        {name, model, vision_model?, api_key, price_in_per_mtok?, price_out_per_mtok?} → 201  (BYO router0 key; kind, if sent, must be router0; base_url is refused)
 PATCH  /v1/ai/providers/{id} (admin)      {enabled?, is_default?, model?, vision_model?, api_key?, …} → 200
 DELETE /v1/ai/providers/{id} (admin)      → 204
 POST   /v1/ai/providers/{id}/test (admin) → {"data": {"ok": bool, "latency_ms", "error"?}}
 GET    /v1/ai/usage?days=30               → {"data": {"total_usd", "by_day": [{day, usd, calls}], "by_purpose": [{purpose, usd, calls}], "budget_usd"}}
 ProviderPublic = {id, name, kind, model, vision_model, base_url, enabled, is_default, price_in_per_mtok, price_out_per_mtok, key_hint ("…ab12"), scope ("shared"|"tenant")}
-kind ∈ groq | anthropic | openai_compat
+kind = router0 (rows from before router0 keep their old kind, disabled and never used); base_url = the router0 endpoint
 
 GET    /v1/entities                       → {"data": [EntitySpec]}     (built-in + this tenant's)
 PUT    /v1/entities/{name} (admin)        {description, fields:[{name,type,required?,description?,choices?,weight?}]} → {"data": EntitySpec}  (version bumps)
