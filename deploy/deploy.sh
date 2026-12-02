@@ -23,6 +23,8 @@ set -euo pipefail
 : "${ZER0_ISSUER:=https://zer0.smalltech.in}"
 : "${ZER0_TENANT:=smalltech}"
 : "${ZER0_CLIENT_ID:=scraper0}"
+: "${ZER0_AUTO_JOIN_TENANT:=smalltech}"   # first-time Zer0 editors join this scraper0 tenant as member
+: "${ZER0_AUTO_JOIN_DOMAIN:=smalltech.in}"
 ZER0_SECRET="scraper0-zer0-client-secret"     # one Zer0 client for staging and production
 # The dashboard's public name. Production: scraper0.smalltech.in (Cloud Run domain mapping, infra repo). Staging has
 # none and uses its run.app URL. The Zer0 redirect URI is <dashboard URL>/auth/zer0/callback: register it in Zer0.
@@ -139,7 +141,7 @@ gc run deploy "$API_SERVICE" --image "$REPO/api:$TAG" --region "$REGION" --servi
   --allow-unauthenticated --port 8080 --timeout 3600 --cpu 1 --memory 2Gi --concurrency 20 \
   --min-instances 0 --max-instances 1 --cpu-boost \
   --network "$VPC_NETWORK" --subnet "$VPC_SUBNET" --vpc-egress private-ranges-only \
-  --set-env-vars "^|^SCRAPER0_ENV=${STAGE}|SCRAPER0_JOB_MODE=cloud_tasks|SCRAPER0_DB_POOL_SIZE=2|SCRAPER0_DB_MAX_OVERFLOW=1|SCRAPER0_COOKIE_SECURE=true|SCRAPER0_ZER0_ISSUER=${ZER0_ISSUER}|SCRAPER0_ZER0_TENANT=${ZER0_TENANT}|SCRAPER0_ZER0_CLIENT_ID=${ZER0_CLIENT_ID}|SCRAPER0_CLOUD_TASKS_QUEUE=projects/${PROJECT}/locations/${REGION}/queues/${QUEUE}" \
+  --set-env-vars "^|^SCRAPER0_ENV=${STAGE}|SCRAPER0_JOB_MODE=cloud_tasks|SCRAPER0_DB_POOL_SIZE=2|SCRAPER0_DB_MAX_OVERFLOW=1|SCRAPER0_COOKIE_SECURE=true|SCRAPER0_ZER0_ISSUER=${ZER0_ISSUER}|SCRAPER0_ZER0_TENANT=${ZER0_TENANT}|SCRAPER0_ZER0_CLIENT_ID=${ZER0_CLIENT_ID}|SCRAPER0_ZER0_AUTO_JOIN_TENANT=${ZER0_AUTO_JOIN_TENANT}|SCRAPER0_ZER0_AUTO_JOIN_DOMAIN=${ZER0_AUTO_JOIN_DOMAIN}|SCRAPER0_CLOUD_TASKS_QUEUE=projects/${PROJECT}/locations/${REGION}/queues/${QUEUE}" \
   --set-secrets "$API_SECRETS"
 API_URL="$(gc run services describe "$API_SERVICE" --region "$REGION" --format 'value(status.url)')"
 

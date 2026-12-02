@@ -127,6 +127,61 @@ def test_existing_user_is_linked_by_email_and_keeps_memberships(app):
     assert error_of(r) == "conflict"
 
 
+@pytest.fixture
+def auto_join(monkeypatch):
+    st = get_settings()
+    monkeypatch.setattr(st, "zer0_auto_join_tenant", "smalltech")
+    monkeypatch.setattr(st, "zer0_auto_join_domain", "smalltech.in")
+    with session_scope() as s:
+        s.add(Tenant(slug="smalltech", name="smallTech"))
+
+
+def _tenants(c):
+    return [(x["slug"], x["role"]) for x in c.get("/v1/auth/me").json()["data"]["tenants"]]
+
+
+def test_auto_join_new_editor_becomes_member(app, auto_join):
+    c = sign_in(app, "New@SmallTech.in", "editor", sub="u_new")
+    assert _tenants(c) == [("smalltech", "member")]
+    assert c.post("/v1/api-keys", json={"name": "k"}, headers=H).status_code == 403      # member, not tenant admin
+    assert c.get("/v1/members").status_code == 200
+
+
+def test_auto_join_only_editors_in_the_domain(app, auto_join):
+    assert _tenants(sign_in(app, "v@smalltech.in", "viewer", sub="u_v")) == []
+    assert _tenants(sign_in(app, "x@other.com", "editor", sub="u_x")) == []
+    with session_scope() as s:
+        assert s.scalar(select(Membership).join(Tenant).where(Tenant.slug == "smalltech")) is None
+
+
+def test_auto_join_keeps_existing_roles_and_runs_once(app, auto_join):
+    with session_scope() as s:
+        t = s.scalar(select(Tenant).where(Tenant.slug == "smalltech"))
+        h = Tenant(slug="hashtaglocal", name="hashtaglocal")
+        a = User(email="boss@smalltech.in", name="")
+        b = User(email="vivek@smalltech.in", name="")
+        s.add_all([h, a, b])
+        s.flush()
+        s.add_all([Membership(user_id=a.id, tenant_id=t.id, role="admin"),
+                   Membership(user_id=b.id, tenant_id=h.id, role="admin")])
+    assert _tenants(sign_in(app, "boss@smalltech.in", "editor", sub="u_boss")) == [("smalltech", "admin")]
+    c = sign_in(app, "vivek@smalltech.in", "editor", sub="u_vivek")
+    assert sorted(_tenants(c)) == [("hashtaglocal", "admin"), ("smalltech", "member")]
+    # a tenant admin removes them; the next sign-in does not add them back
+    with session_scope() as s:
+        u = s.scalar(select(User).where(User.email == "vivek@smalltech.in"))
+        t = s.scalar(select(Tenant).where(Tenant.slug == "smalltech"))
+        s.delete(s.get(Membership, (u.id, t.id)))
+    assert _tenants(sign_in(app, "vivek@smalltech.in", "editor", sub="u_vivek")) == [("hashtaglocal", "admin")]
+
+
+def test_auto_join_missing_tenant_or_unset_is_harmless(app, monkeypatch):
+    monkeypatch.setattr(get_settings(), "zer0_auto_join_tenant", "nope")
+    assert _tenants(sign_in(app, "a1@smalltech.in", "editor", sub="u_a1")) == []
+    monkeypatch.setattr(get_settings(), "zer0_auto_join_tenant", None)
+    assert _tenants(sign_in(app, "a2@smalltech.in", "editor", sub="u_a2")) == []
+
+
 def test_state_mismatch_and_missing_pending(app):
     c = TestClient(app)
     r = c.get("/auth/zer0/start", follow_redirects=False)

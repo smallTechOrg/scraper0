@@ -51,6 +51,10 @@ class Settings(BaseSettings):
     zer0_client_id: str | None = None                # scraper0
     zer0_client_secret: SecretStr | None = None      # Secret Manager scraper0-zer0-client-secret
     zer0_tenant: str | None = None                   # the Zer0 tenant whose people use this scraper0, e.g. smalltech
+    # Auto-join: a person who signs in for the first time with the Zer0 role `editor` becomes a `member` of this
+    # scraper0 tenant (by slug), when their email is in zer0_auto_join_domain (if set). Unset = nobody auto-joins.
+    zer0_auto_join_tenant: str | None = None         # e.g. smalltech
+    zer0_auto_join_domain: str | None = None         # e.g. smalltech.in
 
     # --- bootstrap (first boot only; then managed in the dashboard)
     bootstrap_router0_api_key: SecretStr | None = None   # seeds a shared router0 provider on an empty install
