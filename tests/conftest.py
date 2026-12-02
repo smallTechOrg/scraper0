@@ -8,7 +8,6 @@ os.environ["SCRAPER0_DATABASE_URL"] = "sqlite://"
 os.environ.setdefault("SCRAPER0_SECRET_KEY", Fernet.generate_key().decode())
 os.environ["SCRAPER0_JOB_MODE"] = "inline"
 os.environ["SCRAPER0_AUTO_MIGRATE"] = "false"
-os.environ["SCRAPER0_BOOTSTRAP_LEGACY_TENANT"] = ""
 os.environ["SCRAPER0_MIN_HOST_INTERVAL_S"] = "0"
 os.environ["SCRAPER0_RESPECT_ROBOTS"] = "false"
 os.environ["SCRAPER0_RENDER_JS"] = "never"
@@ -54,3 +53,26 @@ def json_calls(pairs):
     """[(url, body)] → RenderResult.requests for fake browsers: GET calls that returned JSON."""
     from scraper0.core.render import CapturedRequest
     return [CapturedRequest("GET", u, {"accept": "application/json"}, None, 200, "application/json", b) for u, b in pairs]
+
+
+@pytest.fixture(autouse=True)
+def zer0(monkeypatch):
+    """Every test runs against a fake Zer0 issuer (tests/zer0_fake.py); sign in with zer0_fake.sign_in()."""
+    import httpx
+    from pydantic import SecretStr
+
+    from scraper0.config import get_settings
+    from scraper0.core import zer0 as zer0_mod
+    from zer0_fake import CLIENT_ID, CLIENT_SECRET, ISSUER, TENANT, FakeZer0
+    import zer0_fake
+    fake = zer0_fake.CURRENT = FakeZer0()
+    st = get_settings()
+    monkeypatch.setattr(st, "zer0_issuer", ISSUER)
+    monkeypatch.setattr(st, "zer0_client_id", CLIENT_ID)
+    monkeypatch.setattr(st, "zer0_client_secret", SecretStr(CLIENT_SECRET))
+    monkeypatch.setattr(st, "zer0_tenant", TENANT)
+    monkeypatch.setattr(st, "frontend_url", "http://testserver")
+    monkeypatch.setattr(zer0_mod, "HTTP_FACTORY", lambda: httpx.Client(transport=httpx.MockTransport(fake.handler)))
+    zer0_mod.reset_clients()
+    yield fake
+    zer0_mod.reset_clients()

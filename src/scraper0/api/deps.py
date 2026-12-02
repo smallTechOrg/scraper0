@@ -50,6 +50,7 @@ class Principal:
     tenant: TenantRef | None
     role: str            # admin | member | service (API key) | none
     via: str             # session | api_key
+    zer0_role: str | None = None   # the session's scraper0 role in Zer0 (viewer | editor | admin)
 
     @property
     def is_platform_admin(self) -> bool:
@@ -81,11 +82,17 @@ def resolve(request: Request, *, need_tenant: bool = True) -> Principal:
     else:
         raw = request.cookies.get(SESSION_COOKIE)
         with session_scope() as s:
-            u = auth_svc.session_user(s, raw)
-            if u is None:
-                raise APIError(401, "unauthenticated", "log in or send X-API-Key")
-            if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get(CSRF_HEADER) != CSRF_VALUE:
-                raise APIError(403, "csrf", f"send header X-Requested-With: {CSRF_VALUE}")
+            found = auth_svc.session_for(s, raw)
+            if found is None:
+                raise APIError(401, "unauthenticated", "sign in or send X-API-Key")
+            u, sess = found
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                if request.headers.get(CSRF_HEADER) != CSRF_VALUE:
+                    raise APIError(403, "csrf", f"send header X-Requested-With: {CSRF_VALUE}")
+                # Zer0 viewer: read-only (signing out is always allowed)
+                if sess.zer0_role == "viewer" and request.url.path != "/v1/auth/logout":
+                    raise APIError(403, "read_only", "your scraper0 role in Zer0 is viewer (read-only); "
+                                                     "ask a Zer0 admin for editor to change things")
             tenants = auth_svc.memberships(s, u)
             # EventSource can't send headers, so GETs may pass ?tenant= (same membership check)
             wanted = request.headers.get("x-tenant") or (
@@ -100,7 +107,8 @@ def resolve(request: Request, *, need_tenant: bool = True) -> Principal:
                     raise APIError(403, "not_a_member", "you are not a member of that tenant")
             elif tenants:
                 chosen = tenants[0]
-            p = Principal(_uref(u), _tref(chosen[0]) if chosen else None, chosen[1] if chosen else "none", "session")
+            p = Principal(_uref(u), _tref(chosen[0]) if chosen else None, chosen[1] if chosen else "none", "session",
+                          sess.zer0_role)
     if need_tenant:
         if p.tenant is None:
             raise APIError(400, "no_tenant", "you are not a member of any tenant")

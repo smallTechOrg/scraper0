@@ -8,7 +8,6 @@ from sqlalchemy import func, select
 
 from scraper0.api.deps import APIError, require_platform_admin
 from scraper0.api.routes_tenant import usage_summary
-from scraper0.config import get_settings
 from scraper0.db.models import AccessRequest, AIProvider, Membership, Tenant
 from scraper0.db.session import session_scope
 from scraper0.services import ai as ai_svc
@@ -26,7 +25,7 @@ def _tenant(s, t: Tenant) -> dict:
             "members": members, "created_at": t.created_at.isoformat()}
 
 
-def create_tenant(s, slug: str, name: str, budget, admin_email: str | None) -> tuple[Tenant, str | None]:
+def create_tenant(s, slug: str, name: str, budget, admin_email: str | None) -> tuple[Tenant, dict | None]:
     slug = (slug or "").strip().lower()
     if not _SLUG.match(slug):
         raise APIError(422, "invalid_input", "slug: 2–63 chars, lowercase letters, digits, dashes")
@@ -39,11 +38,14 @@ def create_tenant(s, slug: str, name: str, budget, admin_email: str | None) -> t
     t = Tenant(slug=slug, name=(name or slug).strip()[:200], monthly_ai_budget_usd=max(0.0, budget))
     s.add(t)
     s.flush()
-    url = None
+    admin = None
     if admin_email:
-        raw = auth_svc.create_invite(s, t.id, admin_email, "admin")
-        url = f"{get_settings().frontend_url.rstrip('/')}/invite/{raw}"
-    return t, url
+        try:
+            u, _ = auth_svc.add_member(s, t.id, admin_email, "admin")
+        except ValueError as e:
+            raise APIError(422, "invalid_input", str(e))
+        admin = {"user_id": u.id, "email": u.email, "role": "admin"}
+    return t, admin
 
 
 @router.get("/tenants")
@@ -57,9 +59,9 @@ def tenants(request: Request):
 def new_tenant(request: Request, body: dict = Body(...)):
     require_platform_admin(request)
     with session_scope() as s:
-        t, url = create_tenant(s, body.get("slug"), body.get("name"), body.get("monthly_ai_budget_usd"),
-                               body.get("admin_email"))
-        return {"data": {"tenant": _tenant(s, t), "invite_url": url}}
+        t, admin = create_tenant(s, body.get("slug"), body.get("name"), body.get("monthly_ai_budget_usd"),
+                                 body.get("admin_email"))
+        return {"data": {"tenant": _tenant(s, t), "admin": admin}}
 
 
 @router.patch("/tenants/{tid}")
@@ -83,17 +85,17 @@ def patch_tenant(tid: str, request: Request, body: dict = Body(...)):
         return {"data": _tenant(s, t)}
 
 
-@router.post("/tenants/{tid}/invite")
-def invite_to_tenant(tid: str, request: Request, body: dict = Body(...)):
+@router.post("/tenants/{tid}/members", status_code=201)
+def add_tenant_member(tid: str, request: Request, body: dict = Body(...)):
     require_platform_admin(request)
     with session_scope() as s:
         if s.get(Tenant, tid) is None:
             raise APIError(404, "not_found", "tenant not found")
         try:
-            raw = auth_svc.create_invite(s, tid, str(body.get("email") or ""), str(body.get("role") or "admin"))
+            u, role = auth_svc.add_member(s, tid, str(body.get("email") or ""), str(body.get("role") or "admin"))
         except ValueError as e:
             raise APIError(422, "invalid_input", str(e))
-        return {"data": {"invite_url": f"{get_settings().frontend_url.rstrip('/')}/invite/{raw}"}}
+        return {"data": {"user_id": u.id, "email": u.email, "name": u.name, "role": role}}
 
 
 # ------------------------------------------------------------------ access requests
@@ -120,10 +122,10 @@ def approve(aid: str, request: Request, body: dict = Body(...)):
         a = s.get(AccessRequest, aid)
         if a is None or a.status != "pending":
             raise APIError(404, "not_found", "no pending request with that id")
-        t, url = create_tenant(s, body.get("slug"), body.get("name") or a.organisation or a.name,
-                               body.get("monthly_ai_budget_usd"), a.email)
+        t, admin = create_tenant(s, body.get("slug"), body.get("name") or a.organisation or a.name,
+                                 body.get("monthly_ai_budget_usd"), a.email)
         a.status, a.tenant_id = "approved", t.id
-        return {"data": {"tenant": _tenant(s, t), "invite_url": url}}
+        return {"data": {"tenant": _tenant(s, t), "admin": admin}}
 
 
 @router.post("/access-requests/{aid}/reject")

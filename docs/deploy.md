@@ -5,7 +5,7 @@ Two Cloud Run services built from this repo:
 | Service | Image | Notes |
 |---|---|---|
 | `scraper0-api` | `./Dockerfile` (Python + headless Chromium) | `max-instances=1`, 60-min timeout, 2 GiB, Direct VPC egress to Cloud SQL |
-| `scraper0-web` | `frontend/Dockerfile` (Next.js standalone) | proxies `/v1/*` and `/api/*` to the API |
+| `scraper0-web` | `frontend/Dockerfile` (Next.js standalone) | proxies `/v1/*`, `/v2/*`, `/api/*` and `/auth/zer0/*` to the API. Production: https://scraper0.smalltech.in |
 
 Background work: **Cloud Tasks** queue `scraper0-jobs` calls `POST /internal/jobs/{id}/run`. **Cloud Scheduler** calls
 `POST /internal/tick` every minute to run due sources and fail stale jobs. Both send `Authorization: Bearer $SCRAPER0_INTERNAL_TOKEN`.
@@ -41,8 +41,32 @@ s() { printf '%s' "$2" | gcloud --project $P secrets create "$1" --data-file=- 2
 s scraper0-db-url        'postgresql+psycopg://scraper0:<password>@10.110.112.7:5432/scraper0'
 s scraper0-secret-key    "$(uv run scraper0 gen-secret-key)"        # Fernet key: encrypts AI keys + portal sessions
 s scraper0-internal-token "$(openssl rand -base64 36)"
-s scraper0-admin-password '<first platform-admin password, ≥ 10 chars>'
 ```
+
+### Sign-in: the Zer0 client secret (once)
+
+scraper0 signs people in with Google through Zer0, like every Zer0 agent. It is Zer0's OIDC client `scraper0` (one
+client for staging and production). The client secret is ONE random value kept in two Secret Manager secrets, piped
+straight in and never printed:
+
+| Secret | Read by |
+|---|---|
+| `zer0-oidc-secret-scraper0` | `zer0-run` (Zer0 mounts it as `ZER0_OIDC_SECRET_SCRAPER0`) |
+| `scraper0-zer0-client-secret` | `scraper0-staging-run`, `scraper0-production-run` (`SCRAPER0_ZER0_CLIENT_SECRET`) |
+
+```bash
+python3 -c 'import secrets;print(secrets.token_urlsafe(48),end="")' \
+  | tee >(gcloud --project $P secrets versions add zer0-oidc-secret-scraper0 --data-file=-) \
+  | gcloud --project $P secrets versions add scraper0-zer0-client-secret --data-file=-
+```
+
+Grants are in the infra repo (`platform_runtime_accounts.tf`, `product_scraper0.tf`). On Zer0, the GitHub
+`production` variable `ZER0_OIDC_CLIENTS` lists the client with both redirect URIs:
+`scraper0=https://scraper0.smalltech.in/auth/zer0/callback https://scraper0-staging-web-a23rjysfbq-uc.a.run.app/auth/zer0/callback`.
+To rotate, add a new version to both secrets, deploy Zer0, then deploy scraper0 (sign-ins in between fail).
+
+**Who gets in:** people with a scraper0 role in Zer0 (`/admin/t/smalltech` on zer0.smalltech.in, or pre-assigned by
+email). `admin` = platform admin, `editor` = the tenants they are a member of in scraper0, `viewer` = read-only.
 
 **Back up `scraper0-secret-key`.** Without it, stored AI keys and BBMP sessions can't be decrypted. You would have to
 re-enter the keys, and the BBMP sessions just log in again.
@@ -80,14 +104,14 @@ gc secrets versions access latest --secret $N-secret-key | gc secrets create $N-
 
 # 2. Deploy. The new revision mounts SCRAPER0_SECRET_KEY_PREVIOUS (still equal to the current key, so the
 #    startup pass finds nothing to re-encrypt).
-STAGE=$STAGE ADMIN_EMAIL=<admin email> ./deploy/deploy.sh
+STAGE=$STAGE ./deploy/deploy.sh
 
 # 3. Add the new key as the latest version of the current secret.
 uv run --quiet scraper0 gen-secret-key | tr -d '\n' | gc secrets versions add $N-secret-key --data-file=-
 
 # 4. Deploy again. The new revision reads the new key, decrypts old values with the previous one, and re-encrypts
 #    every column on startup.
-STAGE=$STAGE ADMIN_EMAIL=<admin email> ./deploy/deploy.sh
+STAGE=$STAGE ./deploy/deploy.sh
 
 # 5. Check the counts: `undecryptable` should be 0 for every column.
 gc logging read "resource.labels.service_name=\"$N-api\" AND jsonPayload.event=\"secret_key_reencrypt\"" \
@@ -96,7 +120,7 @@ gc logging read "resource.labels.service_name=\"$N-api\" AND jsonPayload.event=\
 # 6. Retire the old key: delete the previous secret, deploy (the mount is dropped), and disable the old version(s)
 #    of the current secret.
 gc secrets delete $N-secret-key-previous
-STAGE=$STAGE ADMIN_EMAIL=<admin email> ./deploy/deploy.sh
+STAGE=$STAGE ./deploy/deploy.sh
 gc secrets versions list $N-secret-key                 # then: gc secrets versions disable <old version> --secret $N-secret-key
 ```
 
@@ -122,17 +146,22 @@ credentials can't be read fails and has to be resubmitted.
 ## 3. Deploy
 
 ```bash
-PROJECT=ai-agent-boilerplate0 REGION=us-central1 SQL_INSTANCE=<instance-name> \
-ADMIN_EMAIL=admin@madhyamakist.com \
-./deploy/deploy.sh
+STAGE=staging ./deploy/deploy.sh        # staging: dashboard on its run.app URL
+STAGE=production ./deploy/deploy.sh     # production: dashboard at https://scraper0.smalltech.in (DOMAIN=…)
 ```
 
-On every boot the API runs migrations under a Postgres advisory lock, then seeds idempotently: the platform admin, the
+Both stages deploy with this script (it builds both images, sets the service settings, secrets and the scheduler);
+`deploy-staging.yml` can then roll new images to staging from any branch. Production's dashboard is reached at
+`scraper0.smalltech.in`: a Cloud Run domain mapping to `scraper0-production-web` (infra `product_scraper0.tf`) and the
+GoDaddy record `CNAME scraper0 → ghs.googlehosted.com.`. `SCRAPER0_FRONTEND_URL` is that domain, so the Zer0 redirect
+URI is `https://scraper0.smalltech.in/auth/zer0/callback`.
+
+On every boot the API runs migrations under a Postgres advisory lock, then seeds idempotently: the
 shared router0 provider (when `SCRAPER0_BOOTSTRAP_ROUTER0_API_KEY` is set) and the code actions. Every LLM call goes
 through router0; AI keys are router0 keys, managed in the dashboard. Tenants are created by the platform admin from access
 requests. Check it with `curl $API_URL/api/health`, which returns `db: ok`.
 
-The schema starts from a single baseline migration (then `0002_router0_only`). A database created by an older schema history must be reset (dropped and
+The schema starts from a single baseline migration (then `0002_router0_only`, `0003_zer0_sign_in`). A database created by an older schema history must be reset (dropped and
 recreated empty) before deploying; there is no upgrade path from it.
 
 ## 4. Connect hashtaglocal-backend

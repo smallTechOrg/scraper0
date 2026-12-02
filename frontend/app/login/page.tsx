@@ -7,7 +7,7 @@ export const metadata: Metadata = { title: "Sign in" };
 
 export default function LoginPage() {
   return (
-    <AuthCard title="Sign in" description="Use the email and password from your invite.">
+    <AuthCard title="Sign in" description="scraper0 signs you in with your Google account through Zer0.">
       <Suspense>
         <LoginForm />
       </Suspense>

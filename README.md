@@ -18,18 +18,26 @@ runs the locked version's **plan**, a recipe stored as data, without AI. hashtag
 | **Jobs** | History of every learn, refresh and write, with live progress over SSE and cancel; Cloud Tasks on Cloud Run. |
 | **Schedules** | `/v1/sources` refresh a locked site action on an interval; admins can also "Refresh now". |
 | **Stored results + change feed** | One item store per site + action, shared by every tenant; `GET /v1/items/changes?cursor=` returns only what is new or changed. |
-| **Multi-tenant** | Invite-only tenants, API keys, roles, per-tenant AI budget; every AI call goes through router0 (smallTech's LLM gateway), with a router0 key shared by the platform admin or the tenant's own. |
+| **Multi-tenant** | Invite-only tenants, API keys, roles, per-tenant AI budget; sign-in is Google via Zer0, like every Zer0 agent; every AI call goes through router0 (smallTech's LLM gateway), with a router0 key shared by the platform admin or the tenant's own. |
 | **Dashboard** | Next.js app in `frontend/`: landing page with request-access form, tenant dashboard, platform admin. |
 
 ## Quickstart (local)
 
 ```bash
-cp .env.example .env              # set the bootstrap admin email/password
+cp .env.example .env              # Zer0 sign-in settings (see below)
 uv sync
 uv run playwright install chromium   # only for the SMARTONEBLR connector
 uv run scraper0 serve             # http://127.0.0.1:5001 · OpenAPI docs: /api/docs
-cd frontend && npm install && npm run dev    # http://localhost:3000 — log in with the bootstrap admin
+cd frontend && npm install && npm run dev    # http://localhost:3000 — Sign in with Google (via Zer0)
 ```
+
+**Sign-in.** People sign in with Google through Zer0 (`https://zer0.smalltech.in`), exactly like the other Zer0
+agents; there are no passwords. Their scraper0 role in Zer0 decides what they get: `admin` = platform admin,
+`editor` = their tenants (memberships are kept in scraper0; tenant admins add people by email), `viewer` = read-only.
+Set `SCRAPER0_ZER0_ISSUER`, `_CLIENT_ID`, `_CLIENT_SECRET` and `_TENANT`; the redirect URI
+`$SCRAPER0_FRONTEND_URL/auth/zer0/callback` must be registered for the client in Zer0 (`ZER0_OIDC_CLIENTS`; http is
+allowed only for localhost). Without them the API still runs locally (API keys work), but nobody can sign in to the
+dashboard. Production: https://scraper0.smalltech.in. Details: [spec/api.md](spec/api.md) "Sign-in".
 
 AI is configured in the dashboard, not in env: **Admin → Shared AI providers** holds a router0 key and router0 model
 names (every LLM call goes to router0, `https://api.router0.smalltech.in/v1`; no other provider is supported; keys are
@@ -41,7 +49,7 @@ The local database is SQLite under `./data`. Jobs run in a local worker pool, an
 uv run pytest                     # offline suite (no network, no AI)
 uv run pytest -m network          # live portal checks
 uv run ruff check src tests
-uv run scraper0 --help            # migrate | tick | create-admin | create-tenant | create-api-key | gen-secret-key | reencrypt-secrets
+uv run scraper0 --help            # migrate | tick | create-tenant | create-api-key | gen-secret-key | reencrypt-secrets
 ```
 
 ## Using the API

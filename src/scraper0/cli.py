@@ -1,8 +1,7 @@
-"""scraper0 command line: serve | migrate | tick | export-recipes | import-recipes | create-admin | create-tenant | create-api-key | gen-secret-key | reencrypt-secrets."""
+"""scraper0 command line: serve | migrate | tick | export-recipes | import-recipes | create-tenant | create-api-key | gen-secret-key | reencrypt-secrets."""
 from __future__ import annotations
 
 import argparse
-import getpass
 import os
 import sys
 
@@ -18,8 +17,6 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("serve", help="run the API server")
     sub.add_parser("migrate", help="apply database migrations")
     sub.add_parser("tick", help="run due scheduled sources once")
-    a = sub.add_parser("create-admin", help="create a platform admin user")
-    a.add_argument("email")
     t = sub.add_parser("create-tenant")
     t.add_argument("slug")
     t.add_argument("name")
@@ -90,12 +87,6 @@ def main(argv: list[str] | None = None) -> None:
             print(f"  {bad['file']}: {bad['error']}", file=sys.stderr)
         if r["errors"]:
             sys.exit(1)
-    elif args.cmd == "create-admin":
-        from scraper0.services.auth import create_user
-        pw = os.getenv("SCRAPER0_NEW_ADMIN_PASSWORD") or getpass.getpass("password (min 10 chars): ")
-        with session_scope() as s:
-            create_user(s, args.email, pw, "Admin", platform_admin=True)
-        print(f"platform admin {args.email} created")
     elif args.cmd == "create-tenant":
         with session_scope() as s:
             s.add(Tenant(slug=args.slug, name=args.name, monthly_ai_budget_usd=args.budget))

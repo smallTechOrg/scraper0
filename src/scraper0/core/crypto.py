@@ -4,7 +4,9 @@ Key rotation: SCRAPER0_SECRET_KEY encrypts; SCRAPER0_SECRET_KEY_PREVIOUS (option
 services/key_rotation.py re-encrypts every stored value under the current key."""
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import secrets
 from functools import lru_cache
 
@@ -52,6 +54,15 @@ def _fernet() -> MultiFernet:
     return MultiFernet([current, previous] if previous is not None else [current])
 
 
+@lru_cache
+def derived_fernet(label: str) -> Fernet:
+    """A Fernet key for one purpose only (e.g. the short-lived sign-in cookie), derived from the current
+    SCRAPER0_SECRET_KEY, so values sealed with it can never be confused with data encrypted at rest."""
+    current, _ = _keys()
+    material = current._signing_key + current._encryption_key
+    return Fernet(base64.urlsafe_b64encode(hmac.new(material, label.encode(), hashlib.sha256).digest()))
+
+
 def has_previous_key() -> bool:
     return _keys()[1] is not None
 
@@ -60,6 +71,7 @@ def reset_keys() -> None:
     """Forget the cached keys (after the settings change: tests, the re-encryption CLI)."""
     _keys.cache_clear()
     _fernet.cache_clear()
+    derived_fernet.cache_clear()
 
 
 def encrypt(plain: str) -> str:

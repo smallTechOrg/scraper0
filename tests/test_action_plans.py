@@ -13,7 +13,7 @@ from scraper0.core import action_plans as ap
 from scraper0.core.plans import PlanError, validate as validate_any
 
 H = {"X-Requested-With": "scraper0"}
-ADMIN = ("root@example.com", "correct horse battery")
+ADMIN = "root@example.com"
 AUTH = {"username": USER, "password": PASSWORD}
 REPORT = {"category": "Roads", "sub_category": "pothole", "description": "Deep pothole near the lake",
           "latitude": 12.97, "longitude": 77.59}
@@ -171,11 +171,7 @@ def test_glob():
 
 @pytest.fixture
 def settings(monkeypatch):
-    from pydantic import SecretStr
-    st = get_settings()
-    monkeypatch.setattr(st, "bootstrap_admin_email", ADMIN[0])
-    monkeypatch.setattr(st, "bootstrap_admin_password", SecretStr(ADMIN[1]))
-    return st
+    return get_settings()
 
 
 @pytest.fixture
@@ -190,13 +186,12 @@ def app(settings):
 
 @pytest.fixture
 def clients(app):
-    admin = TestClient(app)
-    assert admin.post("/v1/auth/login", json={"email": ADMIN[0], "password": ADMIN[1]}).status_code == 200
+    from zer0_fake import sign_in
+    admin = sign_in(app, ADMIN, "admin")
     ar = TestClient(app).post("/v1/access-requests", json={"name": "A", "email": "a@acme.org", "organisation": "acme"})
     r = admin.post(f"/v1/admin/access-requests/{ar.json()['data']['id']}/approve", json={"slug": "acme"}, headers=H)
-    token = r.json()["data"]["invite_url"].rsplit("/", 1)[-1]
-    user = TestClient(app)
-    assert user.post("/v1/auth/accept-invite", json={"token": token, "name": "A", "password": "pw-123456789"}).status_code == 200
+    assert r.status_code == 200, r.text
+    user = sign_in(app, "a@acme.org", "editor")
     key = user.post("/v1/api-keys", json={"name": "k"}, headers=H).json()["data"]["key"]
     return user, TestClient(app, headers={"X-API-Key": key})
 

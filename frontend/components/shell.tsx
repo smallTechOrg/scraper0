@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ChangePasswordModal } from "./change-password";
 import { useSession } from "./session";
 import { cx, Select } from "./ui";
 
@@ -99,9 +98,8 @@ function TenantSwitcher() {
 }
 
 function UserMenu() {
-  const { user, isPlatformAdmin, logout } = useSession();
+  const { user, isPlatformAdmin, logout, zer0Role } = useSession();
   const [open, setOpen] = useState(false);
-  const [changingPassword, setChangingPassword] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const pathname = usePathname();
   const inAdmin = pathname.startsWith("/admin");
@@ -149,6 +147,7 @@ function UserMenu() {
           <div className="border-b border-border px-3 py-2">
             <p className="truncate text-sm font-medium">{user.name}</p>
             <p className="truncate text-xs text-subtle">{user.email}</p>
+            {zer0Role === "viewer" && <p className="mt-1 text-xs text-subtle">Read-only (Zer0 role: viewer)</p>}
           </div>
           {isPlatformAdmin && (
             <Link
@@ -163,17 +162,6 @@ function UserMenu() {
           <button
             role="menuitem"
             type="button"
-            onClick={() => {
-              setOpen(false);
-              setChangingPassword(true);
-            }}
-            className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-surface-2"
-          >
-            Change password
-          </button>
-          <button
-            role="menuitem"
-            type="button"
             onClick={() => logout()}
             className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-surface-2"
           >
@@ -181,7 +169,6 @@ function UserMenu() {
           </button>
         </div>
       )}
-      {changingPassword && <ChangePasswordModal onClose={() => setChangingPassword(false)} />}
     </div>
   );
 }

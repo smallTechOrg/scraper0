@@ -45,9 +45,14 @@ class Settings(BaseSettings):
     frontend_url: str = "http://localhost:3000"
     cors_origins: list[str] = ["http://localhost:3000"]
 
+    # --- sign-in: "Sign in with Google" via Zer0 (OIDC authorization code + PKCE; spec/api.md "Sign-in").
+    # The only way to sign in. All four are required outside local/test: the API refuses to start without them.
+    zer0_issuer: str | None = None                   # e.g. https://zer0.smalltech.in
+    zer0_client_id: str | None = None                # scraper0
+    zer0_client_secret: SecretStr | None = None      # Secret Manager scraper0-zer0-client-secret
+    zer0_tenant: str | None = None                   # the Zer0 tenant whose people use this scraper0, e.g. smalltech
+
     # --- bootstrap (first boot only; then managed in the dashboard)
-    bootstrap_admin_email: str | None = None
-    bootstrap_admin_password: SecretStr | None = None
     bootstrap_router0_api_key: SecretStr | None = None   # seeds a shared router0 provider on an empty install
     bootstrap_router0_model: str = "claude-haiku-5-5"
 
@@ -83,6 +88,17 @@ class Settings(BaseSettings):
     @property
     def is_sqlite(self) -> bool:
         return self.database_url.startswith("sqlite")
+
+    @property
+    def zer0_enabled(self) -> bool:
+        secret = self.zer0_client_secret.get_secret_value() if self.zer0_client_secret else ""
+        return bool(self.zer0_issuer and self.zer0_client_id and secret and self.zer0_tenant)
+
+    def missing_zer0(self) -> list[str]:
+        secret = self.zer0_client_secret.get_secret_value() if self.zer0_client_secret else ""
+        values = {"SCRAPER0_ZER0_ISSUER": self.zer0_issuer, "SCRAPER0_ZER0_CLIENT_ID": self.zer0_client_id,
+                  "SCRAPER0_ZER0_CLIENT_SECRET": secret, "SCRAPER0_ZER0_TENANT": self.zer0_tenant}
+        return [k for k, v in values.items() if not v]
 
 
 @lru_cache

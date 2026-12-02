@@ -1,4 +1,5 @@
-"""Startup: migrate, then seed what an empty install needs (platform admin, shared router0 provider, code actions).
+"""Startup: migrate, then seed what an empty install needs (shared router0 provider, code actions). Platform admins
+are the people with the Zer0 role admin for scraper0 (services/zer0_login.py); there is no bootstrap admin.
 Every step is idempotent."""
 from __future__ import annotations
 
@@ -6,7 +7,7 @@ import structlog
 from sqlalchemy import select
 
 from scraper0.config import REPO_ROOT, get_settings
-from scraper0.db.models import AIProvider, User
+from scraper0.db.models import AIProvider
 from scraper0.db.session import get_engine, session_scope
 
 log = structlog.get_logger(__name__)
@@ -31,14 +32,8 @@ def migrate() -> None:
 
 def seed() -> None:
     from scraper0.services import ai as ai_svc
-    from scraper0.services import auth as auth_svc
     st = get_settings()
     with session_scope() as s:
-        if st.bootstrap_admin_email and st.bootstrap_admin_password:
-            email = st.bootstrap_admin_email.strip().lower()
-            if s.scalar(select(User).where(User.email == email)) is None:
-                auth_svc.create_user(s, email, st.bootstrap_admin_password.get_secret_value(), "Admin", True)
-                log.info("bootstrap_admin_created", email=email)
         key = st.bootstrap_router0_api_key.get_secret_value() if st.bootstrap_router0_api_key else None
         if key and s.scalar(select(AIProvider).where(AIProvider.tenant_id.is_(None))) is None:
             ai_svc.create_provider(s, None, {"name": "router0 (shared)", "model": st.bootstrap_router0_model,

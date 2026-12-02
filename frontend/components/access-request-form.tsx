@@ -45,7 +45,7 @@ export function AccessRequestForm() {
       <div role="status" className="rounded-lg border border-border bg-surface p-6 text-center">
         <p className="text-base font-semibold">Thanks — your request is in.</p>
         <p className="mt-2 text-sm text-muted">
-          We review requests by hand. If it&apos;s a fit, you&apos;ll get an invite link at {form.email}.
+          We review requests by hand. If it&apos;s a fit, we&apos;ll set up a workspace for {form.email}; you then sign in with that Google account.
         </p>
       </div>
     );

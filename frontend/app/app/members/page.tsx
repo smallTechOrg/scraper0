@@ -9,7 +9,6 @@ import {
   Badge,
   Button,
   Card,
-  CopyField,
   DataView,
   EmptyState,
   Field,
@@ -23,12 +22,14 @@ import {
 import { api, errorMessage, type Member, type TenantRole } from "@/lib/api";
 import { useAsync } from "@/lib/hooks";
 
-function InviteModal({ onClose }: { onClose: () => void }) {
+const ZER0_NOTE =
+  "They sign in with Google through Zer0, so they also need a scraper0 role in Zer0 (ask a Zer0 admin).";
+
+function AddMemberModal({ onClose, onAdded }: { onClose: () => void; onAdded: (m: Member) => void }) {
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<TenantRole>("member");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [url, setUrl] = useState<string | null>(null);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -36,11 +37,10 @@ function InviteModal({ onClose }: { onClose: () => void }) {
     setBusy(true);
     setError(null);
     try {
-      const r = await api.inviteMember(email.trim(), role);
-      setUrl(r.invite_url);
+      onAdded(await api.addMember(email.trim(), role));
+      onClose();
     } catch (err) {
       setError(errorMessage(err));
-    } finally {
       setBusy(false);
     }
   }
@@ -49,43 +49,36 @@ function InviteModal({ onClose }: { onClose: () => void }) {
     <Modal
       open
       onClose={onClose}
-      title={url ? "Invite created" : "Invite a member"}
-      description={url ? `Send this link to ${email}. It works once.` : "They'll get a link to set their name and password."}
+      title="Add a member"
+      description={ZER0_NOTE}
       footer={
-        url ? (
-          <Button variant="primary" onClick={onClose}>
-            Done
+        <>
+          <Button onClick={onClose} disabled={busy}>
+            Cancel
           </Button>
-        ) : (
-          <>
-            <Button onClick={onClose} disabled={busy}>
-              Cancel
-            </Button>
-            <Button type="submit" form="invite-form" variant="primary" loading={busy}>
-              Create invite
-            </Button>
-          </>
-        )
+          <Button type="submit" form="add-member-form" variant="primary" loading={busy}>
+            Add member
+          </Button>
+        </>
       }
     >
-      {url ? (
-        <CopyField value={url} label="Invite URL" />
-      ) : (
-        <form id="invite-form" onSubmit={submit} className="space-y-4">
-          <Field label="Email">
-            {(id) => <Input id={id} type="email" data-autofocus value={email} onChange={(e) => setEmail(e.target.value)} />}
-          </Field>
-          <Field label="Role" hint="Admins manage keys, sources, AI providers and members. Members can view everything and run jobs.">
-            {(id, hint) => (
-              <Select id={id} aria-describedby={hint} value={role} onChange={(e) => setRole(e.target.value as TenantRole)}>
-                <option value="member">Member</option>
-                <option value="admin">Admin</option>
-              </Select>
-            )}
-          </Field>
-          {error && <Alert>{error}</Alert>}
-        </form>
-      )}
+      <form id="add-member-form" onSubmit={submit} className="space-y-4">
+        <Field label="Email" hint="The Google account they sign in with.">
+          {(id, hint) => (
+            <Input id={id} type="email" aria-describedby={hint} data-autofocus value={email}
+              onChange={(e) => setEmail(e.target.value)} />
+          )}
+        </Field>
+        <Field label="Role" hint="Admins manage keys, sources, AI providers and members. Members can view everything and run jobs.">
+          {(id, hint) => (
+            <Select id={id} aria-describedby={hint} value={role} onChange={(e) => setRole(e.target.value as TenantRole)}>
+              <option value="member">Member</option>
+              <option value="admin">Admin</option>
+            </Select>
+          )}
+        </Field>
+        {error && <Alert>{error}</Alert>}
+      </form>
     </Modal>
   );
 }
@@ -101,7 +94,7 @@ export default function MembersPage() {
     const ok = await confirm({
       title: self ? "Leave this workspace?" : `Remove ${m.name || m.email}?`,
       message: self
-        ? "You'll lose access to this workspace until someone invites you again."
+        ? "You'll lose access to this workspace until an admin adds you again."
         : "They lose access to this workspace immediately. Their past jobs are kept.",
       confirmLabel: self ? "Leave" : "Remove member",
       action: () => api.removeMember(m.user_id),
@@ -117,7 +110,7 @@ export default function MembersPage() {
         actions={
           <AdminOnly>
             <Button variant="primary" onClick={() => setInviting(true)}>
-              Invite member
+              Add member
             </Button>
           </AdminOnly>
         }
@@ -161,7 +154,14 @@ export default function MembersPage() {
           )}
         </DataView>
       </Card>
-      {inviting && <InviteModal onClose={() => setInviting(false)} />}
+      {inviting && (
+        <AddMemberModal
+          onClose={() => setInviting(false)}
+          onAdded={(m) =>
+            members.setData((prev) => [...(prev ?? []).filter((x) => x.user_id !== m.user_id), m])
+          }
+        />
+      )}
     </>
   );
 }

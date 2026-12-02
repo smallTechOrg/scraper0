@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
+from zer0_fake import sign_in
 
 from scraper0.config import get_settings
 from scraper0.core.dates import IST, to_iso
@@ -17,18 +18,14 @@ from scraper0.db.models import Item, Job, WriteRecord
 from scraper0.db.session import session_scope
 
 H = {"X-Requested-With": "scraper0"}
-ADMIN = ("root@example.com", "correct horse battery")
+ADMIN = "root@example.com"
 
 
 # ------------------------------------------------------------------ fixtures / helpers
 
 @pytest.fixture
 def settings(monkeypatch):
-    from pydantic import SecretStr
-    st = get_settings()
-    monkeypatch.setattr(st, "bootstrap_admin_email", ADMIN[0])
-    monkeypatch.setattr(st, "bootstrap_admin_password", SecretStr(ADMIN[1]))
-    return st
+    return get_settings()
 
 
 @pytest.fixture
@@ -47,17 +44,14 @@ def thread_mode(settings, monkeypatch):
 
 
 def login(app) -> TestClient:
-    c = TestClient(app)
-    assert c.post("/v1/auth/login", json={"email": ADMIN[0], "password": ADMIN[1]}).status_code == 200
-    return c
+    return sign_in(app, ADMIN, "admin")
 
 
 def onboard(app, admin, slug):
     ar = TestClient(app).post("/v1/access-requests", json={"name": "A", "email": f"a@{slug}.org", "organisation": slug})
     r = admin.post(f"/v1/admin/access-requests/{ar.json()['data']['id']}/approve", json={"slug": slug}, headers=H)
-    token = r.json()["data"]["invite_url"].rsplit("/", 1)[-1]
-    c = TestClient(app)
-    assert c.post("/v1/auth/accept-invite", json={"token": token, "name": "A", "password": "pw-123456789"}).status_code == 200
+    assert r.json()["data"]["admin"]["email"] == f"a@{slug}.org"
+    c = sign_in(app, f"a@{slug}.org", "editor")
     key = c.post("/v1/api-keys", json={"name": "k"}, headers=H).json()["data"]["key"]
     return c, TestClient(app, headers={"X-API-Key": key})
 

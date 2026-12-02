@@ -11,6 +11,7 @@ import {
   type Me,
   type TenantMembership,
   type User,
+  type Zer0Role,
 } from "@/lib/api";
 import { Button, ErrorState, Spinner } from "./ui";
 
@@ -18,9 +19,11 @@ interface Session {
   user: User;
   tenants: TenantMembership[];
   tenant: TenantMembership | null;
-  /** Tenant admin (or platform admin acting in a tenant). */
+  /** Tenant admin (or platform admin acting in a tenant), and not read-only. */
   canAdmin: boolean;
   isPlatformAdmin: boolean;
+  /** The session's scraper0 role in Zer0; "viewer" sessions are read-only (the API refuses changes). */
+  zer0Role: Zer0Role | null;
   switchTenant: (id: string) => void;
   logout: () => Promise<void>;
   refresh: () => void;
@@ -123,8 +126,9 @@ export function SessionGate({
       user: me.user,
       tenants: me.tenants,
       tenant,
-      canAdmin: tenant?.role === "admin" || me.user.is_platform_admin,
+      canAdmin: (tenant?.role === "admin" || me.user.is_platform_admin) && me.zer0_role !== "viewer",
       isPlatformAdmin: me.user.is_platform_admin,
+      zer0Role: me.zer0_role ?? null,
       switchTenant,
       logout,
       refresh,
@@ -168,7 +172,7 @@ export function TenantScope({ children }: { children: ReactNode }) {
       <div className="mx-auto max-w-md px-4 py-20 text-center">
         <h1 className="text-lg font-semibold">No workspace yet</h1>
         <p className="mt-2 text-sm text-muted">
-          You aren&apos;t a member of any tenant. Ask an admin to invite you
+          You aren&apos;t a member of any tenant. Ask a tenant admin to add your email
           {isPlatformAdmin ? ", or create a tenant in the platform admin area." : "."}
         </p>
         {isPlatformAdmin && (

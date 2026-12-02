@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Deploy scraper0 (API + dashboard) to Cloud Run. Idempotent: safe to re-run.
 #
-#   STAGE=staging ADMIN_EMAIL=you@example.com ./deploy/deploy.sh
+#   STAGE=staging ./deploy/deploy.sh          # or STAGE=production (dashboard at https://scraper0.smalltech.in)
 #
 # Creates (if missing) everything for the stage, all named scraper0-<stage>-*:
 #   - database + user on the shared Cloud SQL instance (private IP, Direct VPC egress)
-#   - secrets (generated, never printed): db url, Fernet key, internal token, admin password
+#   - secrets (generated, never printed): db url, Fernet key, internal token
 #     (+ scraper0-<stage>-secret-key-previous is mounted when it exists: key rotation, docs/deploy.md)
+# Sign-in is "Sign in with Google" via Zer0 (OIDC client `scraper0`): the client secret must already be in Secret
+# Manager as scraper0-zer0-client-secret (same value as Zer0's zer0-oidc-secret-scraper0; docs/deploy.md).
 #   - a service account that can read only those secrets and enqueue to its own queue
 #   - Cloud Tasks queue, API + web Cloud Run services, Cloud Scheduler tick
 set -euo pipefail
@@ -18,7 +20,13 @@ set -euo pipefail
 : "${SQL_HOST:=10.110.112.7}"            # private IP of SQL_INSTANCE
 : "${VPC_NETWORK:=default}"
 : "${VPC_SUBNET:=default}"
-: "${ADMIN_EMAIL:?set ADMIN_EMAIL (first platform admin login)}"
+: "${ZER0_ISSUER:=https://zer0.smalltech.in}"
+: "${ZER0_TENANT:=smalltech}"
+: "${ZER0_CLIENT_ID:=scraper0}"
+ZER0_SECRET="scraper0-zer0-client-secret"     # one Zer0 client for staging and production
+# The dashboard's public name. Production: scraper0.smalltech.in (Cloud Run domain mapping, infra repo). Staging has
+# none and uses its run.app URL. The Zer0 redirect URI is <dashboard URL>/auth/zer0/callback: register it in Zer0.
+if [ -z "${DOMAIN+x}" ]; then [ "$STAGE" = production ] && DOMAIN=scraper0.smalltech.in || DOMAIN=""; fi
 
 NAME="scraper0-${STAGE}"
 DB_NAME="scraper0_${STAGE//-/_}"
@@ -86,12 +94,16 @@ rm -f /tmp/.s0dburl.$$
 unset DB_PASSWORD
 ensure_secret secret-key     "uv run --quiet scraper0 gen-secret-key | tr -d '\n'"
 ensure_secret internal-token "openssl rand -base64 36 | tr -d '\n'"
-ensure_secret admin-password "openssl rand -base64 18 | tr -d '/+=\n'"
-for s in db-url secret-key internal-token admin-password; do
+for s in db-url secret-key internal-token; do
   gc secrets add-iam-policy-binding "$(secret_name $s)" --member "serviceAccount:$SA" \
     --role roles/secretmanager.secretAccessor >/dev/null
 done
-API_SECRETS="SCRAPER0_DATABASE_URL=$(secret_name db-url):latest,SCRAPER0_SECRET_KEY=$(secret_name secret-key):latest,SCRAPER0_INTERNAL_TOKEN=$(secret_name internal-token):latest,SCRAPER0_BOOTSTRAP_ADMIN_PASSWORD=$(secret_name admin-password):latest"
+if ! gc secrets describe "$ZER0_SECRET" >/dev/null 2>&1; then
+  echo "Secret $ZER0_SECRET is missing: create the Zer0 client secret first (docs/deploy.md, Sign-in)" >&2; exit 1
+fi
+gc secrets add-iam-policy-binding "$ZER0_SECRET" --member "serviceAccount:$SA" \
+  --role roles/secretmanager.secretAccessor >/dev/null
+API_SECRETS="SCRAPER0_DATABASE_URL=$(secret_name db-url):latest,SCRAPER0_SECRET_KEY=$(secret_name secret-key):latest,SCRAPER0_INTERNAL_TOKEN=$(secret_name internal-token):latest,SCRAPER0_ZER0_CLIENT_SECRET=${ZER0_SECRET}:latest"
 # Key rotation (docs/deploy.md): while scraper0-<stage>-secret-key-previous exists, mount it as
 # SCRAPER0_SECRET_KEY_PREVIOUS. Never created here. Once it is deleted, the next deploy drops the mount
 # (--set-secrets below replaces the whole list).
@@ -118,7 +130,7 @@ gc run deploy "$API_SERVICE" --image "$REPO/api:$TAG" --region "$REGION" --servi
   --allow-unauthenticated --port 8080 --timeout 3600 --cpu 1 --memory 2Gi --concurrency 20 \
   --min-instances 0 --max-instances 1 --cpu-boost \
   --network "$VPC_NETWORK" --subnet "$VPC_SUBNET" --vpc-egress private-ranges-only \
-  --set-env-vars "^|^SCRAPER0_ENV=${STAGE}|SCRAPER0_JOB_MODE=cloud_tasks|SCRAPER0_DB_POOL_SIZE=2|SCRAPER0_DB_MAX_OVERFLOW=1|SCRAPER0_COOKIE_SECURE=true|SCRAPER0_BOOTSTRAP_ADMIN_EMAIL=${ADMIN_EMAIL}|SCRAPER0_CLOUD_TASKS_QUEUE=projects/${PROJECT}/locations/${REGION}/queues/${QUEUE}" \
+  --set-env-vars "^|^SCRAPER0_ENV=${STAGE}|SCRAPER0_JOB_MODE=cloud_tasks|SCRAPER0_DB_POOL_SIZE=2|SCRAPER0_DB_MAX_OVERFLOW=1|SCRAPER0_COOKIE_SECURE=true|SCRAPER0_ZER0_ISSUER=${ZER0_ISSUER}|SCRAPER0_ZER0_TENANT=${ZER0_TENANT}|SCRAPER0_ZER0_CLIENT_ID=${ZER0_CLIENT_ID}|SCRAPER0_CLOUD_TASKS_QUEUE=projects/${PROJECT}/locations/${REGION}/queues/${QUEUE}" \
   --set-secrets "$API_SECRETS"
 API_URL="$(gc run services describe "$API_SERVICE" --region "$REGION" --format 'value(status.url)')"
 
@@ -128,6 +140,7 @@ gc run deploy "$WEB_SERVICE" --image "$REPO/web:$TAG" --region "$REGION" --allow
   --service-account "${NAME}-web-run@${PROJECT}.iam.gserviceaccount.com" \
   --port 8080 --cpu 1 --memory 512Mi --min-instances 0 --max-instances 3
 WEB_URL="$(gc run services describe "$WEB_SERVICE" --region "$REGION" --format 'value(status.url)')"
+[ -n "$DOMAIN" ] && WEB_URL="https://${DOMAIN}"
 
 echo "==> wire URLs back into the API"
 gc run services update "$API_SERVICE" --region "$REGION" \
@@ -148,4 +161,5 @@ unset TOKEN
 echo
 echo "API:       $API_URL   (health: $API_URL/api/health, docs: $API_URL/api/docs)"
 echo "Dashboard: $WEB_URL"
-echo "Login:     $ADMIN_EMAIL — password: gcloud --project $PROJECT secrets versions access latest --secret $(secret_name admin-password)"
+echo "Sign-in:   Google via Zer0 ($ZER0_ISSUER, tenant $ZER0_TENANT, client $ZER0_CLIENT_ID); redirect URI ${WEB_URL}/auth/zer0/callback"
+echo "           platform admins = Zer0 role admin for scraper0; check: curl -sI ${WEB_URL}/auth/zer0/start"
