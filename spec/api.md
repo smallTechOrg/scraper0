@@ -64,6 +64,9 @@ People: the user linked to (`zer0_tenant`, `zer0_sub`), else the user with the s
 keep their memberships, keys and jobs), else a new user. At every sign-in the Zer0 role for scraper0 sets
 `is_platform_admin` (`admin` → true, `editor`/`viewer` → false) and is stored on the session (`viewer` = read-only).
 Tenant memberships and their roles stay in scraper0: tenant admins and platform admins add people by email.
+Auto-join: at a person's first Zer0 sign-in (user created or first linked) with the role `editor`, they become a
+`member` of the tenant `SCRAPER0_ZER0_AUTO_JOIN_TENANT` (slug) if their email is in `SCRAPER0_ZER0_AUTO_JOIN_DOMAIN`
+(when set). Existing memberships are not changed; a missing tenant is logged (`zer0_auto_join_tenant_missing`) and skipped.
 
 ## Tenant (session or API key; tenant from key or X-Tenant)
 

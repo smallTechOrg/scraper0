@@ -4,7 +4,12 @@
 2. the user with the same verified email (an existing person keeps their tenant memberships, API keys and jobs),
    which is then linked, else
 3. a new user (Zer0 already decided this person may use scraper0). They see no tenant until a tenant admin or a
-   platform admin adds them.
+   platform admin adds them, unless auto-join applies (below).
+
+Auto-join (SCRAPER0_ZER0_AUTO_JOIN_TENANT, optional SCRAPER0_ZER0_AUTO_JOIN_DOMAIN): at a person's first sign-in
+through Zer0 (the user is created or first linked to their Zer0 identity) with the role ``editor``, they become a
+``member`` of that scraper0 tenant, if their email is in the domain. Existing memberships are never changed, and
+later sign-ins do not re-add someone a tenant admin removed.
 
 Roles come from Zer0 (the person's role for scraper0 in this deployment's Zer0 tenant), applied at every sign-in:
 
@@ -18,8 +23,9 @@ from __future__ import annotations
 import structlog
 from sqlalchemy import select
 
+from scraper0.config import get_settings
 from scraper0.core.zer0 import Identity
-from scraper0.db.models import User, now
+from scraper0.db.models import Membership, Tenant, User, now
 from scraper0.services.auth import normalise_email
 
 log = structlog.get_logger("scraper0.zer0_login")
@@ -54,11 +60,34 @@ def user_for_identity(s, identity: Identity) -> User:
     elif user.email != email and s.scalar(select(User).where(User.email == email)) is None:
         user.email = email      # their verified Zer0 address changed; their data stays with them
 
+    first_link = user.zer0_sub is None
     user.zer0_tenant, user.zer0_sub = identity.tenant, identity.sub
     if identity.name and not user.name:
         user.name = identity.name[:200]
     user.is_platform_admin = role == "admin"
     user.last_login_at = now()
     s.flush()
+    if first_link and role == "editor":
+        _auto_join(s, user)
     log.info("zer0_user_resolved", user_id=user.id, created=created, sub=identity.sub, tenant=identity.tenant, role=role)
     return user
+
+
+def _auto_join(s, user: User) -> None:
+    """Makes a first-time editor a member of the configured tenant (see the module docstring)."""
+    st = get_settings()
+    slug = (st.zer0_auto_join_tenant or "").strip()
+    if not slug:
+        return
+    domain = (st.zer0_auto_join_domain or "").strip().lower().lstrip("@")
+    if domain and user.email.rsplit("@", 1)[-1] != domain:
+        return
+    tenant = s.scalar(select(Tenant).where(Tenant.slug == slug))
+    if tenant is None:
+        log.warning("zer0_auto_join_tenant_missing", tenant=slug, user_id=user.id)
+        return
+    if s.get(Membership, (user.id, tenant.id)) is not None:
+        return                                  # existing members keep their role
+    s.add(Membership(user_id=user.id, tenant_id=tenant.id, role="member"))
+    s.flush()
+    log.info("zer0_auto_joined", user_id=user.id, tenant=slug, role="member")
