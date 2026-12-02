@@ -104,6 +104,15 @@ fi
 gc secrets add-iam-policy-binding "$ZER0_SECRET" --member "serviceAccount:$SA" \
   --role roles/secretmanager.secretAccessor >/dev/null
 API_SECRETS="SCRAPER0_DATABASE_URL=$(secret_name db-url):latest,SCRAPER0_SECRET_KEY=$(secret_name secret-key):latest,SCRAPER0_INTERNAL_TOKEN=$(secret_name internal-token):latest,SCRAPER0_ZER0_CLIENT_SECRET=${ZER0_SECRET}:latest"
+# scraper0's own router0 token (scraper0-<stage>-router0-api-key, value added by hand; access granted in the infra
+# repo): mounted as SCRAPER0_ROUTER0_API_KEY, which every start writes into the router0 AI-provider rows.
+if gc secrets describe "$(secret_name router0-api-key)" >/dev/null 2>&1; then
+  gc secrets add-iam-policy-binding "$(secret_name router0-api-key)" --member "serviceAccount:$SA" \
+    --role roles/secretmanager.secretAccessor >/dev/null
+  API_SECRETS+=",SCRAPER0_ROUTER0_API_KEY=$(secret_name router0-api-key):latest"
+else
+  echo "    no $(secret_name router0-api-key): router0 provider keys stay as stored in the database"
+fi
 # Key rotation (docs/deploy.md): while scraper0-<stage>-secret-key-previous exists, mount it as
 # SCRAPER0_SECRET_KEY_PREVIOUS. Never created here. Once it is deleted, the next deploy drops the mount
 # (--set-secrets below replaces the whole list).

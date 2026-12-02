@@ -58,6 +58,10 @@ class Settings(BaseSettings):
 
     # --- AI: every LLM call goes through router0, smallTech's OpenAI-compatible gateway (core/llm.py)
     router0_base_url: str = "https://api.router0.smalltech.in/v1"
+    # scraper0's own router0 token (Secret Manager scraper0-<stage>-router0-api-key). When set it is the source of truth:
+    # every start writes it into every router0 AI-provider row whose stored key differs (bootstrap.sync_router0_key).
+    # Rotate by adding a secret version and redeploying.
+    router0_api_key: SecretStr | None = None
 
     # --- jobs: thread (local worker), inline (run inside the submitting request), cloud_tasks (Cloud Run)
     job_mode: JobMode = "thread"

@@ -33,6 +33,7 @@ env:
   API_SERVICE: scraper0-staging-api
   WEB_SERVICE: scraper0-staging-web
   PREVIOUS_KEY_SECRET: scraper0-staging-secret-key-previous
+  ROUTER0_KEY_SECRET: scraper0-staging-router0-api-key
 
 jobs:
   test:
@@ -90,8 +91,10 @@ jobs:
           else
             echo "::warning::Cannot check secret $PREVIOUS_KEY_SECRET (the deployer needs roles/secretmanager.viewer); SCRAPER0_SECRET_KEY_PREVIOUS left as it is"
           fi
+          # scraper0's own router0 token (docs/deploy.md): every start writes it into the router0 provider rows.
           gcloud run services update "$API_SERVICE" --region "$REGION" --quiet \
-            --image "$REPO/api:${{ steps.tag.outputs.tag }}" "${rotation[@]}"
+            --image "$REPO/api:${{ steps.tag.outputs.tag }}" "${rotation[@]}" \
+            --update-secrets "SCRAPER0_ROUTER0_API_KEY=${ROUTER0_KEY_SECRET}:latest"
 
       - name: API URL (compiled into the dashboard)
         id: api
