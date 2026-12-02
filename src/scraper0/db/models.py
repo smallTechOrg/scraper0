@@ -109,7 +109,7 @@ class AIProvider(Base):
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     tenant_id: Mapped[str | None] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(100))
-    kind: Mapped[str] = mapped_column(String(32))                                # groq | anthropic | openai_compat
+    kind: Mapped[str] = mapped_column(String(32))                                # router0 (older kinds are left disabled, never used)
     base_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     model: Mapped[str] = mapped_column(String(200))
     vision_model: Mapped[str | None] = mapped_column(String(200), nullable=True)

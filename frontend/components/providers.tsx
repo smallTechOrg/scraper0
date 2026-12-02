@@ -3,16 +3,14 @@
 import { useState, type FormEvent } from "react";
 import {
   errorMessage,
-  PROVIDER_KINDS,
   type ProviderCreate,
-  type ProviderKind,
   type ProviderPatch,
   type ProviderPublic,
   type ProviderTestResult,
 } from "@/lib/api";
 import { useConfirm } from "./confirm";
 import { Modal } from "./modal";
-import { Alert, Badge, Button, EmptyState, Field, Input, Select, Switch } from "./ui";
+import { Alert, Badge, Button, EmptyState, Field, Input, Switch } from "./ui";
 
 export interface ProviderOps {
   create: (body: ProviderCreate) => Promise<ProviderPublic>;
@@ -21,17 +19,8 @@ export interface ProviderOps {
   test: (id: string) => Promise<ProviderTestResult>;
 }
 
-const KIND_LABEL: Record<ProviderKind, string> = {
-  groq: "Groq",
-  anthropic: "Anthropic",
-  openai_compat: "OpenAI-compatible",
-};
-
-const MODEL_PLACEHOLDER: Record<ProviderKind, { model: string; vision: string }> = {
-  groq: { model: "meta-llama/llama-4-scout-17b-16e-instruct", vision: "same as model" },
-  anthropic: { model: "claude-model-id", vision: "same as model" },
-  openai_compat: { model: "model-name", vision: "vision-model-name" },
-};
+/** Every provider is a router0 token: router0 is the only LLM endpoint. */
+const MODEL_PLACEHOLDER = { model: "claude-haiku-5-5", vision: "same as model" };
 
 export function ProviderEditor({
   provider,
@@ -45,10 +34,8 @@ export function ProviderEditor({
   onSaved: (p: ProviderPublic) => void;
 }) {
   const [name, setName] = useState(provider?.name ?? "");
-  const [kind, setKind] = useState<ProviderKind>(provider?.kind ?? "groq");
   const [model, setModel] = useState(provider?.model ?? "");
   const [vision, setVision] = useState(provider?.vision_model ?? "");
-  const [baseUrl, setBaseUrl] = useState(provider?.base_url ?? "");
   const [apiKey, setApiKey] = useState("");
   const [priceIn, setPriceIn] = useState(provider?.price_in_per_mtok != null ? String(provider.price_in_per_mtok) : "");
   const [priceOut, setPriceOut] = useState(provider?.price_out_per_mtok != null ? String(provider.price_out_per_mtok) : "");
@@ -61,7 +48,6 @@ export function ProviderEditor({
     if (!name.trim()) return setError("Name is required.");
     if (!model.trim()) return setError("Model is required.");
     if (!provider && !apiKey.trim()) return setError("API key is required.");
-    if (kind === "openai_compat" && !baseUrl.trim()) return setError("Base URL is required for OpenAI-compatible providers.");
     const num = (s: string, label: string): number | undefined | Error => {
       if (!s.trim()) return undefined;
       const n = Number(s);
@@ -80,7 +66,6 @@ export function ProviderEditor({
           name: name.trim(),
           model: model.trim(),
           vision_model: vision.trim() || undefined,
-          base_url: kind === "openai_compat" ? baseUrl.trim() : undefined,
           price_in_per_mtok: pin,
           price_out_per_mtok: pout,
         };
@@ -89,10 +74,8 @@ export function ProviderEditor({
       } else {
         saved = await ops.create({
           name: name.trim(),
-          kind,
           model: model.trim(),
           vision_model: vision.trim() || undefined,
-          base_url: kind === "openai_compat" ? baseUrl.trim() : undefined,
           api_key: apiKey.trim(),
           price_in_per_mtok: pin,
           price_out_per_mtok: pout,
@@ -109,8 +92,8 @@ export function ProviderEditor({
     <Modal
       open
       onClose={onClose}
-      title={provider ? `Edit ${provider.name}` : "Add AI provider"}
-      description="Keys are encrypted at rest and never shown again — only the last few characters."
+      title={provider ? `Edit ${provider.name}` : "Add router0 key"}
+      description="Every AI call goes through router0. Keys are encrypted at rest and never shown again — only the last few characters."
       footer={
         <>
           <Button onClick={onClose} disabled={busy}>
@@ -123,32 +106,13 @@ export function ProviderEditor({
       }
     >
       <form id="provider-form" onSubmit={submit} className="space-y-4" autoComplete="off">
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Name">
-            {(id) => <Input id={id} data-autofocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Team Groq" />}
-          </Field>
-          <Field label="Kind" hint={provider ? "Can't be changed after creation." : undefined}>
-            {(id, hint) => (
-              <Select
-                id={id}
-                aria-describedby={hint}
-                value={kind}
-                disabled={!!provider}
-                onChange={(e) => setKind(e.target.value as ProviderKind)}
-              >
-                {PROVIDER_KINDS.map((k) => (
-                  <option key={k} value={k}>
-                    {KIND_LABEL[k]}
-                  </option>
-                ))}
-              </Select>
-            )}
-          </Field>
-        </div>
+        <Field label="Name">
+          {(id) => <Input id={id} data-autofocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Team router0 key" />}
+        </Field>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Model">
             {(id) => (
-              <Input id={id} className="font-mono text-xs" value={model} placeholder={MODEL_PLACEHOLDER[kind].model} onChange={(e) => setModel(e.target.value)} />
+              <Input id={id} className="font-mono text-xs" value={model} placeholder={MODEL_PLACEHOLDER.model} onChange={(e) => setModel(e.target.value)} />
             )}
           </Field>
           <Field label="Vision model" optional hint="Used for posters, images and captchas.">
@@ -158,21 +122,14 @@ export function ProviderEditor({
                 className="font-mono text-xs"
                 aria-describedby={hint}
                 value={vision}
-                placeholder={MODEL_PLACEHOLDER[kind].vision}
+                placeholder={MODEL_PLACEHOLDER.vision}
                 onChange={(e) => setVision(e.target.value)}
               />
             )}
           </Field>
         </div>
-        {kind === "openai_compat" && (
-          <Field label="Base URL" hint="The OpenAI-compatible endpoint, e.g. https://host/v1">
-            {(id, hint) => (
-              <Input id={id} type="url" aria-describedby={hint} className="font-mono text-xs" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} />
-            )}
-          </Field>
-        )}
         <Field
-          label="API key"
+          label="router0 key"
           hint={provider ? `Leave blank to keep the current key${provider.key_hint ? ` (${provider.key_hint})` : ""}.` : undefined}
         >
           {(id, hint) => (
@@ -267,7 +224,8 @@ function ProviderRow({
         <div className="min-w-0">
           <p className="flex flex-wrap items-center gap-2">
             <span className="font-medium">{p.name}</span>
-            <Badge>{KIND_LABEL[p.kind] ?? p.kind}</Badge>
+            <Badge>{p.kind}</Badge>
+            {p.kind !== "router0" && <Badge tone="warning">not router0: unused</Badge>}
             {p.is_default && <Badge tone="accent">default</Badge>}
             {active && <Badge tone="success">in use</Badge>}
             {!p.enabled && <Badge tone="warning">disabled</Badge>}

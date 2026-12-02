@@ -61,8 +61,11 @@ results are upserted into `items`. Failures keep the stored items and count towa
 
 ## AI
 
-- **Providers:** `groq`, `anthropic` or `openai_compat`, called over plain HTTPS with retries and pacing. The tenant's
-  own (BYO) default provider is used first, then the platform-shared default.
+- **Providers:** every LLM call goes through router0, smallTech's OpenAI-compatible LLM gateway
+  (`SCRAPER0_ROUTER0_BASE_URL`, default `https://api.router0.smalltech.in/v1`, `POST /chat/completions`), over plain
+  HTTPS with retries. A provider is a router0 key plus router0 model names (text and vision); its kind is always
+  `router0`. Groq, Anthropic and other endpoints are not supported: migration 0002 disabled any such rows, which are
+  never used. The tenant's own (BYO) default provider is used first, then the platform-shared default.
 - **Accounting:** each call writes an `ai_usage` row (tokens, USD, purpose, BYO or shared). Shared spend is capped by
   the tenant's `monthly_ai_budget_usd`; BYO spend is not.
 - **Keys** are Fernet-encrypted at rest.

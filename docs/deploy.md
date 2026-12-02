@@ -42,7 +42,6 @@ s scraper0-db-url        'postgresql+psycopg://scraper0:<password>@10.110.112.7:
 s scraper0-secret-key    "$(uv run scraper0 gen-secret-key)"        # Fernet key: encrypts AI keys + portal sessions
 s scraper0-internal-token "$(openssl rand -base64 36)"
 s scraper0-admin-password '<first platform-admin password, ≥ 10 chars>'
-s scraper0-groq-key      ''   # optional: a Groq key to pre-seed a shared provider; otherwise add providers in the dashboard
 ```
 
 **Back up `scraper0-secret-key`.** Without it, stored AI keys and BBMP sessions can't be decrypted. You would have to
@@ -129,10 +128,11 @@ ADMIN_EMAIL=admin@madhyamakist.com \
 ```
 
 On every boot the API runs migrations under a Postgres advisory lock, then seeds idempotently: the platform admin, the
-shared Groq provider (when a key is set) and the code actions. Tenants are created by the platform admin from access
+shared router0 provider (when `SCRAPER0_BOOTSTRAP_ROUTER0_API_KEY` is set) and the code actions. Every LLM call goes
+through router0; AI keys are router0 keys, managed in the dashboard. Tenants are created by the platform admin from access
 requests. Check it with `curl $API_URL/api/health`, which returns `db: ok`.
 
-The schema has a single baseline migration. A database created by an older schema history must be reset (dropped and
+The schema starts from a single baseline migration (then `0002_router0_only`). A database created by an older schema history must be reset (dropped and
 recreated empty) before deploying; there is no upgrade path from it.
 
 ## 4. Connect hashtaglocal-backend

@@ -18,7 +18,7 @@ runs the locked version's **plan**, a recipe stored as data, without AI. hashtag
 | **Jobs** | History of every learn, refresh and write, with live progress over SSE and cancel; Cloud Tasks on Cloud Run. |
 | **Schedules** | `/v1/sources` refresh a locked site action on an interval; admins can also "Refresh now". |
 | **Stored results + change feed** | One item store per site + action, shared by every tenant; `GET /v1/items/changes?cursor=` returns only what is new or changed. |
-| **Multi-tenant** | Invite-only tenants, API keys, roles, per-tenant AI budget; AI providers (Groq, Claude, any OpenAI-compatible) shared by the platform admin, or bring your own key. |
+| **Multi-tenant** | Invite-only tenants, API keys, roles, per-tenant AI budget; every AI call goes through router0 (smallTech's LLM gateway), with a router0 key shared by the platform admin or the tenant's own. |
 | **Dashboard** | Next.js app in `frontend/`: landing page with request-access form, tenant dashboard, platform admin. |
 
 ## Quickstart (local)
@@ -31,8 +31,9 @@ uv run scraper0 serve             # http://127.0.0.1:5001 · OpenAPI docs: /api/
 cd frontend && npm install && npm run dev    # http://localhost:3000 — log in with the bootstrap admin
 ```
 
-AI is configured in the dashboard, not in env: **Admin → Shared AI providers** (Groq, Claude or any
-OpenAI-compatible API; keys are encrypted at rest). A tenant can also add its own key under **AI**.
+AI is configured in the dashboard, not in env: **Admin → Shared AI providers** holds a router0 key and router0 model
+names (every LLM call goes to router0, `https://api.router0.smalltech.in/v1`; no other provider is supported; keys are
+encrypted at rest). A tenant can also add its own router0 key under **AI**.
 
 The local database is SQLite under `./data`. Jobs run in a local worker pool, and a scheduler thread ticks schedules every minute.
 

@@ -51,7 +51,7 @@ const features = [
   },
   {
     title: "Bring your own AI key",
-    body: "Use the shared provider, or plug in your own Groq, Anthropic or OpenAI-compatible key. Every call is metered against a budget.",
+    body: "Every AI call goes through router0: use the shared key, or plug in your own router0 key. Every call is metered against a budget.",
   },
   {
     title: "Multi-tenant",

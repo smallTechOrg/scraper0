@@ -1,5 +1,8 @@
 """Tenant-aware AI access: provider resolution (tenant BYO first, else platform-shared default),
-monthly budget enforcement on shared spend, and per-call metering into ai_usage."""
+monthly budget enforcement on shared spend, and per-call metering into ai_usage.
+
+A provider is a router0 token plus router0 model names: every LLM call goes through router0 (core/llm.py). Rows of
+any other kind (left over from before router0) are never used."""
 from __future__ import annotations
 
 import time
@@ -8,6 +11,7 @@ from datetime import datetime, timezone
 import structlog
 from sqlalchemy import func, select
 
+from scraper0.config import get_settings
 from scraper0.core import llm
 from scraper0.core.crypto import decrypt, encrypt, hint
 from scraper0.db.models import AIProvider, AIUsage, Tenant
@@ -15,8 +19,7 @@ from scraper0.db.session import session_scope
 
 log = structlog.get_logger(__name__)
 
-PROVIDER_FIELDS = ("name", "kind", "model", "vision_model", "base_url", "price_in_per_mtok", "price_out_per_mtok",
-                   "enabled", "is_default")
+PROVIDER_FIELDS = ("name", "model", "vision_model", "price_in_per_mtok", "price_out_per_mtok", "enabled", "is_default")
 
 
 class BudgetExceeded(llm.LLMError):
@@ -43,7 +46,7 @@ def total_spend_this_month(s, tenant_id: str) -> float:
 
 
 def _pick(rows: list[AIProvider]) -> AIProvider | None:
-    rows = [r for r in rows if r.enabled]
+    rows = [r for r in rows if r.enabled and r.kind == llm.ROUTER0]
     return next((r for r in rows if r.is_default), rows[0] if rows else None)
 
 
@@ -57,7 +60,7 @@ def resolve_provider(s, tenant_id: str) -> AIProvider | None:
 
 
 def to_config(p: AIProvider) -> llm.ProviderConfig:
-    return llm.ProviderConfig(kind=p.kind, model=p.model, api_key=decrypt(p.api_key_enc), base_url=p.base_url,
+    return llm.ProviderConfig(kind=p.kind, model=p.model, api_key=decrypt(p.api_key_enc),
                               vision_model=p.vision_model, price_in_per_mtok=p.price_in_per_mtok,
                               price_out_per_mtok=p.price_out_per_mtok, id=p.id, name=p.name, byo=p.tenant_id is not None)
 
@@ -68,7 +71,7 @@ def public(p: AIProvider) -> dict:
     except Exception:
         key_hint = "…"
     return {"id": p.id, "name": p.name, "kind": p.kind, "model": p.model, "vision_model": p.vision_model,
-            "base_url": p.base_url, "enabled": p.enabled, "is_default": p.is_default,
+            "base_url": get_settings().router0_base_url if p.kind == llm.ROUTER0 else p.base_url, "enabled": p.enabled, "is_default": p.is_default,
             "price_in_per_mtok": p.price_in_per_mtok, "price_out_per_mtok": p.price_out_per_mtok,
             "key_hint": key_hint, "scope": "tenant" if p.tenant_id else "shared"}
 
@@ -78,16 +81,13 @@ def public(p: AIProvider) -> dict:
 def validate_provider_input(d: dict, creating: bool) -> dict:
     out = {k: d[k] for k in PROVIDER_FIELDS if k in d}
     if creating:
-        for req in ("name", "kind", "model", "api_key"):
+        for req in ("name", "model", "api_key"):
             if not d.get(req):
                 raise ValueError(f"{req} is required")
-    if "kind" in out and out["kind"] not in llm.KINDS:
-        raise ValueError(f"kind must be one of {', '.join(llm.KINDS)}")
-    if out.get("kind") == "openai_compat" and creating and not d.get("base_url"):
-        raise ValueError("base_url is required for openai_compat")
+    if d.get("kind") not in (None, "", llm.ROUTER0):
+        raise ValueError("kind must be router0: every LLM call goes through router0")
     if d.get("base_url"):
-        if not str(d["base_url"]).startswith("https://"):
-            raise ValueError("base_url must be https://")
+        raise ValueError("base_url can't be set: every provider calls router0")
     for k in ("price_in_per_mtok", "price_out_per_mtok"):
         if k in out:
             out[k] = float(out[k] or 0)
@@ -98,7 +98,7 @@ def validate_provider_input(d: dict, creating: bool) -> dict:
 
 def create_provider(s, tenant_id: str | None, d: dict) -> AIProvider:
     fields = validate_provider_input(d, creating=True)
-    p = AIProvider(tenant_id=tenant_id, api_key_enc=encrypt(d["api_key"]), **fields)
+    p = AIProvider(tenant_id=tenant_id, kind=llm.ROUTER0, api_key_enc=encrypt(d["api_key"]), **fields)
     existing = s.scalars(select(AIProvider).where(AIProvider.tenant_id.is_(None) if tenant_id is None
                                                   else AIProvider.tenant_id == tenant_id)).all()
     if not existing:
@@ -150,7 +150,7 @@ class AIClient:
         with session_scope() as s:
             row = resolve_provider(s, self.tenant_id)
             if row is None:
-                raise NoProvider("no AI provider configured — the platform admin must add one, or add your own key")
+                raise NoProvider("no AI provider configured — the platform admin must add a router0 key, or add your own")
             cfg = to_config(row)
             if not cfg.byo:
                 tenant = s.get(Tenant, self.tenant_id)
