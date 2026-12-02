@@ -45,6 +45,15 @@ Alembic: the baseline (`migrations/versions/0001_baseline.py`) and `0002_router0
 become kind `router0`; any other provider is disabled). A database built from an older history than the baseline must
 be reset before deploying.
 
+## Sign-in: Google via Zer0 only
+
+Like every Zer0 agent (tools0, sales0, cloud0, router0, chatbot0): OIDC code + PKCE against zer0.smalltech.in, ID token
+verified against Zer0's JWKS, then scraper0's own `s0_session`. No passwords, no invite links, no bootstrap admin:
+platform admins are the people with the Zer0 role `admin` for scraper0 (synced at every sign-in), `editor` keeps the
+person's scraper0 tenant memberships, `viewer` is read-only. Migration `0003_zer0_sign_in` cleared every password hash,
+ended every session and turned pending invites into memberships; users are linked to Zer0 by verified email at their
+first sign-in. Unlike the other agents, scraper0 has no MCP server for Zer0 yet.
+
 ## AI: router0 only
 
 Every LLM call goes through router0 (`core/llm.py`). Groq, Anthropic and arbitrary OpenAI-compatible endpoints were

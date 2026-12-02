@@ -9,13 +9,15 @@ Sites, actions, reads and writes are in [api-v2.md](api-v2.md).
 | Caller | How | Scope |
 |---|---|---|
 | Programs (hashtaglocal-backend, scripts) | `X-API-Key: s0_…` header (tenant API key) | that tenant |
-| Dashboard users | `s0_session` HTTP-only cookie from `POST /v1/auth/login` | user's tenants; platform admin sees all |
+| Dashboard users | `s0_session` HTTP-only cookie from Sign in with Google via Zer0 (below) | user's tenants; platform admin sees all |
 | Cloud Tasks / Scheduler | `Authorization: Bearer <SCRAPER0_INTERNAL_TOKEN>` | `/internal/*` only |
 
 When a session user belongs to several tenants, they pick one with the `X-Tenant: <tenant_id>` header. Without the header, their first tenant is used.
 State-changing session requests must send the `X-Requested-With: scraper0` header (CSRF guard). API-key requests are exempt.
 Roles: `platform_admin` (user flag), and per tenant `admin` or `member`. Members can read everything in their tenant and run jobs.
-Only admins manage keys, sources, providers and members.
+Only admins manage keys, sources, providers and members. The person's scraper0 role in Zer0 decides the rest (see Sign-in):
+`admin` = platform admin; `editor` = their tenant memberships; `viewer` = the same, read-only (every state-changing
+session request answers 403 `read_only`, except logout).
 
 ## Public
 
@@ -26,16 +28,42 @@ POST /v1/access-requests                  {name, email, organisation?, use_case?
 GET  /v1/meta                             → {"data": {"version", "entities": [builtin names], "connectors": [{name, source, description, actions}]}}
 ```
 
-## Auth
+## Sign-in: Sign in with Google via Zer0
+
+The only way to sign in, the same as every Zer0 agent (Zer0 identity contract v1, part B: OIDC authorization code with
+PKCE). scraper0 is the Zer0 OIDC client `scraper0`. There is no password login, invite link or password change
+(`POST /v1/auth/login`, `/v1/auth/accept-invite` and `/v1/auth/password` are gone: 404).
+
+Settings: `SCRAPER0_ZER0_ISSUER` (`https://zer0.smalltech.in`), `SCRAPER0_ZER0_CLIENT_ID` (`scraper0`),
+`SCRAPER0_ZER0_CLIENT_SECRET` (Secret Manager `scraper0-zer0-client-secret`), `SCRAPER0_ZER0_TENANT` (`smalltech`).
+All four are required outside local/test: the API refuses to start without them. The redirect URI is
+`SCRAPER0_FRONTEND_URL` + `/auth/zer0/callback`; the dashboard proxies `/auth/zer0/*` to the API, so the cookies are
+first-party on the dashboard's origin.
 
 ```
-POST /v1/auth/login        {email, password} → 200 {"data": {"user": User}} + Set-Cookie s0_session   | 401 invalid_credentials
-POST /v1/auth/logout       → 204
-GET  /v1/auth/me           → {"data": {"user": User, "tenants": [{id, slug, name, role}]}}           | 401
-POST /v1/auth/password    {current_password, new_password} → {"data": {"ok": true}}  (ends all other sessions; new cookie)
-POST /v1/auth/accept-invite {token, name, password} → {"data": {"user": User}} + cookie            | 400 invalid_invite
+GET  /v1/auth/config          → {"data": {"google_sign_in": bool}}
+GET  /auth/zer0/start?next=/app → 303 to Zer0's authorization_endpoint (from discovery) with response_type=code, client_id,
+                                redirect_uri, scope=openid email profile, state, nonce, code_challenge (S256), tenant;
+                                sets s0_zer0_auth (state, nonce, PKCE verifier, next; Fernet-sealed with a key derived
+                                from SCRAPER0_SECRET_KEY; HttpOnly, Path=/auth/zer0, 10 min)          | 404 zer0_disabled
+GET  /auth/zer0/callback?code&state → 303 to `next` + Set-Cookie s0_session, or 303 /login?error=<code>
+POST /v1/auth/logout          → 204 (ends scraper0's session only; "sign out everywhere" is Zer0's /logout)
+GET  /v1/auth/me              → {"data": {"user": User, "tenants": [{id, slug, name, role, status}], "zer0_role"}}   | 401
 User = {id, email, name, is_platform_admin}
 ```
+
+The callback checks `state` against the cookie, redeems `code` at the `token_endpoint` (`client_secret_basic`,
+`redirect_uri`, `code_verifier`), and verifies the ID token: RS256 with a key from Zer0's JWKS (cached ≤ 1 h, one
+refetch on an unknown `kid`), `iss`, `aud` = client id, `exp`/`iat` with 60 s skew, lifetime ≤ 10 min, `nonce`, and
+`tenant` = `SCRAPER0_ZER0_TENANT`. Error codes on `/login?error=`: `start_again` (no or wrong pending cookie / state),
+`no_access` (no scraper0 role in Zer0, or Zer0 answered `access_denied`), `exchange_failed` (the code was refused),
+`invalid_token`, `tenant`, `email` (no verified email), `conflict` (the email belongs to a user linked to another Zer0
+account), `unavailable` (Zer0 unreachable), `zer0_error`.
+
+People: the user linked to (`zer0_tenant`, `zer0_sub`), else the user with the same verified email (then linked; they
+keep their memberships, keys and jobs), else a new user. At every sign-in the Zer0 role for scraper0 sets
+`is_platform_admin` (`admin` → true, `editor`/`viewer` → false) and is stored on the session (`viewer` = read-only).
+Tenant memberships and their roles stay in scraper0: tenant admins and platform admins add people by email.
 
 ## Tenant (session or API key; tenant from key or X-Tenant)
 
@@ -43,7 +71,8 @@ User = {id, email, name, is_platform_admin}
 GET    /v1/tenant                         → {"data": {id, slug, name, status, monthly_ai_budget_usd, ai_spend_this_month_usd,
                                                      ai_shared_spend_this_month_usd}}   (the budget caps shared spend; BYO spend is uncapped)
 GET    /v1/members                        → {"data": [{user_id, email, name, role}]}
-POST   /v1/members/invite   (admin)       {email, role} → {"data": {invite_id, invite_url}}   (invite_url = FRONTEND_URL/invite/<token>)
+POST   /v1/members          (admin)       {email, role} → 201 {"data": {user_id, email, name, role}}   (adds or changes the role; a new
+                                          email gets a user row, linked at their first Zer0 sign-in; they need a scraper0 role in Zer0)
 DELETE /v1/members/{user_id} (admin)      → 204
 
 GET    /v1/api-keys                       → {"data": [{id, name, prefix, created_at, last_used_at, revoked_at}]}
@@ -127,11 +156,11 @@ cursors from before it are not valid.) `source_id` is no longer on items; `job_i
 
 ```
 GET    /v1/admin/tenants                  → {"data": [{id, slug, name, status, monthly_ai_budget_usd, ai_spend_this_month_usd, members, created_at}]}
-POST   /v1/admin/tenants                  {slug, name, monthly_ai_budget_usd?, admin_email?} → 201 {"data": {tenant, invite_url?}}
+POST   /v1/admin/tenants                  {slug, name, monthly_ai_budget_usd?, admin_email?} → 201 {"data": {tenant, admin: Member|null}}
 PATCH  /v1/admin/tenants/{id}             {name?, status?, monthly_ai_budget_usd?} → 200
-POST   /v1/admin/tenants/{id}/invite      {email, role?: admin|member} → {"data": {invite_url}}
+POST   /v1/admin/tenants/{id}/members     {email, role?: admin|member} → 201 {"data": {user_id, email, name, role}}
 GET    /v1/admin/access-requests?status=pending → {"data": [AccessRequest]}
-POST   /v1/admin/access-requests/{id}/approve {slug, name?, monthly_ai_budget_usd?} → {"data": {tenant, invite_url}}
+POST   /v1/admin/access-requests/{id}/approve {slug, name?, monthly_ai_budget_usd?} → {"data": {tenant, admin}}   (the requester's email is the tenant admin)
 POST   /v1/admin/access-requests/{id}/reject  → 200
 GET    /v1/admin/ai/providers             → {"data": [ProviderPublic]}          (shared providers)
 POST   /v1/admin/ai/providers             same body as tenant BYO → 201        (shared)

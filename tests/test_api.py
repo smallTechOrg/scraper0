@@ -4,20 +4,18 @@ import re
 
 import pytest
 from fastapi.testclient import TestClient
+from zer0_fake import sign_in
 
 from scraper0.config import get_settings
 from scraper0.core.llm import LLMResult
 
 H = {"X-Requested-With": "scraper0"}
-ADMIN = ("root@example.com", "correct horse battery")
+ADMIN = "root@example.com"
 
 
 @pytest.fixture
 def settings(monkeypatch):
     st = get_settings()
-    monkeypatch.setattr(st, "bootstrap_admin_email", ADMIN[0])
-    from pydantic import SecretStr
-    monkeypatch.setattr(st, "bootstrap_admin_password", SecretStr(ADMIN[1]))
     from pydantic import SecretStr as S
     monkeypatch.setattr(st, "internal_token", S("internal-secret-token"))
     return st
@@ -33,11 +31,8 @@ def app(settings):
     return create_app(run_startup=False)
 
 
-def login(app, email=ADMIN[0], pw=ADMIN[1]) -> TestClient:
-    c = TestClient(app)
-    r = c.post("/v1/auth/login", json={"email": email, "password": pw})
-    assert r.status_code == 200, r.text
-    return c
+def login(app, email=ADMIN, role="admin") -> TestClient:
+    return sign_in(app, email, role)
 
 
 class FakeLLM:
@@ -86,18 +81,17 @@ def site(monkeypatch):
 
 
 def onboard(app, admin: TestClient, slug="acme", budget=5.0):
-    """Access request → admin approves → invitee accepts → logged-in tenant admin client."""
+    """Access request → admin approves (the requester becomes the tenant's admin) → they sign in via Zer0."""
     pub = TestClient(app)
     ar = pub.post("/v1/access-requests", json={"name": "Ann", "email": f"ann@{slug}.org", "organisation": slug})
     assert ar.status_code == 201
     r = admin.post(f"/v1/admin/access-requests/{ar.json()['data']['id']}/approve",
                    json={"slug": slug, "monthly_ai_budget_usd": budget}, headers=H)
     assert r.status_code == 200, r.text
-    token = r.json()["data"]["invite_url"].rsplit("/", 1)[-1]
-    c = TestClient(app)
-    r = c.post("/v1/auth/accept-invite", json={"token": token, "name": "Ann", "password": "ann-password-123"})
-    assert r.status_code == 200, r.text
-    return c, r.json()["data"]["user"]
+    assert r.json()["data"]["admin"] == {"user_id": r.json()["data"]["admin"]["user_id"], "email": f"ann@{slug}.org",
+                                         "role": "admin"}
+    c = sign_in(app, f"ann@{slug}.org", "editor", name="Ann")
+    return c, c.get("/v1/auth/me").json()["data"]["user"]
 
 
 def add_shared_router0(admin):
@@ -138,7 +132,7 @@ def test_health_and_meta(app):
 
 def test_login_me_csrf_logout(app):
     c = TestClient(app)
-    assert c.post("/v1/auth/login", json={"email": ADMIN[0], "password": "nope"}).status_code == 401
+    assert c.post("/v1/auth/login", json={"email": ADMIN, "password": "nope"}).status_code == 404   # no password login
     c = login(app)
     me = c.get("/v1/auth/me").json()["data"]
     assert me["user"]["is_platform_admin"] and me["tenants"] == []
@@ -152,15 +146,13 @@ def test_onboarding_flow_and_roles(app):
     ann, user = onboard(app, admin)
     t = ann.get("/v1/tenant").json()["data"]
     assert t["slug"] == "acme" and t["monthly_ai_budget_usd"] == 5.0
-    inv = ann.post("/v1/members/invite", json={"email": "bob@acme.org", "role": "member"}, headers=H).json()["data"]
-    bob = TestClient(app)
-    bob.post("/v1/auth/accept-invite", json={"token": inv["invite_url"].rsplit("/", 1)[-1], "name": "Bob",
-                                             "password": "bob-password-123"})
+    r = ann.post("/v1/members", json={"email": "Bob@acme.org", "role": "member"}, headers=H)
+    assert r.status_code == 201 and r.json()["data"]["email"] == "bob@acme.org"
+    bob = login(app, "bob@acme.org", "editor")
     assert bob.post("/v1/api-keys", json={"name": "x"}, headers=H).status_code == 403          # member
     assert bob.get("/v1/admin/tenants").status_code == 403
     assert ann.delete(f"/v1/members/{user['id']}", headers=H).json()["error"]["code"] == "last_admin"
-    assert TestClient(app).post("/v1/auth/accept-invite", json={"token": "bogus", "name": "x",
-                                                               "password": "whatever-123"}).status_code == 400
+    assert TestClient(app).post("/v1/auth/accept-invite", json={"token": "bogus"}).status_code == 404
 
 
 def test_api_keys_and_isolation(app, site, fake_llm):
@@ -350,20 +342,6 @@ def test_listing_events_without_urls_do_not_overwrite_each_other(app):
            {"name": "B", "start_time": "2099-12-02T04:30:00.000Z", "link": "https://ex.org/events"}]
     keys = batch_keys(evs)
     assert len(set(keys)) == 2 and keys == batch_keys(evs)                   # distinct, and stable across runs
-
-
-def test_change_password(app):
-    c = login(app)
-    assert c.post("/v1/auth/password", json={"current_password": "wrong", "new_password": "x" * 12},
-                  headers=H).status_code == 401
-    assert c.post("/v1/auth/password", json={"current_password": ADMIN[1], "new_password": "short"},
-                  headers=H).status_code == 422
-    other = login(app)
-    assert c.post("/v1/auth/password", json={"current_password": ADMIN[1], "new_password": "brand-new-password"},
-                  headers=H).status_code == 200
-    assert other.get("/v1/auth/me").status_code == 401                            # other sessions ended
-    assert c.get("/v1/auth/me").status_code == 200
-    login(app, pw="brand-new-password")
 
 
 def test_sse_accepts_tenant_query_param(app, site, fake_llm):

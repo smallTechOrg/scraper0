@@ -1,19 +1,16 @@
-"""Passwords (argon2), dashboard sessions, tenant API keys, invites."""
+"""Dashboard sessions, tenant API keys and members. People sign in with Google via Zer0 only
+(services/zer0_login.py); there are no passwords and no invite links."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from argon2 import PasswordHasher
-from argon2.exceptions import InvalidHashError, VerificationError
 from sqlalchemy import select
 
 from scraper0.core.crypto import sha256, token
-from scraper0.db.models import ApiKey, Invite, Membership, Session, Tenant, User, now
+from scraper0.db.models import ApiKey, Membership, Session, Tenant, User, now
 
-_ph = PasswordHasher()
-_DUMMY = _ph.hash("timing-equaliser")
 API_KEY_PREFIX = "s0_"
-MIN_PASSWORD = 10
+TENANT_ROLES = ("admin", "member")
 
 
 def _aware(dt: datetime) -> datetime:
@@ -21,51 +18,31 @@ def _aware(dt: datetime) -> datetime:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def hash_password(pw: str) -> str:
-    if len(pw) < MIN_PASSWORD:
-        raise ValueError(f"password must be at least {MIN_PASSWORD} characters")
-    return _ph.hash(pw)
-
-
-def authenticate(s, email: str, password: str) -> User | None:
-    u = s.scalar(select(User).where(User.email == email.strip().lower()))
-    try:
-        _ph.verify(u.password_hash if u else _DUMMY, password)
-    except (VerificationError, InvalidHashError):
-        return None
-    if u is None:
-        return None
-    u.last_login_at = now()
-    return u
-
-
-def create_user(s, email: str, password: str, name: str = "", platform_admin: bool = False) -> User:
-    email = email.strip().lower()
-    if "@" not in email:
-        raise ValueError("invalid email")
-    if s.scalar(select(User).where(User.email == email)):
-        raise ValueError("a user with this email already exists")
-    u = User(email=email, name=name, password_hash=hash_password(password), is_platform_admin=platform_admin)
-    s.add(u)
-    s.flush()
-    return u
+def normalise_email(email: str) -> str:
+    return (email or "").strip().lower()
 
 
 # ------------------------------------------------------------------ sessions
 
-def create_session(s, user: User, days: int) -> str:
+def create_session(s, user: User, days: int, zer0_role: str | None = None) -> str:
     raw = token()
-    s.add(Session(id=sha256(raw), user_id=user.id, expires_at=now() + timedelta(days=days)))
+    s.add(Session(id=sha256(raw), user_id=user.id, expires_at=now() + timedelta(days=days), zer0_role=zer0_role))
     return raw
 
 
-def session_user(s, raw: str | None) -> User | None:
+def session_for(s, raw: str | None) -> tuple[User, Session] | None:
     if not raw:
         return None
     sess = s.get(Session, sha256(raw))
     if sess is None or _aware(sess.expires_at) < now():
         return None
-    return s.get(User, sess.user_id)
+    u = s.get(User, sess.user_id)
+    return (u, sess) if u else None
+
+
+def session_user(s, raw: str | None) -> User | None:
+    found = session_for(s, raw)
+    return found[0] if found else None
 
 
 def end_session(s, raw: str | None) -> None:
@@ -96,29 +73,29 @@ def api_key_tenant(s, raw: str | None) -> Tenant | None:
     return s.get(Tenant, k.tenant_id)
 
 
-# ------------------------------------------------------------------ invites
+# ------------------------------------------------------------------ members
 
-def create_invite(s, tenant_id: str, email: str, role: str = "admin", days: int = 7) -> str:
-    if role not in ("admin", "member"):
+def add_member(s, tenant_id: str, email: str, role: str = "member") -> tuple[User, str]:
+    """Adds the person with this email to the tenant (or changes their role there). A person scraper0 has not seen
+    yet gets a user row now; it is linked to their Zer0 identity when they first sign in with that (verified) email.
+    They also need a scraper0 role in Zer0 to sign in."""
+    email = normalise_email(email)
+    if "@" not in email or len(email) > 320:
+        raise ValueError("a valid email is required")
+    if role not in TENANT_ROLES:
         raise ValueError("role must be admin or member")
-    raw = token(24)
-    s.add(Invite(email=email.strip().lower(), tenant_id=tenant_id, role=role, token_hash=sha256(raw),
-                 expires_at=now() + timedelta(days=days)))
-    return raw
-
-
-def accept_invite(s, raw: str, name: str, password: str) -> User:
-    inv = s.scalar(select(Invite).where(Invite.token_hash == sha256(raw or "")))
-    if inv is None or inv.accepted_at is not None or _aware(inv.expires_at) < now():
-        raise ValueError("this invite is invalid or has expired")
-    user = s.scalar(select(User).where(User.email == inv.email))
+    user = s.scalar(select(User).where(User.email == email))
     if user is None:
-        user = create_user(s, inv.email, password, name)
-    if not s.get(Membership, (user.id, inv.tenant_id)):
-        s.add(Membership(user_id=user.id, tenant_id=inv.tenant_id, role=inv.role))
-    inv.accepted_at = now()
+        user = User(email=email, name="", is_platform_admin=False)
+        s.add(user)
+        s.flush()
+    m = s.get(Membership, (user.id, tenant_id))
+    if m is None:
+        s.add(Membership(user_id=user.id, tenant_id=tenant_id, role=role))
+    else:
+        m.role = role
     s.flush()
-    return user
+    return user, role
 
 
 def memberships(s, user: User) -> list[tuple[Tenant, str]]:

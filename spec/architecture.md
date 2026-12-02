@@ -2,7 +2,7 @@
 
 ```
                  ┌──────────────── Cloud Run: scraper0-web (Next.js) ───────────────┐
- browser ───────▶│ landing · /login · /app (tenant dashboard) · /admin (platform)     │── rewrites /v1, /v2, /api ─┐
+ browser ───────▶│ landing · /login · /app (tenant dashboard) · /admin (platform)     │── rewrites /v1, /v2, /api, /auth/zer0 ─┐
                  └────────────────────────────────────────────────────────────────────┘                            │
  programs (e.g. hashtaglocal-backend) ── X-API-Key ── /v2/sites/… ──┐                                               ▼
  Cloud Scheduler ────── /internal/tick (1/min) ─────────────────────┤      ┌──── Cloud Run: scraper0-api (FastAPI) ────────┐
@@ -22,8 +22,12 @@
 
 ## Concepts
 
-- **Tenant:** an organisation using scraper0. Users join through invites, with role `admin` or `member`. Programs
-  authenticate with tenant API keys. Platform admins manage tenants, access requests and the shared AI providers.
+- **Tenant:** an organisation using scraper0. A tenant admin (or a platform admin) adds people by email, with role
+  `admin` or `member`. Programs authenticate with tenant API keys. Platform admins manage tenants, access requests and
+  the shared AI providers.
+- **Sign-in:** "Sign in with Google" via Zer0 (zer0.smalltech.in), like every Zer0 agent: OIDC code + PKCE, ID token
+  verified against Zer0's JWKS, then scraper0's own session cookie. The person's scraper0 role in Zer0 decides:
+  `admin` = platform admin, `editor` = their tenant memberships, `viewer` = the same, read-only. See [api.md](api.md).
 - **Site:** a website, identified by its base URL. Sites are shared by every tenant.
 - **Action:** something scraper0 can do on a site, either a read (`fetch_events`, `track_issue`) or a write
   (`report_issue`). Its implementation is either *learned* (plans) or *code* (a connector).

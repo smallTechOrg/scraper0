@@ -8,7 +8,6 @@ import {
   Alert,
   Button,
   Card,
-  CopyField,
   DataView,
   EmptyState,
   Field,
@@ -34,7 +33,7 @@ function ApproveModal({
   const [budget, setBudget] = useState("10");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [invite, setInvite] = useState<string | null>(null);
+  const [approved, setApproved] = useState(false);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -44,12 +43,12 @@ function ApproveModal({
     if (b instanceof Error) return setError(b.message);
     setBusy(true);
     try {
-      const r = await api.admin.approveAccessRequest(req.id, {
+      await api.admin.approveAccessRequest(req.id, {
         slug,
         name: name.trim() || undefined,
         monthly_ai_budget_usd: b,
       });
-      setInvite(r.invite_url);
+      setApproved(true);
       onApproved(req.id);
     } catch (err) {
       setError(errorMessage(err));
@@ -58,21 +57,19 @@ function ApproveModal({
     }
   }
 
-  if (invite) {
+  if (approved) {
     return (
       <Modal
         open
         onClose={onClose}
         title="Approved"
-        description={`Send this invite link to ${req.email}. They'll join ${name || slug} as its admin.`}
+        description={`${req.email} is the admin of ${name || slug}. They sign in with Google through Zer0, so they also need a scraper0 role in Zer0 (ask a Zer0 admin).`}
         footer={
           <Button variant="primary" onClick={onClose}>
             Done
           </Button>
         }
-      >
-        <CopyField value={invite} label="Invite URL" />
-      </Modal>
+      />
     );
   }
 
@@ -81,7 +78,7 @@ function ApproveModal({
       open
       onClose={onClose}
       title={`Approve ${req.name}`}
-      description="Creates a tenant and an invite for the requester as its admin."
+      description="Creates a tenant with the requester as its admin."
       footer={
         <>
           <Button onClick={onClose} disabled={busy}>

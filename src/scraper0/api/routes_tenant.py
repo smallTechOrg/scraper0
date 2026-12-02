@@ -7,7 +7,6 @@ from fastapi import APIRouter, Body, Request, Response
 from sqlalchemy import func, select
 
 from scraper0.api.deps import APIError, require_admin, resolve
-from scraper0.config import get_settings
 from scraper0.db.models import AIProvider, AIUsage, ApiKey, Membership, Tenant, User, now
 from scraper0.db.session import session_scope
 from scraper0.services import ai as ai_svc
@@ -39,19 +38,18 @@ def members(request: Request):
         return {"data": [{"user_id": u.id, "email": u.email, "name": u.name, "role": r} for u, r in rows]}
 
 
-@router.post("/members/invite")
-def invite(request: Request, body: dict = Body(...)):
+@router.post("/members", status_code=201)
+def add_member(request: Request, body: dict = Body(...)):
+    """Add a person by email (or change their role). They sign in with Google via Zer0 and need a scraper0 role
+    there."""
     p = resolve(request)
     require_admin(p)
-    email = str(body.get("email") or "").strip().lower()
-    if "@" not in email:
-        raise APIError(422, "invalid_input", "valid email required")
     with session_scope() as s:
         try:
-            raw = auth_svc.create_invite(s, p.tenant_id, email, str(body.get("role") or "member"))
+            u, role = auth_svc.add_member(s, p.tenant_id, str(body.get("email") or ""), str(body.get("role") or "member"))
         except ValueError as e:
             raise APIError(422, "invalid_input", str(e))
-        return {"data": {"invite_url": f"{get_settings().frontend_url.rstrip('/')}/invite/{raw}"}}
+        return {"data": {"user_id": u.id, "email": u.email, "name": u.name, "role": role}}
 
 
 @router.delete("/members/{user_id}", status_code=204)

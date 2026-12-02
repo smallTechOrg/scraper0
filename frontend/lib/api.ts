@@ -28,9 +28,13 @@ export interface TenantMembership {
   role: TenantRole;
 }
 
+export type Zer0Role = "viewer" | "editor" | "admin";
+
 export interface Me {
   user: User;
   tenants: TenantMembership[];
+  /** This session's scraper0 role in Zer0. A viewer's session is read-only. */
+  zer0_role: Zer0Role | null;
 }
 
 export type TenantStatus = "active" | "suspended" | string;
@@ -691,26 +695,16 @@ export const api = {
   requestAccess: (body: { name: string; email: string; organisation?: string; use_case?: string }) =>
     data<{ id: string; status: "pending" }>("/v1/access-requests", { method: "POST", body, noTenant: true }),
 
-  // Auth
-  login: (email: string, password: string) =>
-    data<{ user: User }>("/v1/auth/login", { method: "POST", body: { email, password }, noTenant: true }),
+  // Auth: "Sign in with Google" via Zer0 is a browser redirect to /auth/zer0/start (see app/login).
+  authConfig: () => data<{ google_sign_in: boolean }>("/v1/auth/config", { noTenant: true }),
   logout: () => request<void>("/v1/auth/logout", { method: "POST", noTenant: true }),
   me: (signal?: AbortSignal) => data<Me>("/v1/auth/me", { noTenant: true, signal }),
-  acceptInvite: (token: string, name: string, password: string) =>
-    data<{ user: User }>("/v1/auth/accept-invite", {
-      method: "POST",
-      body: { token, name, password },
-      noTenant: true,
-    }),
-
-  changePassword: (current_password: string, new_password: string) =>
-    data<{ ok: boolean }>("/v1/auth/password", { method: "POST", body: { current_password, new_password }, noTenant: true }),
 
   // Tenant
   tenant: () => data<Tenant>("/v1/tenant"),
   members: () => data<Member[]>("/v1/members"),
-  inviteMember: (email: string, role: TenantRole) =>
-    data<{ invite_id: string; invite_url: string }>("/v1/members/invite", { method: "POST", body: { email, role } }),
+  addMember: (email: string, role: TenantRole) =>
+    data<Member>("/v1/members", { method: "POST", body: { email, role } }),
   removeMember: (userId: string) => request<void>(`/v1/members/${enc(userId)}`, { method: "DELETE" }),
 
   apiKeys: () => data<ApiKey[]>("/v1/api-keys"),
@@ -762,7 +756,7 @@ export const api = {
   admin: {
     tenants: () => data<AdminTenant[]>("/v1/admin/tenants", { noTenant: true }),
     createTenant: (body: { slug: string; name: string; monthly_ai_budget_usd?: number; admin_email?: string }) =>
-      data<{ tenant: AdminTenant; invite_url?: string | null }>("/v1/admin/tenants", {
+      data<{ tenant: AdminTenant; admin: Member | null }>("/v1/admin/tenants", {
         method: "POST",
         body,
         noTenant: true,
@@ -772,13 +766,13 @@ export const api = {
     accessRequests: (status = "pending") =>
       data<AccessRequest[]>("/v1/admin/access-requests", { query: { status }, noTenant: true }),
     approveAccessRequest: (id: string, body: { slug: string; name?: string; monthly_ai_budget_usd?: number }) =>
-      data<{ tenant: AdminTenant; invite_url: string }>(`/v1/admin/access-requests/${enc(id)}/approve`, {
+      data<{ tenant: AdminTenant; admin: Member | null }>(`/v1/admin/access-requests/${enc(id)}/approve`, {
         method: "POST",
         body,
         noTenant: true,
       }),
-    inviteToTenant: (id: string, email: string, role: TenantRole = "admin") =>
-      data<{ invite_url: string }>(`/v1/admin/tenants/${enc(id)}/invite`, {
+    addTenantMember: (id: string, email: string, role: TenantRole = "admin") =>
+      data<Member>(`/v1/admin/tenants/${enc(id)}/members`, {
         method: "POST",
         body: { email, role },
         noTenant: true,

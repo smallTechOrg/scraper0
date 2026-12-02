@@ -9,7 +9,6 @@ import {
   BudgetBar,
   Button,
   Card,
-  CopyField,
   DataView,
   EmptyState,
   Field,
@@ -20,7 +19,7 @@ import {
   Td,
   Th,
 } from "@/components/ui";
-import { api, errorMessage, type AdminTenant, type TenantRole } from "@/lib/api";
+import { api, errorMessage, type AdminTenant, type Member, type TenantRole } from "@/lib/api";
 import { formatDate, usd } from "@/lib/format";
 import { useAsync } from "@/lib/hooks";
 
@@ -32,7 +31,7 @@ function CreateTenantModal({ onClose, onCreated }: { onClose: () => void; onCrea
   const [email, setEmail] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<{ tenant: AdminTenant; invite_url?: string | null } | null>(null);
+  const [result, setResult] = useState<{ tenant: AdminTenant; admin: Member | null } | null>(null);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -70,13 +69,13 @@ function CreateTenantModal({ onClose, onCreated }: { onClose: () => void; onCrea
           </Button>
         }
       >
-        {result.invite_url ? (
-          <div className="space-y-3">
-            <p className="text-sm text-muted">Send this invite link to {email}. They&apos;ll join as the tenant admin.</p>
-            <CopyField value={result.invite_url} label="Invite URL" />
-          </div>
+        {result.admin ? (
+          <p className="text-sm text-muted">
+            {result.admin.email} is the tenant admin. They sign in with Google through Zer0 (they need a scraper0 role
+            in Zer0).
+          </p>
         ) : (
-          <p className="text-sm text-muted">No admin was invited. You can invite members from the tenant dashboard.</p>
+          <p className="text-sm text-muted">No admin was added. You can add members from the tenant dashboard.</p>
         )}
       </Modal>
     );
@@ -129,7 +128,7 @@ function CreateTenantModal({ onClose, onCreated }: { onClose: () => void; onCrea
         <Field label="Monthly AI budget (USD)" optional>
           {(id) => <Input id={id} type="number" min={0} step="any" value={budget} onChange={(e) => setBudget(e.target.value)} />}
         </Field>
-        <Field label="Admin email" optional hint="Creates an invite link for the tenant's first admin.">
+        <Field label="Admin email" optional hint="Adds this Google account as the tenant's first admin.">
           {(id, hint) => <Input id={id} type="email" aria-describedby={hint} value={email} onChange={(e) => setEmail(e.target.value)} />}
         </Field>
         {error && <Alert>{error}</Alert>}
@@ -208,12 +207,12 @@ function EditTenantModal({
   );
 }
 
-function InviteToTenantModal({ tenant, onClose }: { tenant: AdminTenant; onClose: () => void }) {
+function AddToTenantModal({ tenant, onClose }: { tenant: AdminTenant; onClose: () => void }) {
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<TenantRole>("admin");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [url, setUrl] = useState<string | null>(null);
+  const [added, setAdded] = useState<Member | null>(null);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -221,7 +220,7 @@ function InviteToTenantModal({ tenant, onClose }: { tenant: AdminTenant; onClose
     setBusy(true);
     setError(null);
     try {
-      setUrl((await api.admin.inviteToTenant(tenant.id, email.trim(), role)).invite_url);
+      setAdded(await api.admin.addTenantMember(tenant.id, email.trim(), role));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -233,10 +232,14 @@ function InviteToTenantModal({ tenant, onClose }: { tenant: AdminTenant; onClose
     <Modal
       open
       onClose={onClose}
-      title={url ? "Invite created" : `Invite to ${tenant.name}`}
-      description={url ? `Send this link to ${email}. It works once.` : undefined}
+      title={added ? "Member added" : `Add a member to ${tenant.name}`}
+      description={
+        added
+          ? `${added.email} is now ${added.role === "admin" ? "an admin" : "a member"} of ${tenant.name}.`
+          : "They sign in with Google through Zer0, so they also need a scraper0 role in Zer0."
+      }
       footer={
-        url ? (
+        added ? (
           <Button variant="primary" onClick={onClose}>
             Done
           </Button>
@@ -245,17 +248,15 @@ function InviteToTenantModal({ tenant, onClose }: { tenant: AdminTenant; onClose
             <Button onClick={onClose} disabled={busy}>
               Cancel
             </Button>
-            <Button type="submit" form="tenant-invite-form" variant="primary" loading={busy}>
-              Create invite
+            <Button type="submit" form="tenant-member-form" variant="primary" loading={busy}>
+              Add member
             </Button>
           </>
         )
       }
     >
-      {url ? (
-        <CopyField value={url} label="Invite URL" />
-      ) : (
-        <form id="tenant-invite-form" onSubmit={submit} className="space-y-4">
+      {!added && (
+        <form id="tenant-member-form" onSubmit={submit} className="space-y-4">
           <Field label="Email">
             {(id) => <Input id={id} type="email" data-autofocus value={email} onChange={(e) => setEmail(e.target.value)} />}
           </Field>
@@ -350,7 +351,7 @@ export default function AdminTenantsPage() {
                     <Td className="text-right">
                       <div className="flex justify-end gap-1.5">
                         <Button size="sm" onClick={() => setInviting(t)}>
-                          Invite
+                          Add member
                         </Button>
                         <Button size="sm" variant="ghost" onClick={() => setEditing(t)}>
                           Edit
@@ -364,7 +365,7 @@ export default function AdminTenantsPage() {
           )}
         </DataView>
       </Card>
-      {inviting && <InviteToTenantModal tenant={inviting} onClose={() => setInviting(null)} />}
+      {inviting && <AddToTenantModal tenant={inviting} onClose={() => setInviting(null)} />}
       {creating && <CreateTenantModal onClose={() => setCreating(false)} onCreated={upsert} />}
       {editing && (
         <EditTenantModal

@@ -270,7 +270,7 @@ export default function LandingPage() {
                 we&apos;ll set up a workspace for you.
               </p>
               <p className="mt-4 text-sm text-muted">
-                Already have an invite?{" "}
+                Already have access?{" "}
                 <Link href="/login" className="font-medium text-accent hover:underline">
                   Sign in
                 </Link>
