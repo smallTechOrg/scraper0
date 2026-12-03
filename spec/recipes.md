@@ -10,8 +10,8 @@ fetched).
 - **AI only in declared steps.** Only `ai` and `captcha` steps may call AI, and each must say `"uses_ai": true`. No
   other step ever receives an AI client. A plan without such steps runs at zero tokens.
 - **Cheapest route first.** Learning tries structured data, then heuristics, then AI. An `ai` step only fills fields
-  that the non-AI steps left empty, and only for the items that need them. A `captcha` step uses the non-AI solver
-  before the AI.
+  that the non-AI steps left empty, and only for the items that need them. A `captcha` step sends the captcha image
+  to the vision AI.
 - **Every call is accounted.** Run stats report `ai_calls`, `ai_tokens` and `ai_by_step`, and the job result
   carries them. Calls go through the tenant's AI budget like any other AI use.
 - **No browser for list plans.** A locked list plan never opens a browser. Lookups and writes that need one (a
@@ -56,7 +56,7 @@ fetched).
 | `lookup` | Fetches a second list and joins it in (`key` on the item → `id_key` on the other list → `value` into `field`). If it fails, only that field stays empty. |
 | `any_of` | Ordered `alternatives` (any step type). The first that succeeds wins, and the run records which one. |
 | `ai` | **Uses AI.** For records of `over` that are missing `fields`, reads the page with the AI and fills only those fields. |
-| `captcha` | **Uses AI.** Non-AI solver first, then the AI. It runs in action plans, next to the browser steps it needs. |
+| `captcha` | **Uses AI.** The vision AI reads the captcha. It runs in action plans, next to the browser steps it needs. |
 
 `browser`, `session`, `extract` and `expect` steps belong in action plans; a list plan that contains one is rejected
 with a message saying so. `code` stays reserved.
@@ -304,7 +304,7 @@ runner, so "track complaint" and "report complaint" are onboarded as data, not w
 |---|---|
 | `browser` | One browser action, `do`: `goto` (`url`), `click`, `fill` (`value`), `select` (`label` or `value`; waits for the option to appear, so lists that fill in asynchronously work), `upload` (`file.url` is downloaded through the SSRF guard with the upload size cap, then attached), `check`, `press` (`key`, with or without a target), `wait_for` (a target, `state: hidden`, or `load_state`), `wait` (`ms`). |
 | `session` | Reuse or log in. The tenant's stored browser session for `key` is loaded before the page opens. If `logged_in` is false, the `login` steps run, `logged_in` is checked again, and the session is saved. Sessions are stored encrypted, per tenant and site (`connector_state`), under a hash of the key. |
-| `captcha` | **Uses AI** (must declare `"uses_ai": true`). Screenshot `image` → solver (EasyOCR when configured, then the AI) → fill `into` → run `submit` → check `success`. An unreadable or rejected captcha clicks `refresh` and tries again, up to `attempts` (at most 5). `watch` reads the response to the login call: no call means the site rejected the captcha client-side (retry); a body without `fail_unless_contains` means the captcha was right and the credentials were refused (fail with `fail_message`, no retry). |
+| `captcha` | **Uses AI** (must declare `"uses_ai": true`). Screenshot `image` → cleaned up per `preprocess` (default `{"scale": 2, "threshold": 150}`: grayscale, 2× larger, black and white; `false` sends it as it is) → the vision AI, asked `prompt` (default: read the characters exactly, reply with only them) → the reply cut to `keep` (`alnum` default, `digits`, `letters`) → fill `into` → run `submit` → check `success`. An unreadable or rejected captcha clicks `refresh` and tries again, up to `attempts` (at most 5). `watch` reads the response to the login call: no call means the site rejected the captcha client-side (retry); a body without `fail_unless_contains` means the captcha was right and the credentials were refused (fail with `fail_message`, no retry). |
 | `extract` | Reads values into `vars.<id>`: `fields` by `regex` (over the text, or `from: "html"`), `css` (+ `attr`), `json` path, or `text`; or `labels`, a details panel read as label → value. `required` + `message` fail the step in the plan's own words. |
 | `expect` | A condition that must hold, with a `message` for when it does not. |
 | `any_of` | Ordered `alternatives`, each one step or a list of steps: click the button, else press Enter. The run records which one worked. |
@@ -346,8 +346,7 @@ steps read), `output` (in `verify`) and `today`.
   list. `goto` and upload URLs are checked too.
 - **Secrets:** `auth` values are never logged, never put in progress messages or run stats, and are scrubbed from
   error text. Jobs store them encrypted, as before.
-- **AI:** only `captcha` steps can reach the AI client, and they try the non-AI solver first. A plan without one
-  runs at zero tokens.
+- **AI:** only `captcha` steps can reach the AI client. A plan without one runs at zero tokens.
 - **Limits:** at most 80 steps, 5 captcha attempts, 3 attempts per step, and a deadline for the whole run.
 
 ### Run stats
@@ -362,16 +361,17 @@ A lookup or write job's result carries `plan_run`:
 
 ### Worked examples: BBMP Sahaya 2.0
 
-Both are translations of the code connector, step for step, and are seeded as **draft** actions next to the locked
-code actions on `smartoneblr-com`, so they can be compared before an admin locks them.
+Both were translated step for step from the code connector they replaced (removed 2026-12-03), and are the only
+implementation of `smartoneblr-com`'s two actions. They are seeded as **drafts**; an admin locks them.
 
-- **`track_issue_plan`** (`site_plans/smartoneblr-com/track_issue.json`): open the status page → fill the complaint
+- **`track_issue`** (`site_plans/smartoneblr-com/track_issue.json`): open the status page → fill the complaint
   number → click search, else press Enter → wait for the result → read the staff panel as label → value → map
   "Registered" / "Closed" to `OPEN` / `CLOSED`. It needs no login and no AI.
-- **`report_issue_plan`** (`report_issue.json`): open the portal → reuse the session or log in through the captcha →
-  open Sahaya 2.0 → category → sub-category (waits for the list) → description → photo (when `media_url` is sent) →
-  location → **Submit (commit)** → confirm the popup → read the complaint ID from the acknowledgement → verify with
-  `track_issue`.
+- **`report_issue`** (`report_issue.json`): open the portal → reuse the session or log in through the captcha →
+  open Sahaya 2.0 → category → sub-category (waits for the list) → description, which must be letters and spaces only
+  (SmartOne refuses digits and special characters: the input pattern stops it before the browser opens, and the step
+  after the description fails on SmartOne's alert) → photo (when `media_url` is sent) → location → **Submit
+  (commit)** → confirm the popup → read the complaint ID from the acknowledgement → verify with `track_issue`.
 
 ### Not built yet
 

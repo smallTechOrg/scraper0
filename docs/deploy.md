@@ -184,7 +184,7 @@ Onboard and lock its sites in the dashboard, create an API key for its tenant (d
 
 ```bash
 cp .env.example .env
-uv sync && uv run playwright install chromium     # chromium only for SMARTONEBLR
+uv sync && uv run playwright install chromium     # chromium for JS sites and action plans
 uv run scraper0 serve                               # http://127.0.0.1:5001, docs at /api/docs
 cd frontend && npm install && npm run dev           # http://localhost:3000
 ```

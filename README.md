@@ -14,7 +14,8 @@ runs the locked version's **plan**, a recipe stored as data, without AI. hashtag
 | **JavaScript and search-API sites** | Pages that are empty until scripts run are rendered in headless Chromium, and every call the page makes (GET or POST, any host) is captured. The one holding the entity is mapped, replayed without the browser, and its paging, tokens and date filters are confirmed by replay. |
 | **Plans** | What was learned is stored as a plan ([spec/recipes.md](spec/recipes.md)): request, paging, detail pages, lookups, retries, expectations, fallbacks. A locked plan runs with no browser and no AI. AI can run only in steps that declare it, and is counted per step. |
 | **Sites and actions** | Onboard a site (shared by every tenant), learn or attach an action, lock a version: that is the contract callers use (`POST /v2/sites/{site}/actions/{action}/read`). Three failed refreshes mark an action broken; repair learns a new draft to lock. |
-| **Code connectors** | TEAMEVEREST, MYBHARATGOVIN, IVOLUNTEERIN (events), SMARTONEBLR (BBMP complaints: report + track, Playwright, AI captcha), seeded as locked code actions. |
+| **Code connectors** | TEAMEVEREST, MYBHARATGOVIN, IVOLUNTEERIN (events), seeded as locked code actions. |
+| **Action plans** | Lookups and writes as data, run in a browser: login with session reuse, AI-read captcha, forms, one commit step, verify. SmartOne BLR (BBMP complaints: `track_issue`, `report_issue`) ships as plans, seeded as drafts for an admin to lock. |
 | **Jobs** | History of every learn, refresh and write, with live progress over SSE and cancel; Cloud Tasks on Cloud Run. |
 | **Schedules** | `/v1/sources` refresh a locked site action on an interval; admins can also "Refresh now". |
 | **Stored results + change feed** | One item store per site + action, shared by every tenant; `GET /v1/items/changes?cursor=` returns only what is new or changed. |
@@ -26,7 +27,7 @@ runs the locked version's **plan**, a recipe stored as data, without AI. hashtag
 ```bash
 cp .env.example .env              # Zer0 sign-in settings (see below)
 uv sync
-uv run playwright install chromium   # only for the SMARTONEBLR connector
+uv run playwright install chromium   # for JavaScript sites and action plans (SmartOne BLR)
 uv run scraper0 serve             # http://127.0.0.1:5001 · OpenAPI docs: /api/docs
 cd frontend && npm install && npm run dev    # http://localhost:3000 — Sign in with Google (via Zer0)
 ```

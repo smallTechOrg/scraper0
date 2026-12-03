@@ -83,7 +83,6 @@ class Settings(BaseSettings):
     render_js: Literal["auto", "never"] = "auto"
 
     # --- connectors
-    captcha_solver: Literal["llm", "easyocr", "auto"] = "llm"   # auto = easyocr when installed, else llm
     browser_headless: bool = True
 
     # --- BBMP complaint attachments (downloaded from media_url)

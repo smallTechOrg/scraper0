@@ -76,7 +76,7 @@ function stepLine(st: Step): ReactNode {
       return (
         <>
           <span className="font-medium">captcha</span>: read <Mono>{targetText(st.image)}</Mono> into{" "}
-          <Mono>{targetText(st.into)}</Mono> ({String(st.attempts ?? 1)} attempt(s); non-AI solver first)
+          <Mono>{targetText(st.into)}</Mono> ({String(st.attempts ?? 1)} attempt(s); read by the AI)
         </>
       );
     case "extract":

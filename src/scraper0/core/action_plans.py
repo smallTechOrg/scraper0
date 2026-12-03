@@ -27,7 +27,8 @@ Rules the runner enforces:
 - Templates are plain substitution (plans.render): {input.*}, {auth.*}, {vars.*}, {output.*}, {today}.
 - Targets are ordered alternatives (label, role + name, text, placeholder, css); the first that matches wins and
   the run records which one. `any_of` does the same for whole steps (click the button, else press Enter).
-- AI can run only inside a `captcha` step ("uses_ai": true), after the non-AI solver; calls are counted per step.
+- AI can run only inside a `captcha` step ("uses_ai": true): the vision AI reads the captcha (core/captcha.py; the
+  step may set its prompt, image cleanup and kept characters); calls are counted per step.
 - `commit: true` marks the point of no return of a write. Exactly one step carries it. A failure before it —
   including not finding the control to click — means nothing was submitted; once the step has started, the outcome
   is unknown and the runner never retries it.
@@ -272,6 +273,9 @@ def _validate_step(st, sid: str, ids: set, top: bool = False) -> None:
         w = st.get("watch")
         if w is not None and not (isinstance(w, dict) and isinstance(w.get("url"), str)):
             raise PlanError(f"step {sid}: watch needs a url glob")
+        from scraper0.core import captcha
+        if (problem := captcha.validate(st, f"step {sid}")) is not None:
+            raise PlanError(problem)
     elif t == "extract":
         if "target" in st:
             _validate_target(st["target"], f"step {sid}")
@@ -984,8 +988,12 @@ class ActionRunner:
         info = self.stats.captcha.setdefault(sid, {"attempts": 0, "ai_calls": 0})
         ai = _CountingAI(self._ai, acct, self.stats)
         solver = self._solver
-        if solver is None:
-            from scraper0.connectors.bbmp.captcha import solve_captcha as solver      # EasyOCR first, then the AI
+        if solver is None:                       # the vision AI, with the step's prompt / preprocess / keep
+            from scraper0.core import captcha
+            opts = {k: st[k] for k in ("prompt", "preprocess", "keep") if k in st}
+
+            def solver(image, ai):
+                return captcha.solve(image, ai, **opts)
         for n in range(1, attempts + 1):
             info["attempts"] = n
             self.progress(f"Captcha attempt {n}", {"step": sid, "attempt": n})
@@ -1169,7 +1177,7 @@ def describe(plan: dict) -> list[str]:
         elif t == "session":
             line = f"{st['id']}: session (reuse or log in, {len(st['login'])} login step(s))"
         elif t == "captcha":
-            line = f"{st['id']}: captcha (uses AI after the non-AI solver)"
+            line = f"{st['id']}: captcha (read by the AI)"
         elif t == "any_of":
             line = f"{st['id']}: any_of ({len(st['alternatives'])} alternatives)"
         else:

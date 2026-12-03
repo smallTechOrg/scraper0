@@ -149,22 +149,22 @@ def test_create_site_reuses_existing_and_seeded_actions(app, tenants):
     seed()                                                                                  # idempotent
     sites = {s["site_id"]: s for s in acme.get("/v2/sites").json()["data"]}
     assert {"teameverest-ngo", "mybharat-gov-in", "ivolunteer-in", "smartoneblr-com", "karmana-in"} <= set(sites)
-    assert sites["smartoneblr-com"]["actions"] == [
-        {"name": "report_issue", "kind": "write", "mode": "write", "status": "locked"},
-        {"name": "report_issue_plan", "kind": "write", "mode": "write", "status": "draft"},   # the same actions as data
-        {"name": "track_issue", "kind": "read", "mode": "lookup", "status": "locked"},
-        {"name": "track_issue_plan", "kind": "read", "mode": "lookup", "status": "draft"}]
+    assert sites["smartoneblr-com"]["actions"] == [                                       # action plans, as drafts
+        {"name": "report_issue", "kind": "write", "mode": "write", "status": "draft"},
+        {"name": "track_issue", "kind": "read", "mode": "lookup", "status": "draft"}]
     assert [s["site_id"] for s in acme.get("/v2/sites?q=bharat").json()["data"]] == ["mybharat-gov-in"]
     a = acme.get("/v2/sites/teameverest-ngo/actions/fetch_events").json()["data"]
     assert a["implementation"] == "code" and a["locked_version"] == 1 and a["status"] == "locked"
     [v] = acme.get("/v2/sites/teameverest-ngo/actions/fetch_events/versions").json()["data"]
     assert v["status"] == "locked" and v["implementation_snapshot"]["connector"] == "TEAMEVEREST"
+    assert acme.get("/v2/sites/smartoneblr-com/actions/report_issue/contract").status_code == 404   # not locked
+    assert acme.post("/v2/sites/smartoneblr-com/actions/report_issue/versions/1/lock", headers=H).status_code == 200
     c = acme.get("/v2/sites/smartoneblr-com/actions/report_issue/contract").json()["data"]
     assert c["kind"] == "write" and c["endpoint"].endswith("/v2/sites/smartoneblr-com/actions/report_issue/write")
-    assert "Idempotency-Key" in c["curl"] and "$SCRAPER0_API_KEY" in c["curl"]
+    assert "Idempotency-Key" in c["curl"] and "$SCRAPER0_API_KEY" in c["curl"] and '"category"' in c["curl"]
 
 
-def test_error_codes(app, tenants):
+def test_error_codes(app, tenants, portal_code):
     acme = tenants["acme_key"]
     assert read(acme, site="nope-org").json()["error"]["code"] == "site_not_onboarded"
     assert read(acme, action="nope").json()["error"]["code"] == "action_not_available"
@@ -182,7 +182,7 @@ def test_error_codes(app, tenants):
         "action_not_available"
     assert read(acme, options={"from": "26-11-2026"}).json()["error"]["code"] == "invalid_input"
     assert read(acme, timeout_s=999).json()["error"]["code"] == "invalid_input"
-    assert read(acme, site="smartoneblr-com", action="report_issue").json()["error"]["code"] == "invalid_input"
+    assert read(acme, site=PORTAL_SITE, action="report").json()["error"]["code"] == "invalid_input"     # a write
     assert TestClient(app).get("/v2/sites").json()["error"]["code"] == "unauthenticated"
 
 
@@ -429,9 +429,36 @@ def test_ai_unavailable_keeps_everything(app, tenants, everest, fake_ai):
 
 # ------------------------------------------------------------------ lookup reads
 
+PORTAL_SITE = "portal-example-org"
+
+
 @pytest.fixture
-def track(monkeypatch):
-    from scraper0.connectors.base import ConnectorError, get
+def portal_code(app, monkeypatch):
+    """A site with a code lookup (track) and a code write (report), both locked: the generic code-connector path
+    that track/report tests drive. (SmartOne BLR itself runs on action plans: tests/test_action_plans.py.)"""
+    from scraper0.connectors import base
+    from scraper0.db.models import ActionVersion, Site, SiteAction
+    conn = base.Connector(name="FAKEPORTAL", source="GOV_ISSUE_PORTAL", description="a test portal")
+    base.load_all()
+    monkeypatch.setitem(base._REGISTRY, conn.name, conn)
+    with session_scope() as s:
+        s.add(Site(site_id=PORTAL_SITE, base_url="https://portal.example.org", name="portal.example.org"))
+        for name, kind, mode, action in (("track", "read", "lookup", "TRACK"), ("report", "write", "write", "REPORT")):
+            a = SiteAction(site_id=PORTAL_SITE, name=name, kind=kind, mode=mode, entity="issue", implementation="code",
+                           connector=conn.name, connector_action=action, seed_urls=["https://portal.example.org"],
+                           status="locked", locked_version=1, input_schema={"type": "object"},
+                           output_schema={"type": "object"})
+            s.add(a)
+            s.flush()
+            s.add(ActionVersion(action_id=a.id, version=1, status="locked", locked_by="system",
+                                implementation_snapshot={"implementation": "code", "connector": conn.name,
+                                                         "action": action}))
+    return conn
+
+
+@pytest.fixture
+def track(portal_code):
+    from scraper0.connectors.base import ConnectorError
     state = {"calls": 0, "gate": None}
 
     def fake(data, ctx):
@@ -441,23 +468,23 @@ def track(monkeypatch):
         if data.get("tracking_id") == "0":
             raise ConnectorError("Complaint details not found. Invalid ID?")
         return {"status": "OPEN", "meta_data": {"id": data["tracking_id"]}}
-    monkeypatch.setitem(get("SMARTONEBLR").actions, "TRACK_ISSUE", fake)
+    portal_code.actions["TRACK"] = fake
     return state
 
 
 def test_lookup_read(app, tenants, track, settings, monkeypatch):
     key = tenants["acme_key"]
-    r = read(key, site="smartoneblr-com", action="track_issue", input={"tracking_id": "21025835"})
+    r = read(key, site=PORTAL_SITE, action="track", input={"tracking_id": "21025835"})
     assert r.status_code == 200, r.text
-    assert r.json()["data"] == {"site_id": "smartoneblr-com", "action": "track_issue", "version": 1,
+    assert r.json()["data"] == {"site_id": PORTAL_SITE, "action": "track", "version": 1,
                                 "output": {"status": "OPEN", "meta_data": {"id": "21025835"}}}
-    r = read(key, site="smartoneblr-com", action="track_issue", input={"tracking_id": "0"})
+    r = read(key, site=PORTAL_SITE, action="track", input={"tracking_id": "0"})
     assert r.status_code == 422 and r.json()["error"]["code"] == "action_failed"
-    assert read(key, site="smartoneblr-com", action="track_issue").json()["error"]["code"] == "invalid_input"
+    assert read(key, site=PORTAL_SITE, action="track").json()["error"]["code"] == "invalid_input"
 
     monkeypatch.setattr(settings, "job_mode", "thread")
     track["gate"] = threading.Event()
-    r = read(key, site="smartoneblr-com", action="track_issue", input={"tracking_id": "5"}, timeout_s=0.2)
+    r = read(key, site=PORTAL_SITE, action="track", input={"tracking_id": "5"}, timeout_s=0.2)
     assert r.status_code == 202 and r.json()["data"]["job_id"]
     track["gate"].set()
     wait_jobs()
@@ -486,10 +513,9 @@ class FakeReport:
 
 
 @pytest.fixture
-def report(monkeypatch):
-    from scraper0.connectors.base import get
+def report(portal_code):
     f = FakeReport()
-    monkeypatch.setitem(get("SMARTONEBLR").actions, "REPORT_ISSUE", f)
+    portal_code.actions["REPORT"] = f
     return f
 
 
@@ -499,7 +525,7 @@ AUTH = {"username": "9999", "password": "hunter2"}
 
 def write(c, key=None, **body):
     body = {"input": INPUT, "auth": AUTH, **body}
-    return c.post("/v2/sites/smartoneblr-com/actions/report_issue/write", json=body,
+    return c.post(f"/v2/sites/{PORTAL_SITE}/actions/report/write", json=body,
                   headers={"Idempotency-Key": key} if key else {})
 
 

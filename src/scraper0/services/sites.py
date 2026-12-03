@@ -96,38 +96,19 @@ def list_output_schema(entity_schema: dict) -> dict:
         "health": {"enum": ["ok", "broken"]}, "ai_error": {"type": "string"}}}
 
 
-AUTH_SCHEMA = {"type": "object", "properties": {"username": _STR, "password": _STR},
-               "required": ["username", "password"]}
-
-TRACK_INPUT_SCHEMA = {"type": "object", "properties": {
-    "input": {"type": "object", "properties": {"tracking_id": _STR}, "required": ["tracking_id"]},
-    "timeout_s": {"type": "number", "default": 60, "maximum": 300}}, "required": ["input"]}
-TRACK_OUTPUT_SCHEMA = {"type": "object", "properties": {"status": {"enum": ["OPEN", "CLOSED"]},
-                                                        "meta_data": {"type": "object"}}}
-REPORT_INPUT_SCHEMA = {"type": "object", "properties": {
-    "input": {"type": "object", "properties": {
-        "category": _STR, "sub_category": _STR, "description": _NSTR, "media_url": _NSTR,
-        "latitude": {"type": ["number", "string", "null"]}, "longitude": {"type": ["number", "string", "null"]}},
-        "required": ["category", "sub_category"]},
-    "auth": AUTH_SCHEMA, "force": {"type": "boolean", "default": False},
-    "timeout_s": {"type": "number", "default": 300}}, "required": ["input", "auth"]}
-REPORT_OUTPUT_SCHEMA = {"type": "object", "properties": {"tracking_id": {"type": "integer"}}}
-
 # the code actions seeded at startup as locked version 1
 CODE_ACTIONS = [
     ("https://www.teameverest.ngo", "fetch_events", "read", "list", "event", "TEAMEVEREST", "FETCH_EVENTS"),
     ("https://mybharat.gov.in", "fetch_events", "read", "list", "event", "MYBHARATGOVIN", "FETCH_EVENTS"),
     ("https://www.ivolunteer.in", "fetch_events", "read", "list", "event", "IVOLUNTEERIN", "FETCH_EVENTS"),
-    ("https://www.smartoneblr.com", "track_issue", "read", "lookup", "issue_status", "SMARTONEBLR", "TRACK_ISSUE"),
-    ("https://www.smartoneblr.com", "report_issue", "write", "write", "issue", "SMARTONEBLR", "REPORT_ISSUE"),
 ]
 
 
-# action plans shipped as data (site_plans/<site_id>/<file>.json), seeded as DRAFT version 1 next to the code
-# actions so an admin can compare them and lock the plan when it proves equivalent
+# action plans shipped as data (site_plans/<site_id>/<file>.json), seeded as DRAFT versions: an admin checks a
+# draft and locks it before anyone can call it
 PLAN_ACTIONS = [
-    ("https://www.smartoneblr.com", "track_issue_plan", "issue_status", "track_issue"),
-    ("https://www.smartoneblr.com", "report_issue_plan", "issue", "report_issue"),
+    ("https://www.smartoneblr.com", "track_issue", "issue_status", "track_issue"),
+    ("https://www.smartoneblr.com", "report_issue", "issue", "report_issue"),
 ]
 
 
@@ -136,13 +117,9 @@ def _plan_kind(plan: dict) -> tuple[str, str]:
     return ("write", "write") if plan["mode"] == "write" else ("read", "lookup")
 
 
-def schemas_for(mode: str, connector_action: str | None = None) -> tuple[dict, dict]:
+def schemas_for(mode: str) -> tuple[dict, dict]:
     if mode == "list":
         return LIST_INPUT_SCHEMA, list_output_schema(EVENT_DATA_SCHEMA)
-    if connector_action == "TRACK_ISSUE":
-        return TRACK_INPUT_SCHEMA, TRACK_OUTPUT_SCHEMA
-    if connector_action == "REPORT_ISSUE":
-        return REPORT_INPUT_SCHEMA, REPORT_OUTPUT_SCHEMA
     return {"type": "object"}, {"type": "object"}
 
 
@@ -157,7 +134,7 @@ def seed_code_actions() -> int:
                 s.flush()
             if s.scalar(select(SiteAction).where(SiteAction.site_id == site_id, SiteAction.name == name)):
                 continue
-            ins, outs = schemas_for(mode, conn_action)
+            ins, outs = schemas_for(mode)
             a = SiteAction(site_id=site_id, name=name, kind=kind, mode=mode, entity=entity, implementation="code",
                            connector=conn, connector_action=conn_action, seed_urls=[base_url], status="locked",
                            locked_version=1, input_schema=ins, output_schema=outs)
@@ -173,25 +150,32 @@ def seed_code_actions() -> int:
 
 
 def seed_plan_actions() -> int:
-    """Idempotent: create the shipped action plans as draft actions (version 1, draft). Existing actions are
-    left alone, so an admin's later versions are never overwritten."""
+    """Idempotent: create the shipped action plans as draft actions (version 1, draft). When a release changes a
+    shipped plan, the new plan is added as the action's next draft version (once: only while no stored version holds
+    it). Nothing is overwritten or locked here: an admin checks the draft and locks it. → actions + versions added"""
     from scraper0 import site_plans
     from scraper0.core import action_plans
-    created = 0
+    created = added = 0
     with session_scope() as s:
         for base, name, entity, file in PLAN_ACTIONS:
             site_id, base_url, host = parse_base_url(base)
             if s.get(Site, site_id) is None:
                 s.add(Site(site_id=site_id, base_url=base_url, name=host))
                 s.flush()
-            if s.scalar(select(SiteAction).where(SiteAction.site_id == site_id, SiteAction.name == name)):
-                continue
             plan = action_plans.validate(site_plans.load(site_id, file))
-            _add_plan_action(s, site_id, name, entity, plan, [base_url], None)
-            created += 1
+            a = s.scalar(select(SiteAction).where(SiteAction.site_id == site_id, SiteAction.name == name))
+            if a is None:
+                _add_plan_action(s, site_id, name, entity, plan, [base_url], None)
+                created += 1
+            elif a.implementation == "plan" and plan not in [
+                    (v.implementation_snapshot or {}).get("plan")
+                    for v in s.scalars(select(ActionVersion).where(ActionVersion.action_id == a.id))]:
+                v = _add_plan_version(s, a, plan)
+                log.info("shipped_plan_added_as_draft", site_id=site_id, action=name, version=v.version)
+                added += 1
     if created:
         log.info("plan_actions_seeded", created=created)
-    return created
+    return created + added
 
 
 def _add_plan_action(s, site_id: str, name: str, entity: str, plan: dict, seeds: list[str],
@@ -360,13 +344,17 @@ def add_plan_version(site_id: str, name: str, plan) -> dict:
             raise SiteError(422, "invalid_input", "only plan actions take a plan; list actions are learned")
         if _plan_kind(plan) != (a.kind, a.mode):
             raise SiteError(422, "invalid_input", f"the plan's mode must stay {a.mode}")
-        last = s.scalar(select(ActionVersion.version).where(ActionVersion.action_id == a.id)
-                        .order_by(ActionVersion.version.desc()).limit(1)) or 0
-        v = ActionVersion(action_id=a.id, version=last + 1, status="draft",
-                          implementation_snapshot={"implementation": "plan", "plan": plan})
-        s.add(v)
-        s.flush()
-        return version_public(v)
+        return version_public(_add_plan_version(s, a, plan))
+
+
+def _add_plan_version(s, a: SiteAction, plan: dict) -> ActionVersion:
+    last = s.scalar(select(ActionVersion.version).where(ActionVersion.action_id == a.id)
+                    .order_by(ActionVersion.version.desc()).limit(1)) or 0
+    v = ActionVersion(action_id=a.id, version=last + 1, status="draft",
+                      implementation_snapshot={"implementation": "plan", "plan": plan})
+    s.add(v)
+    s.flush()
+    return v
 
 
 def start_learn(site_id: str, name: str, tenant_id: str) -> dict:
@@ -435,15 +423,11 @@ def contract(site_id: str, name: str, base: str) -> dict:
                 body["force"] = False
             body["timeout_s"] = 300 if a.mode == "write" else 60
             extra = " \\\n  -H 'Idempotency-Key: <your-unique-key>'" if a.mode == "write" else ""
-        elif a.mode == "lookup":
-            body = {"input": {"tracking_id": "<tracking_id>"} if a.connector_action == "TRACK_ISSUE" else {},
-                    "timeout_s": 60}
+        elif a.mode == "lookup":                              # a code lookup or write: its schema says the input
+            body = {"input": {}, "timeout_s": 60}
             extra = ""
         else:
-            body = {"input": {"category": "<category>", "sub_category": "<sub_category>", "description": "<text>",
-                              "media_url": "https://…/photo.jpg", "latitude": 12.97, "longitude": 77.59}
-                    if a.connector_action == "REPORT_ISSUE" else {},
-                    "auth": {"username": "<username>", "password": "<password>"}, "force": False, "timeout_s": 300}
+            body = {"input": {}, "force": False, "timeout_s": 300}
             extra = " \\\n  -H 'Idempotency-Key: <your-unique-key>'"
         curl = (f"curl -sS -X POST '{endpoint}' \\\n  -H \"X-API-Key: $SCRAPER0_API_KEY\" \\\n"
                 f"  -H 'Content-Type: application/json'{extra} \\\n  -d '{json.dumps(body)}'")

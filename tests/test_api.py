@@ -277,7 +277,8 @@ def test_refresh_now_rules(app, site, fake_llm):
                                                          "seed_urls": ["https://ex.org/events"]})
     r = ann.post("/v2/sites/ex-org/actions/fetch_events/refresh", headers=H)
     assert r.status_code == 404 and r.json()["error"]["code"] == "action_not_available"          # nothing locked
-    assert ann.post("/v2/sites/smartoneblr-com/actions/track_issue/refresh", headers=H).status_code == 422  # lookup
+    assert ann.post("/v2/sites/smartoneblr-com/actions/track_issue/versions/1/lock", headers=H).status_code == 200
+    assert ann.post("/v2/sites/smartoneblr-com/actions/track_issue/refresh", headers=H).status_code == 422
 
 
 # ------------------------------------------------------------------ custom entities
@@ -301,6 +302,7 @@ def test_sources_and_tick(app, site, fake_llm, monkeypatch):
     onboard_ex(ann)
     bad = ann.post("/v1/sources", headers=H, json={"name": "x", "site_id": "ex-org", "interval_minutes": 5})
     assert bad.status_code == 422
+    assert ann.post("/v2/sites/smartoneblr-com/actions/track_issue/versions/1/lock", headers=H).status_code == 200
     lookup = ann.post("/v1/sources", headers=H, json={"name": "x", "site_id": "smartoneblr-com",
                                                       "action": "track_issue", "interval_minutes": 60})
     assert lookup.status_code == 422                                              # only list actions
