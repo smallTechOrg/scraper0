@@ -112,8 +112,9 @@ Idempotency-Key: <caller key>      // optional; default = hash(site, action, nor
 
 ## Open questions (deferred)
 
-- **Learned write workflows:** multi-step writes (login → form → submit) will be plans with browser, session, captcha,
-  commit and verify steps (reserved in [recipes.md](recipes.md)). Until those exist, writes are code only.
+- **Learned write workflows:** multi-step writes (login → form → submit) are action plans with browser, session,
+  captcha, commit and verify steps ([recipes.md](recipes.md)), written by hand for now; SmartOne BLR's report is one.
+  Learning or AI-drafting them is not built.
 - **Knowledge durability:** learned implementations live in the database. If the database is lost, that knowledge is lost. One option: scraper0
   exports every locked version to a separate git repo it maintains, for history, review and disaster recovery.
 - **Defaults:** `freshness_hours` (proposed 48), `timeout_s` (proposed 60), and the `from` date default (today, in the site's

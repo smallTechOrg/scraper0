@@ -68,8 +68,6 @@ Contract = {site_id, action, kind, version, input_schema, output_schema, endpoin
 | `teameverest-ngo` | https://www.teameverest.ngo | `fetch_events` | read | TEAMEVEREST → FETCH_EVENTS |
 | `mybharat-gov-in` | https://mybharat.gov.in | `fetch_events` | read | MYBHARATGOVIN → FETCH_EVENTS |
 | `ivolunteer-in` | https://www.ivolunteer.in | `fetch_events` | read | IVOLUNTEERIN → FETCH_EVENTS |
-| `smartoneblr-com` | https://www.smartoneblr.com | `track_issue` | read (lookup) | SMARTONEBLR → TRACK_ISSUE |
-| `smartoneblr-com` | https://www.smartoneblr.com | `report_issue` | write | SMARTONEBLR → REPORT_ISSUE |
 
 - **Broken:** after `3` consecutive failed runs (an error, or zero valid items where the last run had some), the action is
   `broken`, and its locked version is still kept. The dashboard shows it, and a repair creates a draft.
@@ -208,6 +206,9 @@ POST …/versions/{n}/lock        as for any action; the action's input and outp
 - **Verification:** when the plan has `verify`, the write job's result has `write.verified` and `write.verify`
   (`GET /v1/jobs/{job_id}`). The 200 response itself is unchanged.
 - **Jobs:** a plan lookup runs as a `site_lookup` job; its result has `data` and `plan_run`.
-- **Seeded drafts:** `smartoneblr-com` has `track_issue_plan` and `report_issue_plan` as draft plan actions next to
-  the locked code actions. They are not callable until an admin locks them.
+- **Shipped plans:** `smartoneblr-com`'s `track_issue` and `report_issue` are action plans
+  (`site_plans/smartoneblr-com/`), seeded as draft version 1 and not callable until an admin locks a version. When a
+  release changes a shipped plan, startup adds it as the next draft version (once); the locked version keeps serving
+  until an admin locks the new one. Migration 0004 turned the former `*_plan` actions into these two and removed the
+  code actions they replaced.
 

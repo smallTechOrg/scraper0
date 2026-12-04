@@ -1,7 +1,7 @@
 """What each job kind does. Network/AI work happens here, never while holding a DB session.
 
 Only onboarded sites are scraped: site_* jobs (services/site_runs.py), and `connector` jobs that run a code
-connector for a v2 lookup (e.g. BBMP track_issue) that outlives its request."""
+connector for a v2 lookup that outlives its request."""
 from __future__ import annotations
 
 import structlog

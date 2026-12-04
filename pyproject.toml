@@ -23,10 +23,6 @@ dependencies = [
     "tzdata>=2024.1",
 ]
 
-[project.optional-dependencies]
-# Local OCR for captchas (pulls PyTorch, several GB). Default is the vision LLM.
-ocr = ["easyocr>=1.7", "opencv-python-headless>=4.10"]
-
 [project.scripts]
 scraper0 = "scraper0.cli:main"
 
