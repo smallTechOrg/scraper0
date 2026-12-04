@@ -337,6 +337,8 @@ steps read), `output` (in `verify`) and `today`.
   retried. That includes not finding the control to click.
 - **Once it has started**, the runner first persists "submit started" and then clicks. Any failure or timeout from
   there on is 409 `outcome_unknown`. The step is never retried, and the call is never re-run automatically.
+  The error quotes what the page shows (up to 300 characters, secrets removed): for a failed `extract`, the text
+  where it looked; otherwise the page. That is often enough to tell whether the site took the write.
 - **After success**, `verify` runs. The write is already recorded as succeeded; the result adds
   `write.verified: true|false` and what the lookup returned, so a confirmed write can be told from an unconfirmed one.
 

@@ -26,6 +26,7 @@ HOME = """<html><body>
 </div></div>
 <script>
 window.NO_POPUP = %(no_popup)s;
+window.ACK_MSG = %(ack_msg)s;
 let capN = 0, lastId = null;
 function openLogin(){ document.getElementById('login').style.display = 'block'; }
 function refreshCap(){ capN++; document.getElementById('cap').src = '/captcha.png?n=' + capN; fetch('/refreshed'); }
@@ -42,7 +43,8 @@ function openForm(){ document.getElementById('content').innerHTML =
 function showPopup(id){ lastId = id; if (!window.NO_POPUP) document.getElementById('popup').style.display = 'block'; }
 function ack(){ document.getElementById('popup').style.display = 'none';
   document.getElementById('content').innerHTML = '<h5 class="mainHeading">Complaint Registration Acknowledgement</h5>' +
-    '<p class="ack">Your Complaint ID ' + lastId + ' was registered on 28/11/2026 10:30</p>'; }
+    '<p class="ack">' + (window.ACK_MSG || ('Your Complaint ID ' + lastId + ' was registered on 28/11/2026 10:30')) +
+    '</p>'; }
 </script></body></html>"""
 
 FORM = """<html><body><form id="f" onsubmit="return false">
@@ -102,6 +104,7 @@ class Portal:
         self.sessions: set[str] = set()
         self.submit_button = True       # False: the form has no Submit button (fails before the commit step)
         self.popup = True               # False: the confirmation never shows (fails after the commit step)
+        self.ack_message = None         # text: the acknowledgement page says this instead of the complaint ID
         self.search_button = True       # False: the status page has no button, only Enter works
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
@@ -137,7 +140,8 @@ class Portal:
                 if u.path == "/home":
                     top = "Welcome, citizen" if self._logged_in() else \
                         '<a href="javascript:void(0)" onclick="openLogin()">Login/Register</a>'
-                    self._send(HOME % {"top": top, "no_popup": "false" if portal.popup else "true", "captcha": CAPTCHA})
+                    self._send(HOME % {"top": top, "no_popup": "false" if portal.popup else "true",
+                                            "ack_msg": json.dumps(portal.ack_message), "captcha": CAPTCHA})
                 elif u.path == "/form":
                     btn = '<button type="button" onclick="send()">Submit</button>' if portal.submit_button else ""
                     self._send(FORM % {"submit": btn})

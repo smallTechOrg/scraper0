@@ -461,6 +461,16 @@ def test_commit_boundary_before_and_after(portal, renderer):
     with pytest.raises(ap.ActionError, match="step confirm") as e:
         run(plan, renderer, REPORT, AUTH, state=state)
     assert e.value.committed is True and len(portal.submissions) == 1        # it did go through: outcome unknown
+    assert '— the page shows: "' in str(e.value) and "File complaint" in str(e.value)   # the page, quoted
+
+    portal.popup = True                                          # acknowledged, but with no complaint ID on it
+    portal.ack_message = "Sorry, complaint could not be registered at this time. Please try again later."
+    with pytest.raises(ap.ActionError) as e:
+        run(plan, renderer, REPORT, AUTH, state=state)
+    assert str(e.value) == ('step ack: Could not extract Complaint ID — the page shows: "Sorry, complaint could not '
+                            'be registered at this time. Please try again later."')
+    assert e.value.committed is True and len(portal.submissions) == 2
+    assert USER not in str(e.value) and PASSWORD not in str(e.value)
 
 
 @pytest.mark.browser

@@ -67,6 +67,7 @@ MAX_CAPTCHA_ATTEMPTS = 5
 MAX_STEP_ATTEMPTS = 3
 POLL_MS = 150
 UPLOAD_EXTS = (".jpg", ".jpeg", ".png", ".pdf", ".webp", ".gif")
+SHOWN_CHARS = 300          # page text quoted in the error of a step that fails after the commit step
 
 
 def _worded(message: str) -> PlanError:
@@ -693,7 +694,12 @@ class ActionRunner:
             self.stats.failed_step = self.stats.failed_step or sid
             if getattr(err, "_located", False):
                 raise err
-            located = PlanError(f"step {sid}: {err}")
+            msg = f"step {sid}: {err}"
+            if self.stats.committed:             # the outcome is unknown: quote the page, so it can be judged
+                shown = self._shown(getattr(err, "_seen", None))
+                if shown:
+                    msg += f' — the page shows: "{shown}"'
+            located = PlanError(msg)
             located._located = True
             raise located
 
@@ -1071,6 +1077,35 @@ class ActionRunner:
         return root.first.inner_text() if kind == "Locator" else root.locator("body").inner_text()
 
     @staticmethod
+    def _around(root) -> str:
+        """The text where a failed read looked: the element, or its closest ancestor that says something."""
+        if type(root).__name__ != "Locator":
+            return ""
+        loc = root.first
+        for _ in range(4):
+            try:
+                text = loc.inner_text(timeout=2000)
+            except Exception:  # noqa: BLE001
+                return ""
+            if len(text.split()) >= 6:
+                return text
+            loc = loc.locator("xpath=..")
+        return text
+
+    def _shown(self, seen: str | None) -> str:
+        """What the page shows (or, for a failed read, the text it looked at), on one line, secrets removed."""
+        text = seen or ""
+        if not text.strip():
+            try:
+                text = self.page.locator("body").inner_text(timeout=2000)
+            except Exception:  # noqa: BLE001
+                return ""
+        text = " ".join(text.split())
+        if len(text) > SHOWN_CHARS:
+            text = text[:SHOWN_CHARS].rstrip() + "…"
+        return self._scrub(text)
+
+    @staticmethod
     def _html(root) -> str:
         kind = type(root).__name__
         if kind in ("Page", "Frame"):
@@ -1114,7 +1149,9 @@ class ActionRunner:
                 text = text if text is not None else self._text(root)
                 v = text.strip()
             if v in (None, "") and f.get("required"):
-                raise _worded(f.get("message") or f"could not read {name} from the page")
+                e = _worded(f.get("message") or f"could not read {name} from the page")
+                e._seen = self._around(root)
+                raise e
             out[name] = v
         self.ctx["vars"][st.get("into") or sid] = out
 
