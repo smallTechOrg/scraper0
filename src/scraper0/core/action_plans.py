@@ -27,7 +27,8 @@ Rules the runner enforces:
 - Templates are plain substitution (plans.render): {input.*}, {auth.*}, {vars.*}, {output.*}, {today}.
 - Targets are ordered alternatives (label, role + name, text, placeholder, css); the first that matches wins and
   the run records which one. `any_of` does the same for whole steps (click the button, else press Enter).
-- AI can run only inside a `captcha` step ("uses_ai": true), after the non-AI solver; calls are counted per step.
+- AI can run only inside a `captcha` step ("uses_ai": true): the vision AI reads the captcha (core/captcha.py; the
+  step may set its prompt, image cleanup and kept characters); calls are counted per step.
 - `commit: true` marks the point of no return of a write. Exactly one step carries it. A failure before it —
   including not finding the control to click — means nothing was submitted; once the step has started, the outcome
   is unknown and the runner never retries it.
@@ -66,6 +67,7 @@ MAX_CAPTCHA_ATTEMPTS = 5
 MAX_STEP_ATTEMPTS = 3
 POLL_MS = 150
 UPLOAD_EXTS = (".jpg", ".jpeg", ".png", ".pdf", ".webp", ".gif")
+SHOWN_CHARS = 300          # page text quoted in the error of a step that fails after the commit step
 
 
 def _worded(message: str) -> PlanError:
@@ -272,6 +274,9 @@ def _validate_step(st, sid: str, ids: set, top: bool = False) -> None:
         w = st.get("watch")
         if w is not None and not (isinstance(w, dict) and isinstance(w.get("url"), str)):
             raise PlanError(f"step {sid}: watch needs a url glob")
+        from scraper0.core import captcha
+        if (problem := captcha.validate(st, f"step {sid}")) is not None:
+            raise PlanError(problem)
     elif t == "extract":
         if "target" in st:
             _validate_target(st["target"], f"step {sid}")
@@ -689,7 +694,12 @@ class ActionRunner:
             self.stats.failed_step = self.stats.failed_step or sid
             if getattr(err, "_located", False):
                 raise err
-            located = PlanError(f"step {sid}: {err}")
+            msg = f"step {sid}: {err}"
+            if self.stats.committed:             # the outcome is unknown: quote the page, so it can be judged
+                shown = self._shown(getattr(err, "_seen", None))
+                if shown:
+                    msg += f' — the page shows: "{shown}"'
+            located = PlanError(msg)
             located._located = True
             raise located
 
@@ -984,8 +994,12 @@ class ActionRunner:
         info = self.stats.captcha.setdefault(sid, {"attempts": 0, "ai_calls": 0})
         ai = _CountingAI(self._ai, acct, self.stats)
         solver = self._solver
-        if solver is None:
-            from scraper0.connectors.bbmp.captcha import solve_captcha as solver      # EasyOCR first, then the AI
+        if solver is None:                       # the vision AI, with the step's prompt / preprocess / keep
+            from scraper0.core import captcha
+            opts = {k: st[k] for k in ("prompt", "preprocess", "keep") if k in st}
+
+            def solver(image, ai):
+                return captcha.solve(image, ai, **opts)
         for n in range(1, attempts + 1):
             info["attempts"] = n
             self.progress(f"Captcha attempt {n}", {"step": sid, "attempt": n})
@@ -1063,6 +1077,35 @@ class ActionRunner:
         return root.first.inner_text() if kind == "Locator" else root.locator("body").inner_text()
 
     @staticmethod
+    def _around(root) -> str:
+        """The text where a failed read looked: the element, or its closest ancestor that says something."""
+        if type(root).__name__ != "Locator":
+            return ""
+        loc = root.first
+        for _ in range(4):
+            try:
+                text = loc.inner_text(timeout=2000)
+            except Exception:  # noqa: BLE001
+                return ""
+            if len(text.split()) >= 6:
+                return text
+            loc = loc.locator("xpath=..")
+        return text
+
+    def _shown(self, seen: str | None) -> str:
+        """What the page shows (or, for a failed read, the text it looked at), on one line, secrets removed."""
+        text = seen or ""
+        if not text.strip():
+            try:
+                text = self.page.locator("body").inner_text(timeout=2000)
+            except Exception:  # noqa: BLE001
+                return ""
+        text = " ".join(text.split())
+        if len(text) > SHOWN_CHARS:
+            text = text[:SHOWN_CHARS].rstrip() + "…"
+        return self._scrub(text)
+
+    @staticmethod
     def _html(root) -> str:
         kind = type(root).__name__
         if kind in ("Page", "Frame"):
@@ -1106,7 +1149,9 @@ class ActionRunner:
                 text = text if text is not None else self._text(root)
                 v = text.strip()
             if v in (None, "") and f.get("required"):
-                raise _worded(f.get("message") or f"could not read {name} from the page")
+                e = _worded(f.get("message") or f"could not read {name} from the page")
+                e._seen = self._around(root)
+                raise e
             out[name] = v
         self.ctx["vars"][st.get("into") or sid] = out
 
@@ -1169,7 +1214,7 @@ def describe(plan: dict) -> list[str]:
         elif t == "session":
             line = f"{st['id']}: session (reuse or log in, {len(st['login'])} login step(s))"
         elif t == "captcha":
-            line = f"{st['id']}: captcha (uses AI after the non-AI solver)"
+            line = f"{st['id']}: captcha (read by the AI)"
         elif t == "any_of":
             line = f"{st['id']}: any_of ({len(st['alternatives'])} alternatives)"
         else:

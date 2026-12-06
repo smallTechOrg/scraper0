@@ -89,6 +89,12 @@ def test_shipped_bbmp_plans_are_valid_and_declare_their_ai():
     assert outs["properties"]["tracking_id"] == {"type": "integer"}
     assert ap.schemas(track)[1]["properties"]["status"] == {"enum": ["CLOSED", "OPEN"]}
     assert any("COMMIT" in line for line in ap.describe(report))
+    # SmartOne refuses digits and special characters in the description: checked before the browser opens
+    assert report["inputs"]["description"]["pattern"] == "[A-Za-z ]*"
+    with pytest.raises(PlanError, match="description"):
+        ap.check_inputs(report, dict(REPORT, description="Pothole no. 5"), AUTH)
+    [cap] = [s for s in report["steps"][1]["login"] if s["type"] == "captcha"]
+    assert cap["preprocess"] == {"scale": 2, "threshold": 150} and cap["keep"] == "alnum" and cap["prompt"]
 
 
 def _bad(change):
@@ -208,19 +214,33 @@ def onboard_plans(user, base, verify="track"):
     return site_id
 
 
-def test_seeded_bbmp_plan_actions_are_drafts_next_to_the_code_actions(app, clients):
+def test_seeded_bbmp_actions_are_plans_and_start_as_drafts(app, clients, monkeypatch):
     user, key = clients
     acts = {a["name"]: a for a in user.get("/v2/sites/smartoneblr-com").json()["data"]["actions"]}
-    assert acts["track_issue"]["implementation"] == "code" and acts["track_issue"]["status"] == "locked"
-    assert acts["track_issue_plan"]["implementation"] == "plan" and acts["track_issue_plan"]["status"] == "draft"
-    assert acts["report_issue_plan"]["kind"] == "write" and acts["report_issue_plan"]["locked_version"] is None
-    [v] = user.get("/v2/sites/smartoneblr-com/actions/report_issue_plan/versions").json()["data"]
-    assert v["status"] == "draft" and v["implementation_snapshot"]["plan"]["mode"] == "write"
+    assert set(acts) == {"track_issue", "report_issue"}                      # no code connector, no *_plan twins
+    assert acts["track_issue"]["implementation"] == "plan" and acts["track_issue"]["status"] == "draft"
+    assert acts["report_issue"]["kind"] == "write" and acts["report_issue"]["locked_version"] is None
+    [v] = user.get("/v2/sites/smartoneblr-com/actions/report_issue/versions").json()["data"]
+    assert v["status"] == "draft" and v["implementation_snapshot"]["plan"] == site_plans.load("smartoneblr-com",
+                                                                                              "report_issue")
     # a draft is not callable: nothing reaches the portal until an admin locks it
-    r = key.post("/v2/sites/smartoneblr-com/actions/report_issue_plan/write", json={"input": REPORT, "auth": AUTH})
+    r = key.post("/v2/sites/smartoneblr-com/actions/report_issue/write", json={"input": REPORT, "auth": AUTH})
     assert r.status_code == 404 and r.json()["error"]["code"] == "action_not_available"
     from scraper0.services.sites import seed_plan_actions
     assert seed_plan_actions() == 0                                          # idempotent
+
+    # a release that changes a shipped plan adds it as the next draft, once; the locked version keeps serving
+    assert user.post("/v2/sites/smartoneblr-com/actions/report_issue/versions/1/lock", headers=H).status_code == 200
+    real = site_plans.load
+    changed = real("smartoneblr-com", "report_issue")
+    changed["name"] = "BBMP Sahaya 2.0: report a complaint (new release)"
+    monkeypatch.setattr(site_plans, "load", lambda site, action: copy.deepcopy(changed) if action == "report_issue"
+                        else real(site, action))
+    assert seed_plan_actions() == 1 and seed_plan_actions() == 0
+    vs = {v["version"]: v for v in user.get("/v2/sites/smartoneblr-com/actions/report_issue/versions").json()["data"]}
+    assert vs[1]["status"] == "locked" and vs[2]["status"] == "draft"
+    assert vs[2]["implementation_snapshot"]["plan"]["name"].endswith("(new release)")
+    assert user.get("/v2/sites/smartoneblr-com/actions/report_issue").json()["data"]["locked_version"] == 1
 
 
 def test_plan_action_api_versions_contract_and_input_errors(app, clients):
@@ -297,6 +317,64 @@ def test_write_semantics_around_the_commit_step(app, clients, monkeypatch):
     job = user.get(f"/v1/jobs/{r.json()['data']['job_id']}").json()["data"]
     assert job["result"]["write"]["submit_started"] is True and job["result"]["plan_run"]["committed"] is True
     assert PASSWORD not in json.dumps(job)                                           # auth is never echoed or stored clear
+
+
+def test_migration_0004_gives_the_plans_the_plain_names(tmp_path):
+    """A 0003 database (code actions next to *_plan drafts, as staging had them): the code actions go, the plans
+    take their names with their versions and lock, and idempotency records follow without filing anything twice."""
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine, text
+
+    from scraper0.config import REPO_ROOT
+    eng = create_engine(f"sqlite:///{tmp_path}/m.db")
+    cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(REPO_ROOT / "migrations"))
+    cfg.attributes["connection_engine"] = eng
+    command.upgrade(cfg, "0003")
+    t0 = "2026-12-01 00:00:00"
+    with eng.begin() as c:
+        c.execute(text("INSERT INTO sites (site_id, base_url, name, created_at) "
+                       "VALUES ('smartoneblr-com', 'https://www.smartoneblr.com', 'www.smartoneblr.com', :t)"), {"t": t0})
+        for i, name, impl, status, locked in ((1, "track_issue", "code", "locked", 1),
+                                              (2, "report_issue", "code", "locked", 1),
+                                              (3, "track_issue_plan", "plan", "locked", 1),
+                                              (4, "report_issue_plan", "plan", "locked", 2)):
+            c.execute(text("INSERT INTO site_actions (id, site_id, name, kind, mode, entity, implementation, seed_urls, "
+                           "status, locked_version, input_schema, output_schema, consecutive_failures, scrape_seq, "
+                           "created_at) VALUES (:i, 'smartoneblr-com', :n, :k, :m, 'issue', :impl, '[]', :st, :lv, "
+                           "'{}', '{}', 0, 0, :t)"),
+                      {"i": i, "n": name, "k": "write" if "report" in name else "read",
+                       "m": "write" if "report" in name else "lookup", "impl": impl, "st": status, "lv": locked, "t": t0})
+        for i, action, version, status in ((1, 1, 1, "locked"), (2, 2, 1, "locked"), (3, 3, 1, "locked"),
+                                           (4, 4, 1, "retired"), (5, 4, 2, "locked")):
+            c.execute(text("INSERT INTO action_versions (id, action_id, version, status, implementation_snapshot, "
+                           "created_at) VALUES (:i, :a, :v, :s, '{}', :t)"),
+                      {"i": i, "a": action, "v": version, "s": status, "t": t0})
+        for i, action, key, status, at in (
+                (1, "report_issue", "hashtaglocal-issue-1074", "succeeded", "2026-12-02 10:00:00"),   # code only
+                (2, "report_issue", "hashtaglocal-issue-1013", "failed", "2026-12-02 11:00:00"),      # code failed …
+                (3, "report_issue_plan", "hashtaglocal-issue-1013", "succeeded", "2026-12-02 12:00:00"),  # … plan filed
+                (4, "report_issue", "k-both", "succeeded", "2026-12-02 13:00:00"),                    # filed by code …
+                (5, "report_issue_plan", "k-both", "failed", "2026-12-02 14:00:00")):                 # … plan failed
+            c.execute(text("INSERT INTO write_records (id, tenant_id, site_id, action, idem_key, status, "
+                           "submit_started, created_at, updated_at) VALUES (:i, 't1', 'smartoneblr-com', :a, :k, :s, "
+                           "0, :at, :at)"), {"i": i, "a": action, "k": key, "s": status, "at": at})
+    command.upgrade(cfg, "head")
+    with eng.begin() as c:
+        acts = {r.name: r for r in c.execute(text("SELECT * FROM site_actions"))}
+        assert set(acts) == {"track_issue", "report_issue"}
+        assert acts["track_issue"].id == 3 and acts["report_issue"].id == 4 and acts["report_issue"].locked_version == 2
+        assert {r.action_id for r in c.execute(text("SELECT action_id FROM action_versions"))} == {3, 4}
+        recs = {(r.action, r.idem_key): r.status for r in c.execute(text("SELECT * FROM write_records"))}
+        assert recs == {("report_issue", "hashtaglocal-issue-1074"): "succeeded",
+                        ("report_issue", "hashtaglocal-issue-1013"): "succeeded",
+                        ("report_issue", "k-both"): "succeeded"}
+    command.downgrade(cfg, "0003")
+    with eng.begin() as c:
+        assert {r.name for r in c.execute(text("SELECT name FROM site_actions"))} == {"track_issue_plan",
+                                                                                     "report_issue_plan"}
+    command.upgrade(cfg, "head")
 
 
 # ------------------------------------------------------------------ browser: the runner against the fake portal
@@ -383,6 +461,16 @@ def test_commit_boundary_before_and_after(portal, renderer):
     with pytest.raises(ap.ActionError, match="step confirm") as e:
         run(plan, renderer, REPORT, AUTH, state=state)
     assert e.value.committed is True and len(portal.submissions) == 1        # it did go through: outcome unknown
+    assert '— the page shows: "' in str(e.value) and "File complaint" in str(e.value)   # the page, quoted
+
+    portal.popup = True                                          # acknowledged, but with no complaint ID on it
+    portal.ack_message = "Sorry, complaint could not be registered at this time. Please try again later."
+    with pytest.raises(ap.ActionError) as e:
+        run(plan, renderer, REPORT, AUTH, state=state)
+    assert str(e.value) == ('step ack: Could not extract Complaint ID — the page shows: "Sorry, complaint could not '
+                            'be registered at this time. Please try again later."')
+    assert e.value.committed is True and len(portal.submissions) == 2
+    assert USER not in str(e.value) and PASSWORD not in str(e.value)
 
 
 @pytest.mark.browser
@@ -397,10 +485,10 @@ def test_session_guard_blocks_non_public_urls(portal):
 
 @pytest.fixture
 def live(monkeypatch, renderer):
-    from scraper0.connectors.bbmp import captcha
+    from scraper0.core import captcha
     from scraper0.services import site_runs
     monkeypatch.setattr(site_runs, "_action_renderer", lambda: renderer)
-    monkeypatch.setattr(captcha, "solve_captcha", lambda image, ai, mode=None: "AB12")     # the non-AI solver reads it
+    monkeypatch.setattr(captcha, "solve", lambda image, ai, **step: "AB12")            # the AI reads it
     real = ap.download_to_temp
     monkeypatch.setattr(ap, "download_to_temp", lambda url, **kw: real(url, **{**kw, "allow": lambda u: True}))
 

@@ -48,7 +48,7 @@ class Connector:
     name: str                               # portal id, e.g. "TEAMEVEREST" (matches the legacy API's "portal")
     source: str                             # "EVENT_PORTAL" | "GOV_ISSUE_PORTAL"
     description: str
-    actions: dict[str, Action] = field(default_factory=dict)   # "FETCH_EVENTS" | "REPORT_ISSUE" | "TRACK_ISSUE" ...
+    actions: dict[str, Action] = field(default_factory=dict)   # e.g. "FETCH_EVENTS"
     needs_browser: bool = False
 
 

@@ -14,7 +14,8 @@
                                                                             │           render · json_extract · llm           │
                                                                             │ events/   event engine, extractors, dedupe      │
                                                                             │ connectors/ TEAMEVEREST MYBHARATGOVIN           │
-                                                                            │            IVOLUNTEERIN SMARTONEBLR (Playwright)│
+                                                                            │            IVOLUNTEERIN                         │
+                                                                            │ site_plans/ SmartOne BLR (action plans)         │
                                                                             └──────────────┬─────────────────────────────────┘
                                                                                            │ ≤ 3 connections
                                                                        Cloud SQL (shared instance) · database `scraper0_<stage>`
@@ -30,7 +31,8 @@
   `admin` = platform admin, `editor` = their tenant memberships, `viewer` = the same, read-only. See [api.md](api.md).
 - **Site:** a website, identified by its base URL. Sites are shared by every tenant.
 - **Action:** something scraper0 can do on a site, either a read (`fetch_events`, `track_issue`) or a write
-  (`report_issue`). Its implementation is either *learned* (plans) or *code* (a connector).
+  (`report_issue`). Its implementation is *learned* (list plans), an *action plan* (a lookup or write written as
+  data, e.g. SmartOne BLR) or *code* (a connector).
 - **Version:** each learn or repair creates a draft version. An admin locks one, and only the locked version serves
   callers. A learned version holds its plans (`implementation_snapshot.plans`) plus the preview its cold run produced.
 - **Plan:** the recipe, held as data. See [recipes.md](recipes.md).

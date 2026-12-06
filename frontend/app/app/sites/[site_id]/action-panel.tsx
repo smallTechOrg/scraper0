@@ -354,6 +354,7 @@ function VersionsCard({
   action,
   versions,
   canMutate,
+  canLock,
   canLearn,
   onLearn,
   onLock,
@@ -362,6 +363,8 @@ function VersionsCard({
   action: Action;
   versions: AsyncState<ActionVersion[]>;
   canMutate: boolean;
+  /** Admins lock drafts of every action, writes included. */
+  canLock: boolean;
   canLearn: boolean;
   onLearn: () => void;
   onLock: (v: number) => void;
@@ -450,7 +453,7 @@ function VersionsCard({
                             {expanded ? "Hide" : "Recipe & preview"}
                           </Button>
                         )}
-                        {canMutate && v.status === "draft" && (
+                        {canLock && v.status === "draft" && (
                           <Button size="sm" onClick={() => onLock(v.version)}>
                             Lock
                           </Button>
@@ -879,10 +882,16 @@ export function ActionPanel({
           {current !== null && current !== v && (
             <span className="mt-2 block">Version {current}, the one in use now, becomes retired.</span>
           )}
+          {write && (
+            <span className="mt-2 block font-medium text-fg">
+              This is a write action: every call from now on submits real data on the live site with version {v}.
+              Check its steps under “Recipe & preview” before you lock it.
+            </span>
+          )}
         </>
       ),
       confirmLabel: "Lock version",
-      danger: false,
+      danger: write,
       action: async () => {
         out.contract = await sitesApi.lock(site.site_id, action.name, v);
       },
@@ -947,8 +956,9 @@ export function ActionPanel({
           )}
           {write && (
             <Alert tone="accent">
-              Write actions are code connectors, reviewed and tested by the scraper0 team. They are read-only here:
-              callers run them with the contract below.
+              Write actions submit real data on the live site, so they can&apos;t be learned or tried from here. Check a
+              draft&apos;s steps under “Recipe & preview”, then lock it: callers run the locked version with the
+              contract below.
             </Alert>
           )}
           {startError && <Alert>{startError}</Alert>}
@@ -1040,6 +1050,7 @@ export function ActionPanel({
             action={action}
             versions={versions}
             canMutate={canMutate}
+            canLock={canAdmin}
             canLearn={canLearn && !run}
             onLearn={() => start("learn")}
             onLock={lock}

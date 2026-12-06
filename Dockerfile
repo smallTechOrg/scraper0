@@ -1,4 +1,4 @@
-# scraper0 API — Cloud Run image. Includes headless Chromium for the SMARTONEBLR (BBMP) connector.
+# scraper0 API — Cloud Run image. Includes headless Chromium for JavaScript sites and action plans (SmartOne BLR).
 FROM python:3.12-slim AS build
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 COPY --from=ghcr.io/astral-sh/uv:0.9.7 /uv /bin/uv

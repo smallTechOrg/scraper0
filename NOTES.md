@@ -33,8 +33,8 @@ Working notes on how the current system behaves and why. The contracts are in `s
   be found the site isn't learned.
 - **Cloud Tasks deadline is 30 min** (< the 60-min Cloud Run timeout). The request keeps running, and the retry finds
   the job already claimed. Background jobs therefore get about 60 min.
-- **Captcha (BBMP connector):** vision AI by default. EasyOCR is available with `uv sync --extra ocr` and
-  `SCRAPER0_CAPTCHA_SOLVER=easyocr|auto`.
+- **Captcha:** the vision AI reads it (`core/captcha.py`); a plan's captcha step sets the prompt, the image cleanup
+  and which characters to keep. EasyOCR was removed with the BBMP connector (2026-12-03): it was never enabled.
 - **Code connectors** still contain their own optional AI filter (`event_filter`/`category_filter` in connector input).
   v2 reads never pass a filter to them (filtering happens per tenant at read time), so a code action's refresh makes no
   AI calls.
@@ -106,5 +106,20 @@ has no link that names it.
   real complaint number, and the report plan's login-modal targets all match. **The report plan has never been run
   past the login modal on the real portal** (it files real complaints, and there are no credentials here).
 - The captcha solver still lives in `connectors/bbmp/captcha.py`; move it to `core/` when the connector goes.
+  (Done 2026-12-03: see below.)
 - Browser tests are marked `browser` (run with `uv run pytest -m browser`); they use `tests/fake_portal.py`.
 
+## SmartOne BLR runs on plans only (2026-12-03)
+
+- Both plans were proven on staging: `report_issue_plan` v2 filed complaint 21319962 (#local issue 1013) and
+  `track_issue_plan` v1 matched the code connector on real complaint numbers. The code connector (`connectors/bbmp/`)
+  is removed.
+- The plans now carry the plain names `track_issue` and `report_issue`, so #local's calls reach them unchanged.
+  Migration 0004 deletes the code actions and renames the `*_plan` actions, keeping their versions and lock, and moves
+  idempotency records with them (on a clash the record that knows more wins, so a filed complaint still replays).
+- `report_issue.json` is staging's v2: the description must be letters and spaces (SmartOne's rule), checked twice:
+  by the input pattern and by an `expect` on SmartOne's alert. Its captcha step spells out the prompt, cleanup and
+  kept characters, which `core/captcha.py` reads (EasyOCR is gone).
+- Startup adds a changed shipped plan as the next draft version, never locked: production gets v2 as a draft to lock.
+- The dashboard lets admins lock write drafts, with a warning that writes submit for real. The API still lets any
+  workspace admin lock any shared action; restricting write locks to platform admins is a follow-up.

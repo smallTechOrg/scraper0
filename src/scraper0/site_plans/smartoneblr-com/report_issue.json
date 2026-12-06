@@ -15,7 +15,9 @@
     },
     "description": {
       "type": "string",
-      "default": ""
+      "default": "",
+      "pattern": "[A-Za-z ]*",
+      "description": "letters and spaces only: SmartOne rejects digits and special characters"
     },
     "media_url": {
       "type": "string",
@@ -113,6 +115,12 @@
           "type": "captcha",
           "uses_ai": true,
           "attempts": 3,
+          "prompt": "This image is a website login captcha. Read the characters shown in it exactly, preserving upper/lower case. Reply with only the characters, no spaces, no punctuation, no explanation.",
+          "preprocess": {
+            "scale": 2,
+            "threshold": 150
+          },
+          "keep": "alnum",
           "message": "Captcha solving failed after retries",
           "image": {
             "any": [
@@ -315,6 +323,62 @@
         }
       ],
       "value": "{input.description}"
+    },
+    {
+      "id": "description_blur",
+      "type": "browser",
+      "do": "press",
+      "key": "Tab",
+      "in": [
+        {
+          "frame_url": "WssBBMPComplaintRequest"
+        }
+      ],
+      "target": [
+        {
+          "css": "textarea#description"
+        },
+        {
+          "css": "textarea[name*='description']"
+        },
+        {
+          "css": "textarea"
+        },
+        {
+          "css": "input[name*='description']"
+        },
+        {
+          "css": "input[type='text']"
+        }
+      ],
+      "note": "Checking SmartOne accepts the description"
+    },
+    {
+      "id": "description_accepted",
+      "type": "expect",
+      "in": [
+        {
+          "frame_url": "WssBBMPComplaintRequest"
+        }
+      ],
+      "not": {
+        "visible": {
+          "css": "#popup_container"
+        },
+        "timeout_ms": 2500
+      },
+      "message": "SmartOne rejected the description: Special Characters/Numbers Are Not Allowed (use letters and spaces only)"
+    },
+    {
+      "id": "description_accepted_page",
+      "type": "expect",
+      "not": {
+        "visible": {
+          "css": "#popup_container"
+        },
+        "timeout_ms": 1000
+      },
+      "message": "SmartOne rejected the description: Special Characters/Numbers Are Not Allowed (use letters and spaces only)"
     },
     {
       "id": "photo",

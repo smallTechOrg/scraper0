@@ -39,8 +39,8 @@ from scraper0.core.entities import EntitySpec
 log = structlog.get_logger(__name__)
 
 PLAN_VERSION = 1
-# Minimum AI: AI may run only inside steps that declare it ("uses_ai": true) — `captcha` (non-AI solver first,
-# AI fallback) and `ai` (fills fields the non-AI steps left empty). Every other step never receives an AI handle,
+# Minimum AI: AI may run only inside steps that declare it ("uses_ai": true) — `captcha` (the vision AI reads it)
+# and `ai` (fills fields the non-AI steps left empty). Every other step never receives an AI handle,
 # and a plan with no such step runs at zero tokens. Calls and tokens are counted per step (RunStats.ai).
 AI_STEP_TYPES = {"ai", "captcha"}
 STEP_TYPES = {"request", "for_each", "lookup", "any_of"} | AI_STEP_TYPES

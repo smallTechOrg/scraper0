@@ -28,11 +28,11 @@ def snapshot(root):
 def test_export_is_deterministic_and_idempotent(app, tenants, acts, tmp_path):  # noqa: F811
     learn_and_lock(tenants["acme"])
     r = rx.export_dir(tmp_path)
-    assert r["written"] == 6 and r["unchanged"] == 0            # 5 seeded code actions + the learned one
-    assert "acts-org/fetch_events.json" in r["files"] and "smartoneblr-com/report_issue.json" in r["files"]
+    assert r["written"] == 4 and r["unchanged"] == 0            # 3 seeded code actions + the learned one
+    assert "acts-org/fetch_events.json" in r["files"]           # SmartOne's plans are drafts until locked: not exported
     before = snapshot(tmp_path)
     r2 = rx.export_dir(tmp_path)
-    assert r2["written"] == 0 and r2["unchanged"] == 6 and snapshot(tmp_path) == before      # files untouched
+    assert r2["written"] == 0 and r2["unchanged"] == 4 and snapshot(tmp_path) == before      # files untouched
 
     text = (tmp_path / "acts-org" / "fetch_events.json").read_text()
     doc = json.loads(text)
@@ -62,11 +62,11 @@ def test_round_trip_after_losing_the_database(app, tenants, acts, tmp_path, fres
     assert rx.export_all() == []
 
     r = rx.import_path(tmp_path, lock=True)
-    assert r == {"created": 6, "updated": 0, "unchanged": 0, "errors": []}
+    assert r == {"created": 4, "updated": 0, "unchanged": 0, "errors": []}
     after = rx.export_all()
     assert core(after) == core(before)
     assert [d["implementation"] for d in after] == [d["implementation"] for d in before]    # identical plans
-    assert rx.import_path(tmp_path, lock=True) == {"created": 0, "updated": 0, "unchanged": 6, "errors": []}
+    assert rx.import_path(tmp_path, lock=True) == {"created": 0, "updated": 0, "unchanged": 4, "errors": []}
 
     # the imported plan runs: a new tenant reads the site with no learning (and no browser)
     from scraper0.bootstrap import seed
@@ -91,7 +91,7 @@ def test_import_adds_a_draft_and_lock_is_explicit(app, tenants, acts, tmp_path):
     assert rx.import_path(tmp_path, lock=True)["updated"] == 1    # still differs from what is locked → v3, locked
     vs = tenants["acme"].get("/v2/sites/acts-org/actions/fetch_events/versions").json()["data"]
     assert [(v["version"], v["status"]) for v in vs] == [(3, "locked"), (2, "draft"), (1, "retired")]
-    assert rx.import_path(tmp_path, lock=True)["unchanged"] == 6
+    assert rx.import_path(tmp_path, lock=True)["unchanged"] == 4
 
 
 @pytest.mark.parametrize("change, error", [
@@ -110,7 +110,7 @@ def test_invalid_recipes_are_rejected_without_stopping_the_rest(app, tenants, ac
     f.write_text(rx.dumps(doc))
     (tmp_path / "acts-org" / "broken.json").write_text("{not json")
     r = rx.import_path(tmp_path, lock=True)
-    assert r["unchanged"] == 5 and r["created"] == 0 and r["updated"] == 0
+    assert r["unchanged"] == 3 and r["created"] == 0 and r["updated"] == 0
     errors = {e["file"]: e["error"] for e in r["errors"]}
     assert error in errors["acts-org/fetch_events.json"] and "invalid JSON" in errors["acts-org/broken.json"]
     vs = tenants["acme"].get("/v2/sites/acts-org/actions/fetch_events/versions").json()["data"]
@@ -151,11 +151,11 @@ def test_export_api_and_lock_hook(app, tenants, acts, tmp_path, settings, monkey
     assert acme.get("/v2/sites/acts-org/actions/nope/export").json()["error"]["code"] == "action_not_available"
     assert acme.get("/v2/export").status_code == 403                                             # platform admin only
     b = admin.get("/v2/export").json()["data"]
-    assert b["format"] == rx.BUNDLE_FORMAT and len(b["recipes"]) == 6
+    assert b["format"] == rx.BUNDLE_FORMAT and len(b["recipes"]) == 4
 
     bundle = tmp_path / "bundle.json"                             # a bundle file imports like a directory
     bundle.write_text(json.dumps(b))
-    assert rx.import_path(bundle)["unchanged"] == 6
+    assert rx.import_path(bundle)["unchanged"] == 4
     assert TestClient(app).get("/v2/export").status_code == 401
 
 
@@ -164,9 +164,9 @@ def test_cli_export_and_import(app, tenants, acts, tmp_path, capsys, monkeypatch
     monkeypatch.setattr("scraper0.bootstrap.migrate", lambda: None)
     learn_and_lock(tenants["acme"])
     cli.main(["export-recipes", str(tmp_path)])
-    assert "6 written, 0 unchanged" in capsys.readouterr().out
+    assert "4 written, 0 unchanged" in capsys.readouterr().out
     cli.main(["import-recipes", str(tmp_path), "--lock"])
-    assert "0 created, 0 updated, 6 unchanged, 0 failed" in capsys.readouterr().out
+    assert "0 created, 0 updated, 4 unchanged, 0 failed" in capsys.readouterr().out
     (tmp_path / "acts-org" / "fetch_events.json").write_text("{}")
     with pytest.raises(SystemExit):
         cli.main(["import-recipes", str(tmp_path)])
