@@ -1,0 +1,119 @@
+name: _deploy
+
+# Rolls new scraper0 images (API + dashboard) to one Cloud Run stage. Called by deploy-staging.yml and
+# deploy-production.yml; not run on its own.
+# Only the container images change: service settings, secrets, database, queue and scheduler are set up once by
+# deploy/deploy.sh (including the Zer0 sign-in settings) and are left untouched here. Exceptions: the router0 key and,
+# during a key rotation, SCRAPER0_SECRET_KEY_PREVIOUS are mounted from Secret Manager (docs/deploy.md).
+# No secret values pass through GitHub: Cloud Run reads them from Secret Manager (scraper0-<stage>-*).
+# Auth: GitHub OIDC → Workload Identity (provider scraper0-github, this repo only) → zer0-deployer (repository variable
+# GCP_DEPLOYER_SA), for both stages. It can deploy the scraper0 staging and production services and push to the
+# scraper0 image repository.
+
+on:
+  workflow_call:
+    inputs:
+      stage:
+        description: staging or production
+        type: string
+        required: true
+      target:
+        description: both, api or dashboard
+        type: string
+        default: both
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  PROJECT: ${{ vars.GCP_PROJECT }}
+  REGION: ${{ vars.GCP_REGION }}
+  REPO: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT }}/scraper0
+  API_SERVICE: scraper0-${{ inputs.stage }}-api
+  WEB_SERVICE: scraper0-${{ inputs.stage }}-web
+  PREVIOUS_KEY_SECRET: scraper0-${{ inputs.stage }}-secret-key-previous
+  ROUTER0_KEY_SECRET: scraper0-${{ inputs.stage }}-router0-api-key
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.stage }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: tag
+        run: echo "tag=$(git rev-parse --short HEAD)-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+      - uses: google-github-actions/auth@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT }}
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build + push API image
+        if: inputs.target != 'dashboard'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.REPO }}/api:${{ steps.tag.outputs.tag }}
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+      - name: Deploy API (image, + SCRAPER0_SECRET_KEY_PREVIOUS while a key rotation is in progress)
+        if: inputs.target != 'dashboard'
+        run: |
+          # Key rotation (docs/deploy.md): mount scraper0-<stage>-secret-key-previous when it exists, drop the
+          # mount once it is deleted. Only metadata is read here, never a secret value.
+          rotation=()
+          if err="$(gcloud secrets describe "$PREVIOUS_KEY_SECRET" --format='value(name)' 2>&1 >/dev/null)"; then
+            echo "Key rotation in progress: mounting SCRAPER0_SECRET_KEY_PREVIOUS from $PREVIOUS_KEY_SECRET"
+            rotation=(--update-secrets "SCRAPER0_SECRET_KEY_PREVIOUS=${PREVIOUS_KEY_SECRET}:latest")
+          elif grep -q NOT_FOUND <<<"$err"; then
+            if gcloud run services describe "$API_SERVICE" --region "$REGION" --format=json \
+                | jq -e '[.spec.template.spec.containers[0].env[]?.name] | index("SCRAPER0_SECRET_KEY_PREVIOUS")' >/dev/null; then
+              echo "Key rotation finished: removing SCRAPER0_SECRET_KEY_PREVIOUS"
+              rotation=(--remove-secrets SCRAPER0_SECRET_KEY_PREVIOUS)
+            fi
+          else
+            echo "::warning::Cannot check secret $PREVIOUS_KEY_SECRET (the deployer needs roles/secretmanager.viewer); SCRAPER0_SECRET_KEY_PREVIOUS left as it is"
+          fi
+          # scraper0's own router0 token (docs/deploy.md): every start writes it into the router0 provider rows.
+          gcloud run services update "$API_SERVICE" --region "$REGION" --quiet \
+            --image "$REPO/api:${{ steps.tag.outputs.tag }}" "${rotation[@]}" \
+            --update-secrets "SCRAPER0_ROUTER0_API_KEY=${ROUTER0_KEY_SECRET}:latest"
+
+      - name: API URL (compiled into the dashboard)
+        id: api
+        run: echo "url=$(gcloud run services describe "$API_SERVICE" --region "$REGION" --format 'value(status.url)')" >> "$GITHUB_OUTPUT"
+      - name: Build + push dashboard image
+        if: inputs.target != 'api'
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          push: true
+          build-args: SCRAPER0_API_URL=${{ steps.api.outputs.url }}
+          tags: ${{ env.REPO }}/web:${{ steps.tag.outputs.tag }}
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,mode=max,scope=web
+      - name: Deploy dashboard (image only)
+        if: inputs.target != 'api'
+        run: |
+          gcloud run services update "$WEB_SERVICE" --region "$REGION" --quiet \
+            --image "$REPO/web:${{ steps.tag.outputs.tag }}"
+
+      - name: Smoke test
+        run: |
+          set -e
+          API="${{ steps.api.outputs.url }}"
+          WEB="$(gcloud run services describe "$WEB_SERVICE" --region "$REGION" --format 'value(status.url)')"
+          curl -fsS "$API/api/health" | tee /dev/stderr | grep -q '"db":"ok"'
+          curl -fsS -o /dev/null "$WEB/login"
+          # Sign in with Google via Zer0: the dashboard proxies /auth/zer0/start to the API, which redirects to Zer0
+          loc="$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' "$WEB/auth/zer0/start")"
+          echo "$loc" | grep -Eq '^303 https://zer0\.smalltech\.in/oauth2/authorize\?' || { echo "::error::sign-in start: $loc"; exit 1; }
+          echo "### scraper0 ${{ inputs.stage }} deployed (${{ steps.tag.outputs.tag }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: ${{ github.sha }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Dashboard: $WEB" >> "$GITHUB_STEP_SUMMARY"
+          echo "- API: $API" >> "$GITHUB_STEP_SUMMARY"

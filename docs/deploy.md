@@ -160,8 +160,20 @@ STAGE=staging ./deploy/deploy.sh        # staging: dashboard on its run.app URL
 STAGE=production ./deploy/deploy.sh     # production: dashboard at https://scraper0.smalltech.in (DOMAIN=…)
 ```
 
-Both stages deploy with this script (it builds both images, sets the service settings, secrets and the scheduler);
-`deploy-staging.yml` can then roll new images to staging from any branch. Production's dashboard is reached at
+This script sets a stage up (it builds both images, sets the service settings, secrets and the scheduler). After that,
+GitHub Actions rolls new images; both workflows run CI first and share the steps in `_deploy.yml`:
+
+- `deploy-production.yml`: every push to `main`, or Actions → deploy-production → Run workflow.
+- `deploy-staging.yml`: on demand, from any branch.
+
+No secret values live in GitHub: Cloud Run reads them from Secret Manager (`scraper0-<stage>-*`). GitHub holds only
+variables: `GCP_PROJECT`, `GCP_REGION`, `GCP_WORKLOAD_IDENTITY_PROVIDER` and `GCP_DEPLOYER_SA` (`zer0-deployer`, for both
+stages). Its rights are granted in the infra repo (`gcp/ai-agent-boilerplate0/platform_deployers.tf`, group `zer0`):
+`run.developer` on `scraper0-<stage>-api` / `-web` and `serviceAccountUser` on `scraper0-<stage>-run` / `-web-run`, for both
+stages (production since infra #66).
+
+Rollback: Cloud Run → `scraper0-<stage>-api` / `-web` → Revisions → send traffic to the previous revision (a migration
+that already ran stays; check its downgrade first). Production's dashboard is reached at
 `scraper0.smalltech.in`: a Cloud Run domain mapping to `scraper0-production-web` (infra `product_scraper0.tf`) and the
 GoDaddy record `CNAME scraper0 → ghs.googlehosted.com.`. `SCRAPER0_FRONTEND_URL` is that domain, so the Zer0 redirect
 URI is `https://scraper0.smalltech.in/auth/zer0/callback`.
