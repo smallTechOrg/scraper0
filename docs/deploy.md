@@ -160,8 +160,37 @@ STAGE=staging ./deploy/deploy.sh        # staging: dashboard on its run.app URL
 STAGE=production ./deploy/deploy.sh     # production: dashboard at https://scraper0.smalltech.in (DOMAIN=…)
 ```
 
-Both stages deploy with this script (it builds both images, sets the service settings, secrets and the scheduler);
-`deploy-staging.yml` can then roll new images to staging from any branch. Production's dashboard is reached at
+This script sets a stage up (it builds both images, sets the service settings, secrets and the scheduler). After that,
+GitHub Actions rolls new images; both workflows run CI first and share the steps in `_deploy.yml`:
+
+- `deploy-production.yml`: every push to `main`, or Actions → deploy-production → Run workflow.
+- `deploy-staging.yml`: on demand, from any branch.
+
+No secret values live in GitHub: Cloud Run reads them from Secret Manager (`scraper0-<stage>-*`). GitHub holds only
+variables: `GCP_PROJECT`, `GCP_REGION`, `GCP_WORKLOAD_IDENTITY_PROVIDER` and `GCP_DEPLOYER_SA` (repository level:
+`zer0-deployer`, staging only). The GitHub Environment `production` sets its own `GCP_DEPLOYER_SA`, a deployer that
+can deploy only the production services. Its one-time grants (infra repo, or by hand):
+
+```bash
+P=ai-agent-boilerplate0; R=us-central1; D=scraper0-prod-deployer@$P.iam.gserviceaccount.com
+gcloud iam service-accounts create scraper0-prod-deployer --project $P --display-name "scraper0 production deployer (GitHub Actions)"
+for s in scraper0-production-api scraper0-production-web; do
+  gcloud run services add-iam-policy-binding $s --region $R --project $P --member serviceAccount:$D --role roles/run.developer
+done
+for sa in scraper0-production-run scraper0-production-web-run; do
+  gcloud iam service-accounts add-iam-policy-binding $sa@$P.iam.gserviceaccount.com --project $P \
+    --member serviceAccount:$D --role roles/iam.serviceAccountUser
+done
+gcloud artifacts repositories add-iam-policy-binding scraper0 --location $R --project $P \
+  --member serviceAccount:$D --role roles/artifactregistry.writer
+gcloud projects add-iam-policy-binding $P --member serviceAccount:$D --role roles/secretmanager.viewer --condition None  # metadata only, for the key-rotation check
+gcloud iam service-accounts add-iam-policy-binding $D --project $P --role roles/iam.workloadIdentityUser \
+  --member principalSet://iam.googleapis.com/projects/870371939888/locations/global/workloadIdentityPools/github/attribute.repository/smallTechOrg/scraper0
+gh variable set GCP_DEPLOYER_SA --env production --body $D
+```
+
+Rollback: Cloud Run → `scraper0-<stage>-api` / `-web` → Revisions → send traffic to the previous revision (a migration
+that already ran stays; check its downgrade first). Production's dashboard is reached at
 `scraper0.smalltech.in`: a Cloud Run domain mapping to `scraper0-production-web` (infra `product_scraper0.tf`) and the
 GoDaddy record `CNAME scraper0 → ghs.googlehosted.com.`. `SCRAPER0_FRONTEND_URL` is that domain, so the Zer0 redirect
 URI is `https://scraper0.smalltech.in/auth/zer0/callback`.

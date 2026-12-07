@@ -1,0 +1,30 @@
+name: deploy-production
+
+# Deploys scraper0 (API + dashboard) to Cloud Run production on every push to main, after CI passes, or on demand
+# (Actions → deploy-production → Run workflow, from main). Database migrations run when the new API starts.
+# The deploy steps are in _deploy.yml (shared with staging). The job runs in the GitHub Environment "production":
+# its variable GCP_DEPLOYER_SA names the production deployer, and required reviewers can be added there to make each
+# deploy wait for an approval. Secrets stay in Secret Manager; GitHub holds none.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: scraper0-deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+  deploy:
+    needs: ci
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/_deploy.yml
+    with:
+      stage: production
