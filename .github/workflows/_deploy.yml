@@ -6,9 +6,9 @@ name: _deploy
 # deploy/deploy.sh (including the Zer0 sign-in settings) and are left untouched here. Exceptions: the router0 key and,
 # during a key rotation, SCRAPER0_SECRET_KEY_PREVIOUS are mounted from Secret Manager (docs/deploy.md).
 # No secret values pass through GitHub: Cloud Run reads them from Secret Manager (scraper0-<stage>-*).
-# Auth: GitHub OIDC → Workload Identity (provider scraper0-github, this repo only) → the deployer service account in the
-# variable GCP_DEPLOYER_SA. The GitHub Environment named like the stage can override it (production uses its own
-# deployer, which can only deploy the two scraper0 production services).
+# Auth: GitHub OIDC → Workload Identity (provider scraper0-github, this repo only) → zer0-deployer (repository variable
+# GCP_DEPLOYER_SA), for both stages. It can deploy the scraper0 staging and production services and push to the
+# scraper0 image repository.
 
 on:
   workflow_call:
