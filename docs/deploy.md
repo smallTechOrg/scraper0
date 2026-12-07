@@ -168,18 +168,9 @@ GitHub Actions rolls new images; both workflows run CI first and share the steps
 
 No secret values live in GitHub: Cloud Run reads them from Secret Manager (`scraper0-<stage>-*`). GitHub holds only
 variables: `GCP_PROJECT`, `GCP_REGION`, `GCP_WORKLOAD_IDENTITY_PROVIDER` and `GCP_DEPLOYER_SA` (`zer0-deployer`, for both
-stages). Its one-time grants on production (staging has the same; infra repo, or by hand):
-
-```bash
-P=ai-agent-boilerplate0; R=us-central1; D=zer0-deployer@$P.iam.gserviceaccount.com
-for s in scraper0-production-api scraper0-production-web; do
-  gcloud run services add-iam-policy-binding $s --region $R --project $P --member serviceAccount:$D --role roles/run.developer
-done
-for sa in scraper0-production-run scraper0-production-web-run; do
-  gcloud iam service-accounts add-iam-policy-binding $sa@$P.iam.gserviceaccount.com --project $P \
-    --member serviceAccount:$D --role roles/iam.serviceAccountUser
-done
-```
+stages). Its rights are granted in the infra repo (`gcp/ai-agent-boilerplate0/platform_deployers.tf`, group `zer0`):
+`run.developer` on `scraper0-<stage>-api` / `-web` and `serviceAccountUser` on `scraper0-<stage>-run` / `-web-run`, for both
+stages (production since infra #66).
 
 Rollback: Cloud Run → `scraper0-<stage>-api` / `-web` → Revisions → send traffic to the previous revision (a migration
 that already ran stays; check its downgrade first). Production's dashboard is reached at
