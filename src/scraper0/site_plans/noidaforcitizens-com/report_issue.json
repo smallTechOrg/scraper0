@@ -69,13 +69,6 @@
       "format": "url",
       "description": "a photo (jpg/png) to attach",
       "example": "https://example.org/photo.jpg"
-    },
-    "otp": {
-      "type": "string",
-      "required": true,
-      "coerce": true,
-      "pattern": "[0-9]+",
-      "description": "the SMS OTP sent to the mobile after Send OTP. Supplied by #local (the portal verifies it, so a real code is required)."
     }
   },
   "steps": [
@@ -244,7 +237,21 @@
         }
       ],
       "settle_ms": 2500,
-      "note": "Sends the OTP to the complainant's mobile (sets the page's hidden OTP for verification)"
+      "watch": {
+        "url": "**/Home/SendOTPComplaint",
+        "timeout_ms": 20000
+      },
+      "capture": {
+        "into": "otp_capture",
+        "fields": {
+          "code": {
+            "json": "GroupCode",
+            "required": true,
+            "message": "The portal did not return an OTP code (Send OTP failed)"
+          }
+        }
+      },
+      "note": "Sends the OTP and reads the code the portal returns in the SendOTPComplaint response (the portal verifies this code client-side). Interim until a proper OTP-receiving system lands; see PR notes."
     },
     {
       "id": "otp",
@@ -253,8 +260,8 @@
       "target": {
         "css": "input#txtOTP"
       },
-      "value": "{input.otp}",
-      "note": "The portal checks this OTP against the one sent to the mobile; #local supplies the received code"
+      "value": "{vars.otp_capture.code}",
+      "note": "The code captured from the Send OTP response; matches the value the page stores in hdOTP"
     },
     {
       "id": "submit",

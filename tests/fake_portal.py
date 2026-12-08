@@ -88,6 +88,28 @@ async function search(){
 </script></body></html>"""
 
 
+OTPFORM = """<html><body>
+<input type="hidden" id="hd">
+<input type="button" value="Send OTP" onclick="sendOtp()">
+<input id="otp" placeholder="Enter OTP">
+<input type="button" value="Submit" onclick="save()">
+<div id="content"></div>
+<script>
+async function sendOtp(){
+  const r = await fetch('/sendotp', {method: 'POST', body: '{}'});
+  const j = await r.json();
+  if (j.strId === '1') document.getElementById('hd').value = j.GroupCode;   // client-side, like the real portal
+}
+async function save(){
+  if (document.getElementById('hd').value !== document.getElementById('otp').value) {
+    document.getElementById('content').innerHTML = '<p class="err">Invalid OTP</p>'; return; }
+  const r = await fetch('/otpsubmit', {method: 'POST', body: JSON.stringify({otp: document.getElementById('otp').value})});
+  const j = await r.json();
+  document.getElementById('content').innerHTML = '<p class="ack">Complaint ' + j.id + ' registered</p>';
+}
+</script></body></html>"""
+
+
 def _png() -> bytes:
     from PIL import Image
     out = io.BytesIO()
@@ -106,6 +128,9 @@ class Portal:
         self.popup = True               # False: the confirmation never shows (fails after the commit step)
         self.ack_message = None         # text: the acknowledgement page says this instead of the complaint ID
         self.search_button = True       # False: the status page has no button, only Enter works
+        self.otp_code = "654321"        # the code /sendotp hands back to the browser (as the real portal does)
+        self.otp_sends = 0              # /sendotp calls
+        self.submitted_otp: str | None = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -147,6 +172,8 @@ class Portal:
                     self._send(FORM % {"submit": btn})
                 elif u.path == "/track":
                     self._send(TRACK % {"button": '<button onclick="search()">Go</button>' if portal.search_button else ""})
+                elif u.path == "/otpform":
+                    self._send(OTPFORM)
                 elif u.path == "/status":
                     no = (parse_qs(u.query).get("no") or [""])[0]
                     st = portal.status.get(no)
@@ -176,6 +203,14 @@ class Portal:
                     cid = str(5001 + len(portal.submissions))
                     portal.submissions.append(body)
                     portal.status[cid] = "Registered"
+                    self._send(json.dumps({"id": cid}), "application/json")
+                elif self.path == "/sendotp":
+                    portal.otp_sends += 1
+                    self._send(json.dumps({"strId": "1", "GroupCode": portal.otp_code}), "application/json")
+                elif self.path == "/otpsubmit":
+                    portal.submitted_otp = body.get("otp")
+                    cid = str(7001 + len(portal.submissions))
+                    portal.submissions.append(body)
                     self._send(json.dumps({"id": cid}), "application/json")
                 else:
                     self.send_error(404)

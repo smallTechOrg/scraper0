@@ -117,6 +117,11 @@ def _bad(change):
     (lambda p: p.pop("output"), "output must map"),
     (lambda p: p["inputs"]["category"].update(pattern="("), "bad pattern"),
     (lambda p: p["steps"][-1]["fields"]["complaint_id"].update(regex="("), "bad regex"),
+    (lambda p: p["steps"][-4].update(capture={"fields": {"c": {"json": "GroupCode"}}}), "capture needs watch"),
+    (lambda p: p["steps"][3].update(watch={"url": "**/x"}, capture={"fields": {"c": {"json": "g"}}}),
+     "only for a click step"),
+    (lambda p: p["steps"][-4].update(watch={"url": "**/x"}, capture={"fields": {"c": {"nope": 1}}}),
+     "needs json or regex"),
 ])
 def test_validation_rejects(change, msg):
     with pytest.raises(PlanError, match=msg):
@@ -394,6 +399,29 @@ def test_lookup_plan_reads_status_with_target_and_step_alternatives(portal, rend
     with pytest.raises(ap.ActionError, match="Complaint details not found") as e:
         run(plan, renderer, {"tracking_id": "404"})
     assert e.value.committed is False and e.value.stats["failed_step"] == "result"
+
+
+@pytest.mark.browser
+def test_click_captures_a_response_field_into_a_var(portal, renderer):
+    """A click can watch a response and capture a JSON field, which a later step fills from (the Noida OTP flow)."""
+    plan = {"plan_version": 1, "kind": "action", "mode": "write", "timeout_ms": 4000,
+            "inputs": {}, "steps": [
+                {"id": "open", "type": "browser", "do": "goto", "url": f"{portal.base}/otpform"},
+                {"id": "send", "type": "browser", "do": "click", "target": {"css": "input[value='Send OTP']"},
+                 "watch": {"url": "**/sendotp", "timeout_ms": 3000},
+                 "capture": {"into": "otp", "fields": {"code": {"json": "GroupCode", "required": True}}},
+                 "settle_ms": 100},
+                {"id": "fill_otp", "type": "browser", "do": "fill", "target": {"css": "#otp"},
+                 "value": "{vars.otp.code}"},
+                {"id": "submit", "type": "browser", "do": "click", "commit": True,
+                 "target": {"css": "input[value='Submit']"}, "timeout_ms": 2500},
+                {"id": "ack", "type": "browser", "do": "wait_for", "target": {"css": "p.ack"}},
+                {"id": "read", "type": "extract", "target": {"css": "p.ack"},
+                 "fields": {"complaint_id": {"regex": r"Complaint (\d+)", "required": True}}}],
+            "output": {"tracking_id": {"from": "vars.read.complaint_id", "type": "int", "required": True}}}
+    out, stats = run(plan, renderer, {})
+    assert portal.otp_sends == 1 and portal.submitted_otp == portal.otp_code   # the captured code reached the form
+    assert out == {"tracking_id": 7001} and stats["committed"] is True
 
 
 @pytest.mark.browser
