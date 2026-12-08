@@ -234,8 +234,8 @@ def test_seeded_bbmp_actions_are_plans_and_start_as_drafts(app, clients, monkeyp
     real = site_plans.load
     changed = real("smartoneblr-com", "report_issue")
     changed["name"] = "BBMP Sahaya 2.0: report a complaint (new release)"
-    monkeypatch.setattr(site_plans, "load", lambda site, action: copy.deepcopy(changed) if action == "report_issue"
-                        else real(site, action))
+    monkeypatch.setattr(site_plans, "load", lambda site, action: copy.deepcopy(changed)
+                        if (site, action) == ("smartoneblr-com", "report_issue") else real(site, action))
     assert seed_plan_actions() == 1 and seed_plan_actions() == 0
     vs = {v["version"]: v for v in user.get("/v2/sites/smartoneblr-com/actions/report_issue/versions").json()["data"]}
     assert vs[1]["status"] == "locked" and vs[2]["status"] == "draft"

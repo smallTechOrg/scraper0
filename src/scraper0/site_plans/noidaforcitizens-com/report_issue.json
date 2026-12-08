@@ -1,0 +1,310 @@
+{
+  "plan_version": 1,
+  "kind": "action",
+  "mode": "write",
+  "name": "NOIDA Authority: report a complaint",
+  "inputs": {
+    "department_id": {
+      "type": "string",
+      "required": true,
+      "coerce": true,
+      "description": "ddldept option value, e.g. 44 for Civil Work/Work Circle-1 (from #local's Noida category map)"
+    },
+    "complaint_type_id": {
+      "type": "string",
+      "required": true,
+      "coerce": true,
+      "description": "ddlSubject option value, e.g. 283 for Patch Repair (Minor)"
+    },
+    "area_type": {
+      "type": "string",
+      "default": "Sector",
+      "description": "ddltype label: Sector, Village or Main Road. Sector is the usual path and populates the sector list."
+    },
+    "sector_id": {
+      "type": "string",
+      "required": true,
+      "coerce": true,
+      "description": "ddlsect option value for the sector (from #local's coordinate-to-sector lookup)"
+    },
+    "name": {
+      "type": "string",
+      "required": true,
+      "description": "complainant name"
+    },
+    "mobile": {
+      "type": "string",
+      "required": true,
+      "coerce": true,
+      "pattern": "[0-9]{10}",
+      "description": "10-digit mobile the OTP is sent to"
+    },
+    "email": {
+      "type": "string",
+      "default": "",
+      "description": "optional"
+    },
+    "location": {
+      "type": "string",
+      "required": true,
+      "description": "Complaint Location (txtaddress). Required by the portal."
+    },
+    "full_address": {
+      "type": "string",
+      "default": "",
+      "description": "optional full address (txtplot)"
+    },
+    "description": {
+      "type": "string",
+      "default": "",
+      "description": "optional short description (txtdesc)"
+    },
+    "notes": {
+      "type": "string",
+      "required": true,
+      "description": "Notes/Remarks about the complaint (txtnotes). Required by the portal."
+    },
+    "media_url": {
+      "type": "string",
+      "format": "url",
+      "description": "a photo (jpg/png) to attach",
+      "example": "https://example.org/photo.jpg"
+    },
+    "otp": {
+      "type": "string",
+      "required": true,
+      "coerce": true,
+      "pattern": "[0-9]+",
+      "description": "the SMS OTP sent to the mobile after Send OTP. Supplied by #local (the portal verifies it, so a real code is required)."
+    }
+  },
+  "steps": [
+    {
+      "id": "open",
+      "type": "browser",
+      "do": "goto",
+      "url": "https://noidaforcitizens.com/Home/Complaint",
+      "wait_until": "load",
+      "settle_ms": 1500,
+      "note": "Opening the NOIDA Authority complaint form (no login required)"
+    },
+    {
+      "id": "department",
+      "type": "browser",
+      "do": "select",
+      "target": {
+        "css": "select#ddldept"
+      },
+      "value": "{input.department_id}",
+      "settle_ms": 800
+    },
+    {
+      "id": "complaint_type",
+      "type": "browser",
+      "do": "select",
+      "target": {
+        "css": "select#ddlSubject"
+      },
+      "value": "{input.complaint_type_id}",
+      "settle_ms": 500
+    },
+    {
+      "id": "area_type",
+      "type": "browser",
+      "do": "select",
+      "target": {
+        "css": "select#ddltype"
+      },
+      "label": "{input.area_type}",
+      "settle_ms": 1200,
+      "note": "Selecting the area type loads the dependent sector list"
+    },
+    {
+      "id": "sector",
+      "type": "browser",
+      "do": "select",
+      "target": {
+        "css": "select#ddlsect"
+      },
+      "value": "{input.sector_id}",
+      "settle_ms": 300
+    },
+    {
+      "id": "name",
+      "type": "browser",
+      "do": "fill",
+      "target": {
+        "css": "input#txtname"
+      },
+      "value": "{input.name}"
+    },
+    {
+      "id": "mobile",
+      "type": "browser",
+      "do": "fill",
+      "target": {
+        "css": "input#txtmobile"
+      },
+      "value": "{input.mobile}"
+    },
+    {
+      "id": "email",
+      "type": "browser",
+      "do": "fill",
+      "when": {
+        "input": "email"
+      },
+      "target": {
+        "css": "input#txtemail"
+      },
+      "value": "{input.email}"
+    },
+    {
+      "id": "location",
+      "type": "browser",
+      "do": "fill",
+      "target": {
+        "css": "input#txtaddress"
+      },
+      "value": "{input.location}",
+      "note": "txtaddress is the portal's required Complaint Location field"
+    },
+    {
+      "id": "full_address",
+      "type": "browser",
+      "do": "fill",
+      "when": {
+        "input": "full_address"
+      },
+      "target": {
+        "css": "input#txtplot"
+      },
+      "value": "{input.full_address}"
+    },
+    {
+      "id": "description",
+      "type": "browser",
+      "do": "fill",
+      "when": {
+        "input": "description"
+      },
+      "target": {
+        "css": "input#txtdesc"
+      },
+      "value": "{input.description}"
+    },
+    {
+      "id": "notes",
+      "type": "browser",
+      "do": "fill",
+      "target": {
+        "css": "input#txtnotes"
+      },
+      "value": "{input.notes}",
+      "note": "txtnotes (Notes/Remarks) is required by the portal"
+    },
+    {
+      "id": "photo",
+      "type": "browser",
+      "do": "upload",
+      "when": {
+        "input": "media_url"
+      },
+      "target": {
+        "css": "input#fuPass"
+      },
+      "file": {
+        "url": "{input.media_url}",
+        "exts": [
+          ".jpg",
+          ".jpeg",
+          ".png"
+        ]
+      },
+      "dispatch": [
+        "change",
+        "input"
+      ],
+      "note": "The complaint attachment is posted as KycDoc"
+    },
+    {
+      "id": "send_otp",
+      "type": "browser",
+      "do": "click",
+      "target": [
+        {
+          "css": "input[onclick='sendOTP()']"
+        },
+        {
+          "css": "input[value='Send OTP']"
+        },
+        {
+          "role": "button",
+          "name": "Send OTP"
+        }
+      ],
+      "settle_ms": 2500,
+      "note": "Sends the OTP to the complainant's mobile (sets the page's hidden OTP for verification)"
+    },
+    {
+      "id": "otp",
+      "type": "browser",
+      "do": "fill",
+      "target": {
+        "css": "input#txtOTP"
+      },
+      "value": "{input.otp}",
+      "note": "The portal checks this OTP against the one sent to the mobile; #local supplies the received code"
+    },
+    {
+      "id": "submit",
+      "type": "browser",
+      "do": "click",
+      "commit": true,
+      "target": [
+        {
+          "css": "input[onclick='SaveaDd()']"
+        },
+        {
+          "css": "input[value='Submit Your Online Complaint to NOIDA Authority']"
+        },
+        {
+          "role": "button",
+          "name": "Submit Your Online Complaint to NOIDA Authority"
+        }
+      ],
+      "note": "Submitting the complaint; on success the page navigates to /Home/ComplaintRec?id={OrderId}"
+    },
+    {
+      "id": "acknowledged",
+      "type": "browser",
+      "do": "wait_for",
+      "load_state": "networkidle",
+      "timeout_ms": 30000,
+      "note": "Waiting for the acknowledgement page after submit"
+    },
+    {
+      "id": "ack",
+      "type": "extract",
+      "target": [
+        {
+          "css": "body"
+        }
+      ],
+      "fields": {
+        "complaint_id": {
+          "regex": "Complaint[^0-9]{0,20}(\\d+)",
+          "required": true,
+          "message": "Could not read the complaint number from the acknowledgement page"
+        }
+      }
+    }
+  ],
+  "output": {
+    "tracking_id": {
+      "from": "vars.ack.complaint_id",
+      "type": "int",
+      "required": true
+    }
+  }
+}
