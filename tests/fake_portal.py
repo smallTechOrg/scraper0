@@ -110,6 +110,17 @@ async function save(){
 </script></body></html>"""
 
 
+NOIDA_STATUS = """<html><body>
+<table><thead><tr><th>Srno</th><th>Department</th><th>Applicant Service</th><th>Sector/Property</th>
+<th>Location</th><th>Submission Date</th><th>Applicant Name</th><th>Applicant Mobile</th>
+<th>Applicant Address</th><th>Application Status</th><th>Last Action Taken</th><th>View Docs</th></tr></thead>
+<tbody>%(row1)s</tbody></table>
+<table><thead><tr><th>Sr. No.</th><th>Notes/Comments</th><th>Status</th><th>Updated On</th>
+<th>Updated By</th></tr></thead>
+<tbody>%(row2)s</tbody></table>
+</body></html>"""
+
+
 def _png() -> bytes:
     from PIL import Image
     out = io.BytesIO()
@@ -131,6 +142,7 @@ class Portal:
         self.otp_code = "654321"        # the code /sendotp hands back to the browser (as the real portal does)
         self.otp_sends = 0              # /sendotp calls
         self.submitted_otp: str | None = None
+        self.noida_status: dict[str, dict] = {}   # id -> {status, last_action, notes, updated_by}: the NOIDA SearchRequestNo page
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -183,6 +195,17 @@ class Portal:
                 elif u.path == "/refreshed":
                     portal.refreshes += 1
                     self._send("ok", "text/plain")
+                elif u.path.startswith("/noida/status/"):
+                    rec = portal.noida_status.get(u.path.rsplit("/", 1)[-1])
+                    if rec is None:
+                        row1 = row2 = ""
+                    else:
+                        cells1 = ["1", "Civil Works", "Pothole", "Sector 12", "Near gate", "01/01/2026",
+                                  "Test Citizen", "9999999999", "Test Address", rec["status"], rec["last_action"], "-"]
+                        cells2 = ["1", rec["notes"], rec["status"], "02/01/2026", rec["updated_by"]]
+                        row1 = "<tr>" + "".join(f"<td>{c}</td>" for c in cells1) + "</tr>"
+                        row2 = "<tr>" + "".join(f"<td>{c}</td>" for c in cells2) + "</tr>"
+                    self._send(NOIDA_STATUS % {"row1": row1, "row2": row2})
                 else:
                     self.send_error(404)
 
@@ -240,6 +263,31 @@ def track_plan(base: str) -> dict:
                     "remarks": {"from": "vars.staff.Staff Remarks"},
                     "staff_name": {"first_of": ["vars.staff.Staff Name", "vars.staff.Assigned To"], "omit_if_missing": True},
                     "mobile_number": {"from": "vars.staff.Contact Details"}}}}}
+
+
+def noida_track_plan(base: str) -> dict:
+    """Mirrors site_plans/noidaforcitizens-com/track_issue.json's extraction logic against the fake portal."""
+    return {"plan_version": 1, "kind": "action", "mode": "lookup", "timeout_ms": 4000,
+            "inputs": {"tracking_id": {"type": "string", "required": True, "coerce": True, "pattern": "[A-Za-z0-9-]+"}},
+            "steps": [
+                {"id": "open", "type": "browser", "do": "goto", "url": base + "/noida/status/{input.tracking_id}"},
+                {"id": "result", "type": "browser", "do": "wait_for", "timeout_ms": 2500,
+                 "target": {"css": "table:nth-of-type(1) tbody tr"},
+                 "message": "Complaint details not found, or the portal timed out. Invalid ID?"},
+                {"id": "status", "type": "extract", "target": {"css": "body"}, "fields": {
+                    "application_status": {"css": "table:nth-of-type(1) tbody tr:first-child td:nth-of-type(10)",
+                                           "required": True, "message": "Could not read the Application Status column"},
+                    "last_action": {"css": "table:nth-of-type(1) tbody tr:first-child td:nth-of-type(11)"},
+                    "notes": {"css": "table:nth-of-type(2) tbody tr:last-child td:nth-of-type(2)"},
+                    "updated_by": {"css": "table:nth-of-type(2) tbody tr:last-child td:nth-of-type(5)"}}}],
+            "output": {
+                "status": {"from": "vars.status.application_status", "required": True,
+                           "message": "Complaint status not found on the portal page",
+                           "map": {"closed": "CLOSED"}, "unknown_message": "Unknown Application Status: {value}"},
+                "meta_data": {"object": {
+                    "remarks": {"from": "vars.status.notes", "omit_if_missing": True},
+                    "last_action": {"from": "vars.status.last_action", "omit_if_missing": True},
+                    "updated_by": {"from": "vars.status.updated_by", "omit_if_missing": True}}}}}
 
 
 def report_plan(base: str, verify: str | None = None) -> dict:

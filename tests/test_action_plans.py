@@ -4,7 +4,7 @@ import copy
 import json
 
 import pytest
-from fake_portal import PASSWORD, USER, Portal, report_plan, track_plan
+from fake_portal import PASSWORD, USER, Portal, noida_track_plan, report_plan, track_plan
 from fastapi.testclient import TestClient
 
 from scraper0 import site_plans
@@ -95,6 +95,20 @@ def test_shipped_bbmp_plans_are_valid_and_declare_their_ai():
         ap.check_inputs(report, dict(REPORT, description="Pothole no. 5"), AUTH)
     [cap] = [s for s in report["steps"][1]["login"] if s["type"] == "captcha"]
     assert cap["preprocess"] == {"scale": 2, "threshold": 150} and cap["keep"] == "alnum" and cap["prompt"]
+
+
+def test_shipped_noida_plans_are_valid():
+    track = ap.validate(site_plans.load("noidaforcitizens-com", "track_issue"))
+    report = validate_any(site_plans.load("noidaforcitizens-com", "report_issue"))
+    assert not ap.uses_ai(track) and not ap.uses_ai(report)           # public form + public lookup: no captcha
+    assert [s["id"] for s in report["steps"] if s.get("commit")] == ["submit"]
+    assert report["verify"] == {"action": "track_issue", "input": {"tracking_id": "{output.tracking_id}"}}
+    ins, outs = ap.schemas(report)
+    assert "auth" not in ins["properties"]                            # the portal needs no login
+    assert ins["properties"]["input"]["required"] == \
+        ["department_id", "complaint_type_id", "sector_id", "name", "mobile", "location", "notes"]
+    assert outs["properties"]["tracking_id"] == {"type": "integer"}
+    assert ap.schemas(track)[1]["properties"]["status"] == {"enum": ["CLOSED"]}
 
 
 def _bad(change):
@@ -399,6 +413,27 @@ def test_lookup_plan_reads_status_with_target_and_step_alternatives(portal, rend
     with pytest.raises(ap.ActionError, match="Complaint details not found") as e:
         run(plan, renderer, {"tracking_id": "404"})
     assert e.value.committed is False and e.value.stats["failed_step"] == "result"
+
+
+@pytest.mark.browser
+def test_noida_lookup_plan_reads_status_from_two_tables(portal, renderer):
+    """The NOIDA status page has no label/value panel like BBMP: the plan reads fixed table columns instead."""
+    plan = noida_track_plan(portal.base)
+    portal.noida_status["555"] = {"status": "Closed", "last_action": "Resolved by JE", "notes": "Pipeline repaired",
+                                  "updated_by": "JE Sector12"}
+    out, stats = run(plan, renderer, {"tracking_id": "555"})
+    assert out == {"status": "CLOSED",
+                   "meta_data": {"remarks": "Pipeline repaired", "last_action": "Resolved by JE",
+                                 "updated_by": "JE Sector12"}}
+    assert stats["committed"] is False
+
+    portal.noida_status["556"] = {"status": "Pending", "last_action": "Forwarded", "notes": "", "updated_by": ""}
+    with pytest.raises(ap.ActionError, match="Unknown Application Status: pending"):
+        run(plan, renderer, {"tracking_id": "556"})
+
+    with pytest.raises(ap.ActionError, match="Complaint details not found") as e:
+        run(plan, renderer, {"tracking_id": "999"})
+    assert e.value.committed is False
 
 
 @pytest.mark.browser

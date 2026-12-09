@@ -110,6 +110,7 @@ PLAN_ACTIONS = [
     ("https://www.smartoneblr.com", "track_issue", "issue_status", "track_issue"),
     ("https://www.smartoneblr.com", "report_issue", "issue", "report_issue"),
     ("https://noidaforcitizens.com", "report_issue", "issue", "report_issue"),
+    ("https://noidaforcitizens.com", "track_issue", "issue_status", "track_issue"),
 ]
 
 

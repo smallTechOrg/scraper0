@@ -1,0 +1,87 @@
+{
+  "plan_version": 1,
+  "kind": "action",
+  "mode": "lookup",
+  "name": "NOIDA Authority: complaint status",
+  "inputs": {
+    "tracking_id": {
+      "type": "string",
+      "required": true,
+      "coerce": true,
+      "pattern": "[A-Za-z0-9-]+",
+      "example": "123456",
+      "description": "the complaint number from the report_issue acknowledgement (OrderId)"
+    }
+  },
+  "steps": [
+    {
+      "id": "open",
+      "type": "browser",
+      "do": "goto",
+      "url": "https://noidaforcitizens.com/Home/SearchRequestNo/{input.tracking_id}",
+      "wait_until": "load",
+      "settle_ms": 800,
+      "note": "Looking up the complaint (no login required)"
+    },
+    {
+      "id": "result",
+      "type": "browser",
+      "do": "wait_for",
+      "target": {
+        "css": "table:nth-of-type(1) tbody tr"
+      },
+      "timeout_ms": 10000,
+      "message": "Complaint details not found, or the portal timed out. Invalid ID?"
+    },
+    {
+      "id": "status",
+      "type": "extract",
+      "target": {
+        "css": "body"
+      },
+      "fields": {
+        "application_status": {
+          "css": "table:nth-of-type(1) tbody tr:first-child td:nth-of-type(10)",
+          "required": true,
+          "message": "Could not read the Application Status column"
+        },
+        "last_action": {
+          "css": "table:nth-of-type(1) tbody tr:first-child td:nth-of-type(11)"
+        },
+        "notes": {
+          "css": "table:nth-of-type(2) tbody tr:last-child td:nth-of-type(2)"
+        },
+        "updated_by": {
+          "css": "table:nth-of-type(2) tbody tr:last-child td:nth-of-type(5)"
+        }
+      }
+    }
+  ],
+  "output": {
+    "status": {
+      "from": "vars.status.application_status",
+      "required": true,
+      "message": "Complaint status not found on the portal page",
+      "map": {
+        "closed": "CLOSED"
+      },
+      "unknown_message": "Unknown Application Status: {value}"
+    },
+    "meta_data": {
+      "object": {
+        "remarks": {
+          "from": "vars.status.notes",
+          "omit_if_missing": true
+        },
+        "last_action": {
+          "from": "vars.status.last_action",
+          "omit_if_missing": true
+        },
+        "updated_by": {
+          "from": "vars.status.updated_by",
+          "omit_if_missing": true
+        }
+      }
+    }
+  }
+}
