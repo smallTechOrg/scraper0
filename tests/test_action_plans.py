@@ -108,7 +108,7 @@ def test_shipped_noida_plans_are_valid():
     assert ins["properties"]["input"]["required"] == \
         ["department_id", "complaint_type_id", "sector_id", "name", "mobile", "location", "notes"]
     assert outs["properties"]["tracking_id"] == {"type": "integer"}
-    assert ap.schemas(track)[1]["properties"]["status"] == {"enum": ["CLOSED"]}
+    assert ap.schemas(track)[1]["properties"]["status"] == {"enum": ["CLOSED", "OPEN"]}
 
 
 def _bad(change):
@@ -419,7 +419,7 @@ def test_lookup_plan_reads_status_with_target_and_step_alternatives(portal, rend
 def test_noida_lookup_plan_reads_status_from_two_tables(portal, renderer):
     """The NOIDA status page has no label/value panel like BBMP: the plan reads fixed table columns instead."""
     plan = noida_track_plan(portal.base)
-    portal.noida_status["555"] = {"status": "Closed", "last_action": "Resolved by JE", "notes": "Pipeline repaired",
+    portal.noida_status["555"] = {"status": "Dispose", "last_action": "Resolved by JE", "notes": "Pipeline repaired",
                                   "updated_by": "JE Sector12"}
     out, stats = run(plan, renderer, {"tracking_id": "555"})
     assert out == {"status": "CLOSED",
@@ -428,8 +428,12 @@ def test_noida_lookup_plan_reads_status_from_two_tables(portal, renderer):
     assert stats["committed"] is False
 
     portal.noida_status["556"] = {"status": "Pending", "last_action": "Forwarded", "notes": "", "updated_by": ""}
-    with pytest.raises(ap.ActionError, match="Unknown Application Status: pending"):
-        run(plan, renderer, {"tracking_id": "556"})
+    out, _ = run(plan, renderer, {"tracking_id": "556"})
+    assert out["status"] == "OPEN"
+
+    portal.noida_status["557"] = {"status": "Rejected", "last_action": "", "notes": "", "updated_by": ""}
+    with pytest.raises(ap.ActionError, match="Unknown Application Status: rejected"):
+        run(plan, renderer, {"tracking_id": "557"})
 
     with pytest.raises(ap.ActionError, match="Complaint details not found") as e:
         run(plan, renderer, {"tracking_id": "999"})

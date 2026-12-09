@@ -63,7 +63,9 @@
       "required": true,
       "message": "Complaint status not found on the portal page",
       "map": {
-        "closed": "CLOSED"
+        "dispose": "CLOSED",
+        "pending": "OPEN",
+        "forward": "OPEN"
       },
       "unknown_message": "Unknown Application Status: {value}"
     },

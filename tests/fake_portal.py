@@ -283,7 +283,8 @@ def noida_track_plan(base: str) -> dict:
             "output": {
                 "status": {"from": "vars.status.application_status", "required": True,
                            "message": "Complaint status not found on the portal page",
-                           "map": {"closed": "CLOSED"}, "unknown_message": "Unknown Application Status: {value}"},
+                           "map": {"dispose": "CLOSED", "pending": "OPEN", "forward": "OPEN"},
+                           "unknown_message": "Unknown Application Status: {value}"},
                 "meta_data": {"object": {
                     "remarks": {"from": "vars.status.notes", "omit_if_missing": True},
                     "last_action": {"from": "vars.status.last_action", "omit_if_missing": True},
