@@ -52,7 +52,13 @@ verified against Zer0's JWKS, then scraper0's own `s0_session`. No passwords, no
 platform admins are the people with the Zer0 role `admin` for scraper0 (synced at every sign-in), `editor` keeps the
 person's scraper0 tenant memberships, `viewer` is read-only. Migration `0003_zer0_sign_in` cleared every password hash,
 ended every session and turned pending invites into memberships; users are linked to Zer0 by verified email at their
-first sign-in. Unlike the other agents, scraper0 has no MCP server for Zer0 yet.
+first sign-in. Migration `0005_drop_password_hash` dropped the unused `users.password_hash` column.
+
+## MCP for Zer0
+
+`POST /mcp` (api/mcp.py, tools in services/mcp_tools.py; spec/api.md "MCP for Zer0"): bearer `SCRAPER0_MCP_TOKEN` plus a
+verified `X-Zer0-Identity` on every tool call, read tools only. Job inputs are never returned: they can hold encrypted
+portal logins and complaint payloads.
 
 ## AI: router0 only
 

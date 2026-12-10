@@ -22,6 +22,8 @@ session request answers 403 `read_only`, except logout).
 ## Public
 
 ```
+GET  /health                              → {"status":"ok","version":"<short sha>"}, 503 {"status":"error",…} when the database is down
+                                          (zer0 agent standard; version = SCRAPER0_VERSION, set by the deploy; "dev" when unset)
 GET  /api/health                          → {"status":"ok","message":"Service is running","db":"ok","version":"0.1.0"}   (legacy shape kept)
 POST /v1/access-requests                  {name, email, organisation?, use_case?} → 201 {"data": {"id","status":"pending"}}
                                           (rate-limited per IP: 5/hour)
@@ -174,6 +176,29 @@ DELETE /v1/admin/ai/providers/{id}        → 204
 POST   /v1/admin/ai/providers/{id}/test   → {"data": {ok, latency_ms, error?}}
 GET    /v1/admin/usage?days=30            → {"data": {"total_usd", "by_tenant": [{tenant_id, slug, usd, calls}], "by_day": [...]}}
 ```
+
+## MCP for Zer0 (SMA-128)
+
+```
+POST /mcp      MCP Streamable HTTP, stateless JSON (initialize, ping, tools/list, tools/call)
+```
+
+`Authorization: Bearer <SCRAPER0_MCP_TOKEN>` (comma-separated allowed; unset = always 401). Every `tools/call` carries
+`X-Zer0-Identity` (Zer0 contract A: RS256 from Zer0's JWKS, `aud` scraper0, `typ` zer0-identity, `tenant` =
+SCRAPER0_ZER0_TENANT, role viewer or above); a refused call is an `isError` result with a plain reason. Read tools only
+(`readOnlyHint: true`), in `services/mcp_tools.py`:
+
+| Tool | What | Filters |
+|---|---|---|
+| `list_sites` | onboarded sites with their actions | `q` |
+| `list_actions` | actions (recipes): status, locked version, health, `needs_login` | `site_id`, `status`, `kind` |
+| `list_jobs` | runs, newest first: status, site/action, item counts, error (never the input) | `status`, `kind`, `site_id`, `from`, `to` (created) |
+| `list_items` | stored items with fields and source link | `site_id`, `action`, `entity`, `q`, `dates` (first_seen / updated / last_seen), `from`, `to` |
+
+Every list takes `limit` (default 20, max 50) and returns `total` and `truncated`; every row has `url` into the dashboard
+(`SCRAPER0_PUBLIC_URL`, else `SCRAPER0_FRONTEND_URL`). Reach is the dashboard's: Zer0 `admin` sees every tenant's jobs
+and items; others see the tenants they are a member of (sites, actions and built-in-entity items are shared). In
+production the dashboard proxies `/mcp` and `/health` to the API, so Zer0 calls `https://scraper0.smalltech.in/mcp`.
 
 ## Internal (Cloud Tasks / Cloud Scheduler)
 

@@ -109,7 +109,7 @@ def test_zer0_access_denied(app):
 def test_existing_user_is_linked_by_email_and_keeps_memberships(app):
     with session_scope() as s:
         t = Tenant(slug="hashtaglocal", name="hashtaglocal")
-        u = User(email="vivek@smalltech.in", name="", password_hash=None)
+        u = User(email="vivek@smalltech.in", name="")
         s.add_all([t, u])
         s.flush()
         s.add(Membership(user_id=u.id, tenant_id=t.id, role="admin"))
@@ -275,7 +275,7 @@ def test_migration_0003_keeps_data_and_turns_invites_into_members(tmp_path, monk
         c.execute(text("INSERT INTO invites (id, email, tenant_id, role, token_hash, expires_at, created_at) VALUES "
                        "('i1', 'vivek@smalltech.in', 't1', 'admin', 'h1', '2099-01-01 00:00:00', '2026-11-26 00:00:00'),"
                        "('i2', 'old@smalltech.in', 't1', 'admin', 'h2', '2020-01-01 00:00:00', '2019-12-26 00:00:00')"))
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0004")
     with eng.begin() as c:
         users = {r.email: r for r in c.execute(text("SELECT * FROM users"))}
         assert set(users) == {"admin@smalltech.in", "vivek@smalltech.in"}            # expired invite ignored
@@ -284,6 +284,11 @@ def test_migration_0003_keeps_data_and_turns_invites_into_members(tmp_path, monk
         assert c.execute(text("SELECT role FROM memberships WHERE user_id = :u"),
                          {"u": users["vivek@smalltech.in"].id}).scalar() == "admin"
         assert c.execute(text("SELECT count(*) FROM tenants")).scalar() == 1
+    command.upgrade(cfg, "head")                     # 0005: the password_hash column is gone, the rows stay
+    with eng.begin() as c:
+        cols = {r[1] for r in c.execute(text("PRAGMA table_info(users)"))}
+        assert "password_hash" not in cols and "zer0_sub" in cols
+        assert c.execute(text("SELECT count(*) FROM users")).scalar() == 2
     command.downgrade(cfg, "0002")
     command.upgrade(cfg, "head")
 

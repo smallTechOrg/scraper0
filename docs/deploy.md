@@ -75,6 +75,23 @@ Grants are in the infra repo (`platform_runtime_accounts.tf`, `product_scraper0.
 `scraper0=https://scraper0.smalltech.in/auth/zer0/callback https://scraper0-staging-web-a23rjysfbq-uc.a.run.app/auth/zer0/callback`.
 To rotate, add a new version to both secrets, deploy Zer0, then deploy scraper0 (sign-ins in between fail).
 
+### MCP token for Zer0 (once, production)
+
+Zer0 calls `https://scraper0.smalltech.in/mcp` with a bearer token: ONE random value in two secrets (containers and
+grants in the infra repo), piped straight in and never printed:
+
+| Secret | Read by |
+|---|---|
+| `zer0-mcp-token-scraper0` | `zer0-run` (Zer0 mounts it as `ZER0_MCP_TOKEN_SCRAPER0`) |
+| `scraper0-mcp-token` | `scraper0-production-run` (`SCRAPER0_MCP_TOKEN`, mounted by the production deploy) |
+
+```bash
+t=$(openssl rand -hex 32); printf %s "$t" | gcloud --project $P secrets versions add zer0-mcp-token-scraper0 --data-file=-
+printf %s "$t" | gcloud --project $P secrets versions add scraper0-mcp-token --data-file=-; unset t
+```
+
+Rotate: add a new version to both, deploy scraper0, then deploy Zer0 (MCP calls fail in between).
+
 **Who gets in:** people with a scraper0 role in Zer0 (`/admin/t/smalltech` on zer0.smalltech.in, or pre-assigned by
 email). `admin` = platform admin, `editor` = the tenants they are a member of in scraper0, `viewer` = read-only.
 
@@ -181,7 +198,8 @@ URI is `https://scraper0.smalltech.in/auth/zer0/callback`.
 On every boot the API runs migrations under a Postgres advisory lock, then seeds idempotently: the
 shared router0 provider (when `SCRAPER0_BOOTSTRAP_ROUTER0_API_KEY` is set) and the code actions. Every LLM call goes
 through router0; AI keys are router0 keys, managed in the dashboard. Tenants are created by the platform admin from access
-requests. Check it with `curl $API_URL/api/health`, which returns `db: ok`.
+requests. Check it with `curl https://scraper0.smalltech.in/health`, which returns `{"status":"ok","version":"<sha>"}`
+(`$API_URL/api/health` still returns `db: ok`).
 
 The schema starts from a single baseline migration (then `0002_router0_only`, `0003_zer0_sign_in`). A database created by an older schema history must be reset (dropped and
 recreated empty) before deploying; there is no upgrade path from it.
