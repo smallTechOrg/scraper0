@@ -10,6 +10,7 @@ from sqlalchemy import select, text
 
 from scraper0 import __version__
 from scraper0.api.deps import SESSION_COOKIE, APIError, resolve
+from scraper0.config import get_settings
 from scraper0.core.entities import BUILTIN_SPECS
 from scraper0.db.models import AccessRequest, User
 from scraper0.db.session import session_scope
@@ -48,6 +49,19 @@ def health():
     body = {"status": "ok" if db == "ok" else "degraded", "message": "Service is running", "db": db,
             "version": __version__}
     return JSONResponse(body, status_code=200 if db == "ok" else 503)
+
+
+@router.get("/health")
+def standard_health():
+    """The agent standard's health check (zer0 spec/agent-standard.md section 4): public, one cheap DB query."""
+    try:
+        with session_scope() as s:
+            s.execute(text("SELECT 1"))
+        ok = True
+    except Exception:
+        ok = False
+    body = {"status": "ok" if ok else "error", "version": get_settings().version or "dev"}
+    return JSONResponse(body, status_code=200 if ok else 503, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/v1/meta")

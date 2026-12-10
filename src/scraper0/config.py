@@ -56,6 +56,12 @@ class Settings(BaseSettings):
     zer0_auto_join_tenant: str | None = None         # e.g. smalltech
     zer0_auto_join_domain: str | None = None         # e.g. smalltech.in
 
+    # --- MCP server for Zer0 (POST /mcp, api/mcp.py; SMA-128). Bearer token(s), comma-separated; unset = MCP off (401).
+    mcp_token: SecretStr | None = None               # Secret Manager scraper0-mcp-token (= Zer0's zer0-mcp-token-scraper0)
+    # The dashboard's public base URL: every link scraper0 gives out (MCP `url`s). Unset = frontend_url.
+    public_url: str | None = None                    # e.g. https://scraper0.smalltech.in
+    version: str | None = None                       # the deployed commit (short SHA), set by the deploy; /health
+
     # --- bootstrap (first boot only; then managed in the dashboard)
     bootstrap_router0_api_key: SecretStr | None = None   # seeds a shared router0 provider on an empty install
     bootstrap_router0_model: str = "claude-haiku-5-5"
@@ -95,6 +101,15 @@ class Settings(BaseSettings):
     @property
     def is_sqlite(self) -> bool:
         return self.database_url.startswith("sqlite")
+
+    @property
+    def app_url(self) -> str:
+        return (self.public_url or self.frontend_url).rstrip("/")
+
+    @property
+    def mcp_tokens(self) -> list[str]:
+        raw = self.mcp_token.get_secret_value() if self.mcp_token else ""
+        return [t.strip() for t in raw.split(",") if t.strip()]
 
     @property
     def zer0_enabled(self) -> bool:

@@ -41,13 +41,12 @@ class Tenant(Base):
 class User(Base):
     """A person. They sign in with Google via Zer0 only; (zer0_tenant, zer0_sub) links the row to their Zer0 identity
     at the first sign-in (matched by verified email before that). is_platform_admin follows the Zer0 role at every
-    sign-in (Zer0 `admin` for scraper0). password_hash is unused (password login was removed) and always NULL."""
+    sign-in (Zer0 `admin` for scraper0)."""
     __tablename__ = "users"
     __table_args__ = (UniqueConstraint("zer0_tenant", "zer0_sub", name="uq_users_zer0_identity"),)
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     email: Mapped[str] = mapped_column(String(320), unique=True)
     name: Mapped[str] = mapped_column(String(200), default="")
-    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     zer0_tenant: Mapped[str | None] = mapped_column(String(64), nullable=True)
     zer0_sub: Mapped[str | None] = mapped_column(String(128), nullable=True)
     is_platform_admin: Mapped[bool] = mapped_column(Boolean, default=False)
