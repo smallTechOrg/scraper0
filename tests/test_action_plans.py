@@ -97,6 +97,29 @@ def test_shipped_bbmp_plans_are_valid_and_declare_their_ai():
     assert cap["preprocess"] == {"scale": 2, "threshold": 150} and cap["keep"] == "alnum" and cap["prompt"]
 
 
+def test_shipped_mcd_delhi_plans_are_valid():
+    """MCD 311 (mcd.everythingcivic.com): no account, no OTP, no captcha — the citizen portal itself needs no
+    login. Both actions open mcdonline.nic.in first and follow its own 'Lodge/Track complaint MCD 311' link,
+    because the form only accepts a one-time app_id/api_key pair that link carries; the bare form URL alone
+    redirects to an admin login."""
+    track = ap.validate(site_plans.load("mcd-everythingcivic-com", "track_issue"))
+    report = validate_any(site_plans.load("mcd-everythingcivic-com", "report_issue"))
+    assert not ap.uses_ai(track) and not ap.uses_ai(report)
+    assert [s["id"] for s in report["steps"] if s.get("commit")] == ["submit"]
+    assert report["verify"] == {"action": "track_issue", "input": {"tracking_id": "{output.tracking_id}"}}
+    ins, outs = ap.schemas(report)
+    assert "auth" not in ins["properties"]                                    # the portal needs no login
+    assert ins["properties"]["input"]["required"] == \
+        ["category", "sub_category", "title", "description", "address", "zone", "ward", "first_name", "last_name",
+         "mobile", "email"]
+    assert outs["properties"]["tracking_id"] == {"type": "integer"}
+    assert ap.schemas(track)[1]["properties"]["status"] == {"enum": ["CLOSED", "OPEN"]}
+    # both actions fetch their one-time link from mcdonline.nic.in before opening the real (token-gated) page
+    assert report["steps"][0]["url"] == track["steps"][0]["url"] == "https://mcdonline.nic.in"
+    assert "Lodge complaint MCD 311" in report["steps"][1]["fields"]["href"]["css"]
+    assert "Track complaint MCD 311" in track["steps"][1]["fields"]["href"]["css"]
+
+
 def _bad(change):
     p = report_plan("https://x.test")
     change(p)
@@ -234,8 +257,8 @@ def test_seeded_bbmp_actions_are_plans_and_start_as_drafts(app, clients, monkeyp
     real = site_plans.load
     changed = real("smartoneblr-com", "report_issue")
     changed["name"] = "BBMP Sahaya 2.0: report a complaint (new release)"
-    monkeypatch.setattr(site_plans, "load", lambda site, action: copy.deepcopy(changed) if action == "report_issue"
-                        else real(site, action))
+    monkeypatch.setattr(site_plans, "load", lambda site, action: copy.deepcopy(changed)
+                        if (site, action) == ("smartoneblr-com", "report_issue") else real(site, action))
     assert seed_plan_actions() == 1 and seed_plan_actions() == 0
     vs = {v["version"]: v for v in user.get("/v2/sites/smartoneblr-com/actions/report_issue/versions").json()["data"]}
     assert vs[1]["status"] == "locked" and vs[2]["status"] == "draft"

@@ -1,0 +1,320 @@
+{
+  "plan_version": 1,
+  "kind": "action",
+  "mode": "write",
+  "name": "MCD 311: report a complaint",
+  "inputs": {
+    "category": {
+      "type": "string",
+      "required": true,
+      "description": "exact Category label, e.g. 'Engineering Works' (one of 8: Engineering Building, Electrical, Engineering Works, Horticulture, Parking Cell, Veterinary, Property Tax, Factory License)"
+    },
+    "sub_category": {
+      "type": "string",
+      "required": true,
+      "description": "exact Sub Category label under the chosen category, e.g. 'Request for Repairs/Re-Surfacing of Roads/Footpaths'"
+    },
+    "title": {
+      "type": "string",
+      "required": true,
+      "description": "Complaint Subject"
+    },
+    "description": {
+      "type": "string",
+      "required": true,
+      "description": "Issue Description"
+    },
+    "address": {
+      "type": "string",
+      "required": true,
+      "description": "manual address text (the portal's map-pin path reverse-geocodes into this same field; coordinates are not required)"
+    },
+    "zone": {
+      "type": "string",
+      "required": true,
+      "description": "exact MCD Zone label, e.g. 'CENTRAL ZONE(KBZ)' (from #local's zone lookup; 12 zones, independent of the address text)"
+    },
+    "ward": {
+      "type": "string",
+      "required": true,
+      "description": "exact Ward label under the chosen zone, e.g. '083-KAROL BAGH' (from #local's ward lookup)"
+    },
+    "landmark": {
+      "type": "string",
+      "default": "",
+      "description": "optional"
+    },
+    "first_name": {
+      "type": "string",
+      "required": true,
+      "description": "complainant first name"
+    },
+    "last_name": {
+      "type": "string",
+      "required": true,
+      "description": "complainant last name"
+    },
+    "mobile": {
+      "type": "string",
+      "required": true,
+      "coerce": true,
+      "pattern": "[0-9]{10}",
+      "description": "10-digit mobile number (plain contact info; never OTP-verified on this portal)"
+    },
+    "email": {
+      "type": "string",
+      "required": true,
+      "description": "complainant email"
+    },
+    "media_url": {
+      "type": "string",
+      "format": "url",
+      "description": "optional photo to attach (no geotag requirement)",
+      "example": "https://example.org/photo.jpg"
+    }
+  },
+  "steps": [
+    {
+      "id": "home",
+      "type": "browser",
+      "do": "goto",
+      "url": "https://mcdonline.nic.in",
+      "wait_until": "load",
+      "settle_ms": 1000,
+      "note": "mcdonline.nic.in's own 'Lodge complaint MCD 311' link carries a one-time app_id/api_key pair the citizen portal needs; the direct createissue URL alone redirects to an admin login"
+    },
+    {
+      "id": "link",
+      "type": "extract",
+      "target": {
+        "css": "body"
+      },
+      "fields": {
+        "href": {
+          "css": "a:-soup-contains('Lodge complaint MCD 311')",
+          "attr": "href",
+          "required": true,
+          "message": "Could not find the 'Lodge complaint MCD 311' link on mcdonline.nic.in"
+        }
+      }
+    },
+    {
+      "id": "open",
+      "type": "browser",
+      "do": "goto",
+      "url": "{vars.link.href}",
+      "wait_until": "load",
+      "settle_ms": 1500,
+      "note": "Opens the real MCD 311 complaint form via the token the home page just handed out (no login required beyond this)"
+    },
+    {
+      "id": "category",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#issues_0_category_id"
+      },
+      "settle_ms": 300,
+      "note": "Opens the Category dropdown (an Ant Design select, not a native <select>)"
+    },
+    {
+      "id": "category_option",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "text": "{input.category}",
+        "exact": true
+      },
+      "settle_ms": 600,
+      "note": "Picking the category loads its Sub Category list asynchronously"
+    },
+    {
+      "id": "sub_category",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#issues_0_sub_category_id"
+      },
+      "settle_ms": 300
+    },
+    {
+      "id": "sub_category_option",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "text": "{input.sub_category}",
+        "exact": true
+      }
+    },
+    {
+      "id": "title",
+      "type": "browser",
+      "do": "fill",
+      "target": {
+        "css": "#issues_0_title"
+      },
+      "value": "{input.title}"
+    },
+    {
+      "id": "description",
+      "type": "browser",
+      "do": "fill",
+      "target": {
+        "css": "#issues_0_description"
+      },
+      "value": "{input.description}"
+    },
+    {
+      "id": "address",
+      "type": "browser",
+      "do": "fill",
+      "target": {
+        "css": "#issues_0_address"
+      },
+      "value": "{input.address}",
+      "note": "Manual address (the default radio choice); the map-pin alternative only reverse-geocodes into this same field"
+    },
+    {
+      "id": "zone",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#issues_0_zone_id"
+      },
+      "settle_ms": 300
+    },
+    {
+      "id": "zone_option",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "text": "{input.zone}",
+        "exact": true
+      },
+      "settle_ms": 600,
+      "note": "Picking the zone loads its Ward list asynchronously"
+    },
+    {
+      "id": "ward",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#issues_0_ward_id"
+      },
+      "settle_ms": 300
+    },
+    {
+      "id": "ward_option",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "text": "{input.ward}",
+        "exact": true
+      }
+    },
+    {
+      "id": "landmark",
+      "type": "browser",
+      "do": "fill",
+      "when": {
+        "input": "landmark"
+      },
+      "target": {
+        "css": "#issues_0_landmark"
+      },
+      "value": "{input.landmark}"
+    },
+    {
+      "id": "photo",
+      "type": "browser",
+      "do": "upload",
+      "when": {
+        "input": "media_url"
+      },
+      "target": {
+        "css": "#issues_0_image"
+      },
+      "file": {
+        "url": "{input.media_url}",
+        "exts": [".jpg", ".jpeg", ".png"]
+      },
+      "dispatch": ["change", "input"]
+    },
+    {
+      "id": "first_name",
+      "type": "browser",
+      "do": "fill",
+      "target": {
+        "css": "#first_name"
+      },
+      "value": "{input.first_name}"
+    },
+    {
+      "id": "last_name",
+      "type": "browser",
+      "do": "fill",
+      "target": {
+        "css": "#last_name"
+      },
+      "value": "{input.last_name}"
+    },
+    {
+      "id": "mobile",
+      "type": "browser",
+      "do": "fill",
+      "target": {
+        "css": "#mobile_number"
+      },
+      "value": "{input.mobile}"
+    },
+    {
+      "id": "email",
+      "type": "browser",
+      "do": "fill",
+      "target": {
+        "css": "#email"
+      },
+      "value": "{input.email}"
+    },
+    {
+      "id": "submit",
+      "type": "browser",
+      "do": "click",
+      "commit": true,
+      "target": {
+        "role": "button",
+        "name": "Submit",
+        "exact": true
+      },
+      "settle_ms": 2000,
+      "note": "Submitting the complaint"
+    },
+    {
+      "id": "ack",
+      "type": "extract",
+      "target": {
+        "css": ".ant-notification-notice"
+      },
+      "fields": {
+        "tracking_id": {
+          "regex": "(\\d{4,})",
+          "required": true,
+          "message": "Could not read a complaint/issue number from the confirmation notice. NEEDS LIVE VERIFICATION: the exact wording of this notice (and whether the number appears here at all) was not confirmed against a real submission — see the PR description."
+        }
+      }
+    }
+  ],
+  "output": {
+    "tracking_id": {
+      "from": "vars.ack.tracking_id",
+      "type": "int",
+      "required": true
+    }
+  },
+  "verify": {
+    "action": "track_issue",
+    "input": {
+      "tracking_id": "{output.tracking_id}"
+    }
+  }
+}

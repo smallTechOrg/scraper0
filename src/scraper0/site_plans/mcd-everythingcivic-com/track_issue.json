@@ -1,0 +1,161 @@
+{
+  "plan_version": 1,
+  "kind": "action",
+  "mode": "lookup",
+  "name": "MCD 311: complaint status",
+  "inputs": {
+    "tracking_id": {
+      "type": "string",
+      "required": true,
+      "coerce": true,
+      "pattern": "[A-Za-z0-9-]+",
+      "example": "123456",
+      "description": "the complaint/issue number from the report_issue acknowledgement"
+    }
+  },
+  "steps": [
+    {
+      "id": "home",
+      "type": "browser",
+      "do": "goto",
+      "url": "https://mcdonline.nic.in",
+      "wait_until": "load",
+      "settle_ms": 1000,
+      "note": "mcdonline.nic.in's own 'Track complaint MCD 311' link carries a one-time app_id/api_key pair the portal needs; the public status page is otherwise behind that token"
+    },
+    {
+      "id": "link",
+      "type": "extract",
+      "target": {
+        "css": "body"
+      },
+      "fields": {
+        "href": {
+          "css": "a:-soup-contains('Track complaint MCD 311')",
+          "attr": "href",
+          "required": true,
+          "message": "Could not find the 'Track complaint MCD 311' link on mcdonline.nic.in"
+        }
+      }
+    },
+    {
+      "id": "open",
+      "type": "browser",
+      "do": "goto",
+      "url": "{vars.link.href}",
+      "wait_until": "load",
+      "settle_ms": 800,
+      "note": "Opens the 'Complain Status' lookup (no login required beyond this)"
+    },
+    {
+      "id": "number",
+      "type": "browser",
+      "do": "fill",
+      "target": {
+        "css": "#issue_number"
+      },
+      "value": "{input.tracking_id}"
+    },
+    {
+      "id": "search",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "role": "button",
+        "name": "Search",
+        "exact": true
+      }
+    },
+    {
+      "id": "result",
+      "type": "browser",
+      "do": "wait_for",
+      "target": {
+        "text": "Issue Current Status"
+      },
+      "timeout_ms": 10000,
+      "message": "Complaint details not found, or the portal timed out (the portal shows an 'Invalid issue number' notice for an unknown ID)."
+    },
+    {
+      "id": "status",
+      "type": "extract",
+      "target": {
+        "css": "body"
+      },
+      "fields": {
+        "application_status": {
+          "regex": "Issue Current Status[\\s:]*([^\\n]+)",
+          "required": true,
+          "message": "NEEDS LIVE VERIFICATION: could not read Issue Current Status from the result panel — see the PR description for why this plan ships as a draft."
+        },
+        "category": {
+          "regex": "Issue Category[\\s:]*([^\\n]+)"
+        },
+        "sub_category": {
+          "regex": "Issue SubCategory[\\s:]*([^\\n]+)"
+        },
+        "complainer": {
+          "regex": "Complainer[\\s:]*([^\\n]+)"
+        },
+        "neighborhood": {
+          "regex": "Neighborhood[\\s:]*([^\\n]+)"
+        },
+        "reported_on": {
+          "regex": "Reported On[\\s:]*([^\\n]+)"
+        },
+        "comments": {
+          "regex": "Comments[\\s:]*([^\\n]+)"
+        }
+      }
+    }
+  ],
+  "output": {
+    "status": {
+      "from": "vars.status.application_status",
+      "required": true,
+      "message": "Complaint status not found on the portal page",
+      "map": {
+        "new": "OPEN",
+        "open": "OPEN",
+        "pending": "OPEN",
+        "assigned": "OPEN",
+        "assigned to officer": "OPEN",
+        "in progress": "OPEN",
+        "work in progress": "OPEN",
+        "resolved": "CLOSED",
+        "completed": "CLOSED",
+        "work completed": "CLOSED",
+        "closed": "CLOSED"
+      },
+      "unknown_message": "Unknown Issue Current Status: {value} (NEEDS LIVE VERIFICATION — this portal's real status vocabulary is admin-configurable and was not confirmed; add it to the map above once seen on a real complaint)"
+    },
+    "meta_data": {
+      "object": {
+        "category": {
+          "from": "vars.status.category",
+          "omit_if_missing": true
+        },
+        "sub_category": {
+          "from": "vars.status.sub_category",
+          "omit_if_missing": true
+        },
+        "complainer": {
+          "from": "vars.status.complainer",
+          "omit_if_missing": true
+        },
+        "neighborhood": {
+          "from": "vars.status.neighborhood",
+          "omit_if_missing": true
+        },
+        "reported_on": {
+          "from": "vars.status.reported_on",
+          "omit_if_missing": true
+        },
+        "comments": {
+          "from": "vars.status.comments",
+          "omit_if_missing": true
+        }
+      }
+    }
+  }
+}

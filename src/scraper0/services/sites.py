@@ -109,6 +109,8 @@ CODE_ACTIONS = [
 PLAN_ACTIONS = [
     ("https://www.smartoneblr.com", "track_issue", "issue_status", "track_issue"),
     ("https://www.smartoneblr.com", "report_issue", "issue", "report_issue"),
+    ("https://mcd.everythingcivic.com", "report_issue", "issue", "report_issue"),
+    ("https://mcd.everythingcivic.com", "track_issue", "issue_status", "track_issue"),
 ]
 
 
