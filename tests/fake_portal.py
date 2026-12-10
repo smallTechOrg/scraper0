@@ -88,6 +88,39 @@ async function search(){
 </script></body></html>"""
 
 
+OTPFORM = """<html><body>
+<input type="hidden" id="hd">
+<input type="button" value="Send OTP" onclick="sendOtp()">
+<input id="otp" placeholder="Enter OTP">
+<input type="button" value="Submit" onclick="save()">
+<div id="content"></div>
+<script>
+async function sendOtp(){
+  const r = await fetch('/sendotp', {method: 'POST', body: '{}'});
+  const j = await r.json();
+  if (j.strId === '1') document.getElementById('hd').value = j.GroupCode;   // client-side, like the real portal
+}
+async function save(){
+  if (document.getElementById('hd').value !== document.getElementById('otp').value) {
+    document.getElementById('content').innerHTML = '<p class="err">Invalid OTP</p>'; return; }
+  const r = await fetch('/otpsubmit', {method: 'POST', body: JSON.stringify({otp: document.getElementById('otp').value})});
+  const j = await r.json();
+  document.getElementById('content').innerHTML = '<p class="ack">Complaint ' + j.id + ' registered</p>';
+}
+</script></body></html>"""
+
+
+NOIDA_STATUS = """<html><body>
+<table><thead><tr><th>Srno</th><th>Department</th><th>Applicant Service</th><th>Sector/Property</th>
+<th>Location</th><th>Submission Date</th><th>Applicant Name</th><th>Applicant Mobile</th>
+<th>Applicant Address</th><th>Application Status</th><th>Last Action Taken</th><th>View Docs</th></tr></thead>
+<tbody>%(row1)s</tbody></table>
+<table><thead><tr><th>Sr. No.</th><th>Notes/Comments</th><th>Status</th><th>Updated On</th>
+<th>Updated By</th></tr></thead>
+<tbody>%(row2)s</tbody></table>
+</body></html>"""
+
+
 def _png() -> bytes:
     from PIL import Image
     out = io.BytesIO()
@@ -106,6 +139,10 @@ class Portal:
         self.popup = True               # False: the confirmation never shows (fails after the commit step)
         self.ack_message = None         # text: the acknowledgement page says this instead of the complaint ID
         self.search_button = True       # False: the status page has no button, only Enter works
+        self.otp_code = "654321"        # the code /sendotp hands back to the browser (as the real portal does)
+        self.otp_sends = 0              # /sendotp calls
+        self.submitted_otp: str | None = None
+        self.noida_status: dict[str, dict] = {}   # id -> {status, last_action, notes, updated_by}: the NOIDA SearchRequestNo page
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -147,6 +184,8 @@ class Portal:
                     self._send(FORM % {"submit": btn})
                 elif u.path == "/track":
                     self._send(TRACK % {"button": '<button onclick="search()">Go</button>' if portal.search_button else ""})
+                elif u.path == "/otpform":
+                    self._send(OTPFORM)
                 elif u.path == "/status":
                     no = (parse_qs(u.query).get("no") or [""])[0]
                     st = portal.status.get(no)
@@ -156,6 +195,17 @@ class Portal:
                 elif u.path == "/refreshed":
                     portal.refreshes += 1
                     self._send("ok", "text/plain")
+                elif u.path.startswith("/noida/status/"):
+                    rec = portal.noida_status.get(u.path.rsplit("/", 1)[-1])
+                    if rec is None:
+                        row1 = row2 = ""
+                    else:
+                        cells1 = ["1", "Civil Works", "Pothole", "Sector 12", "Near gate", "01/01/2026",
+                                  "Test Citizen", "9999999999", "Test Address", rec["status"], rec["last_action"], "-"]
+                        cells2 = ["1", rec["notes"], rec["status"], "02/01/2026", rec["updated_by"]]
+                        row1 = "<tr>" + "".join(f"<td>{c}</td>" for c in cells1) + "</tr>"
+                        row2 = "<tr>" + "".join(f"<td>{c}</td>" for c in cells2) + "</tr>"
+                    self._send(NOIDA_STATUS % {"row1": row1, "row2": row2})
                 else:
                     self.send_error(404)
 
@@ -176,6 +226,14 @@ class Portal:
                     cid = str(5001 + len(portal.submissions))
                     portal.submissions.append(body)
                     portal.status[cid] = "Registered"
+                    self._send(json.dumps({"id": cid}), "application/json")
+                elif self.path == "/sendotp":
+                    portal.otp_sends += 1
+                    self._send(json.dumps({"strId": "1", "GroupCode": portal.otp_code}), "application/json")
+                elif self.path == "/otpsubmit":
+                    portal.submitted_otp = body.get("otp")
+                    cid = str(7001 + len(portal.submissions))
+                    portal.submissions.append(body)
                     self._send(json.dumps({"id": cid}), "application/json")
                 else:
                     self.send_error(404)
@@ -205,6 +263,32 @@ def track_plan(base: str) -> dict:
                     "remarks": {"from": "vars.staff.Staff Remarks"},
                     "staff_name": {"first_of": ["vars.staff.Staff Name", "vars.staff.Assigned To"], "omit_if_missing": True},
                     "mobile_number": {"from": "vars.staff.Contact Details"}}}}}
+
+
+def noida_track_plan(base: str) -> dict:
+    """Mirrors site_plans/noidaforcitizens-com/track_issue.json's extraction logic against the fake portal."""
+    return {"plan_version": 1, "kind": "action", "mode": "lookup", "timeout_ms": 4000,
+            "inputs": {"tracking_id": {"type": "string", "required": True, "coerce": True, "pattern": "[A-Za-z0-9-]+"}},
+            "steps": [
+                {"id": "open", "type": "browser", "do": "goto", "url": base + "/noida/status/{input.tracking_id}"},
+                {"id": "result", "type": "browser", "do": "wait_for", "timeout_ms": 2500,
+                 "target": {"css": "table:nth-of-type(1) tbody tr"},
+                 "message": "Complaint details not found, or the portal timed out. Invalid ID?"},
+                {"id": "status", "type": "extract", "target": {"css": "body"}, "fields": {
+                    "application_status": {"css": "table:nth-of-type(1) tbody tr:first-child td:nth-of-type(10)",
+                                           "required": True, "message": "Could not read the Application Status column"},
+                    "last_action": {"css": "table:nth-of-type(1) tbody tr:first-child td:nth-of-type(11)"},
+                    "notes": {"css": "table:nth-of-type(2) tbody tr:last-child td:nth-of-type(2)"},
+                    "updated_by": {"css": "table:nth-of-type(2) tbody tr:last-child td:nth-of-type(5)"}}}],
+            "output": {
+                "status": {"from": "vars.status.application_status", "required": True,
+                           "message": "Complaint status not found on the portal page",
+                           "map": {"dispose": "CLOSED", "pending": "OPEN", "forward": "OPEN"},
+                           "unknown_message": "Unknown Application Status: {value}"},
+                "meta_data": {"object": {
+                    "remarks": {"from": "vars.status.notes", "omit_if_missing": True},
+                    "last_action": {"from": "vars.status.last_action", "omit_if_missing": True},
+                    "updated_by": {"from": "vars.status.updated_by", "omit_if_missing": True}}}}}
 
 
 def report_plan(base: str, verify: str | None = None) -> dict:

@@ -4,7 +4,7 @@ import copy
 import json
 
 import pytest
-from fake_portal import PASSWORD, USER, Portal, report_plan, track_plan
+from fake_portal import PASSWORD, USER, Portal, noida_track_plan, report_plan, track_plan
 from fastapi.testclient import TestClient
 
 from scraper0 import site_plans
@@ -97,6 +97,20 @@ def test_shipped_bbmp_plans_are_valid_and_declare_their_ai():
     assert cap["preprocess"] == {"scale": 2, "threshold": 150} and cap["keep"] == "alnum" and cap["prompt"]
 
 
+def test_shipped_noida_plans_are_valid():
+    track = ap.validate(site_plans.load("noidaforcitizens-com", "track_issue"))
+    report = validate_any(site_plans.load("noidaforcitizens-com", "report_issue"))
+    assert not ap.uses_ai(track) and not ap.uses_ai(report)           # public form + public lookup: no captcha
+    assert [s["id"] for s in report["steps"] if s.get("commit")] == ["submit"]
+    assert report["verify"] == {"action": "track_issue", "input": {"tracking_id": "{output.tracking_id}"}}
+    ins, outs = ap.schemas(report)
+    assert "auth" not in ins["properties"]                            # the portal needs no login
+    assert ins["properties"]["input"]["required"] == \
+        ["department_id", "complaint_type_id", "sector_id", "name", "mobile", "location", "notes"]
+    assert outs["properties"]["tracking_id"] == {"type": "integer"}
+    assert ap.schemas(track)[1]["properties"]["status"] == {"enum": ["CLOSED", "OPEN"]}
+
+
 def _bad(change):
     p = report_plan("https://x.test")
     change(p)
@@ -117,6 +131,11 @@ def _bad(change):
     (lambda p: p.pop("output"), "output must map"),
     (lambda p: p["inputs"]["category"].update(pattern="("), "bad pattern"),
     (lambda p: p["steps"][-1]["fields"]["complaint_id"].update(regex="("), "bad regex"),
+    (lambda p: p["steps"][-4].update(capture={"fields": {"c": {"json": "GroupCode"}}}), "capture needs watch"),
+    (lambda p: p["steps"][3].update(watch={"url": "**/x"}, capture={"fields": {"c": {"json": "g"}}}),
+     "only for a click step"),
+    (lambda p: p["steps"][-4].update(watch={"url": "**/x"}, capture={"fields": {"c": {"nope": 1}}}),
+     "needs json or regex"),
 ])
 def test_validation_rejects(change, msg):
     with pytest.raises(PlanError, match=msg):
@@ -234,8 +253,8 @@ def test_seeded_bbmp_actions_are_plans_and_start_as_drafts(app, clients, monkeyp
     real = site_plans.load
     changed = real("smartoneblr-com", "report_issue")
     changed["name"] = "BBMP Sahaya 2.0: report a complaint (new release)"
-    monkeypatch.setattr(site_plans, "load", lambda site, action: copy.deepcopy(changed) if action == "report_issue"
-                        else real(site, action))
+    monkeypatch.setattr(site_plans, "load", lambda site, action: copy.deepcopy(changed)
+                        if (site, action) == ("smartoneblr-com", "report_issue") else real(site, action))
     assert seed_plan_actions() == 1 and seed_plan_actions() == 0
     vs = {v["version"]: v for v in user.get("/v2/sites/smartoneblr-com/actions/report_issue/versions").json()["data"]}
     assert vs[1]["status"] == "locked" and vs[2]["status"] == "draft"
@@ -394,6 +413,54 @@ def test_lookup_plan_reads_status_with_target_and_step_alternatives(portal, rend
     with pytest.raises(ap.ActionError, match="Complaint details not found") as e:
         run(plan, renderer, {"tracking_id": "404"})
     assert e.value.committed is False and e.value.stats["failed_step"] == "result"
+
+
+@pytest.mark.browser
+def test_noida_lookup_plan_reads_status_from_two_tables(portal, renderer):
+    """The NOIDA status page has no label/value panel like BBMP: the plan reads fixed table columns instead."""
+    plan = noida_track_plan(portal.base)
+    portal.noida_status["555"] = {"status": "Dispose", "last_action": "Resolved by JE", "notes": "Pipeline repaired",
+                                  "updated_by": "JE Sector12"}
+    out, stats = run(plan, renderer, {"tracking_id": "555"})
+    assert out == {"status": "CLOSED",
+                   "meta_data": {"remarks": "Pipeline repaired", "last_action": "Resolved by JE",
+                                 "updated_by": "JE Sector12"}}
+    assert stats["committed"] is False
+
+    portal.noida_status["556"] = {"status": "Pending", "last_action": "Forwarded", "notes": "", "updated_by": ""}
+    out, _ = run(plan, renderer, {"tracking_id": "556"})
+    assert out["status"] == "OPEN"
+
+    portal.noida_status["557"] = {"status": "Rejected", "last_action": "", "notes": "", "updated_by": ""}
+    with pytest.raises(ap.ActionError, match="Unknown Application Status: rejected"):
+        run(plan, renderer, {"tracking_id": "557"})
+
+    with pytest.raises(ap.ActionError, match="Complaint details not found") as e:
+        run(plan, renderer, {"tracking_id": "999"})
+    assert e.value.committed is False
+
+
+@pytest.mark.browser
+def test_click_captures_a_response_field_into_a_var(portal, renderer):
+    """A click can watch a response and capture a JSON field, which a later step fills from (the Noida OTP flow)."""
+    plan = {"plan_version": 1, "kind": "action", "mode": "write", "timeout_ms": 4000,
+            "inputs": {}, "steps": [
+                {"id": "open", "type": "browser", "do": "goto", "url": f"{portal.base}/otpform"},
+                {"id": "send", "type": "browser", "do": "click", "target": {"css": "input[value='Send OTP']"},
+                 "watch": {"url": "**/sendotp", "timeout_ms": 3000},
+                 "capture": {"into": "otp", "fields": {"code": {"json": "GroupCode", "required": True}}},
+                 "settle_ms": 100},
+                {"id": "fill_otp", "type": "browser", "do": "fill", "target": {"css": "#otp"},
+                 "value": "{vars.otp.code}"},
+                {"id": "submit", "type": "browser", "do": "click", "commit": True,
+                 "target": {"css": "input[value='Submit']"}, "timeout_ms": 2500},
+                {"id": "ack", "type": "browser", "do": "wait_for", "target": {"css": "p.ack"}},
+                {"id": "read", "type": "extract", "target": {"css": "p.ack"},
+                 "fields": {"complaint_id": {"regex": r"Complaint (\d+)", "required": True}}}],
+            "output": {"tracking_id": {"from": "vars.read.complaint_id", "type": "int", "required": True}}}
+    out, stats = run(plan, renderer, {})
+    assert portal.otp_sends == 1 and portal.submitted_otp == portal.otp_code   # the captured code reached the form
+    assert out == {"tracking_id": 7001} and stats["committed"] is True
 
 
 @pytest.mark.browser

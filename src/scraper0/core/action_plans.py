@@ -251,6 +251,23 @@ def _validate_step(st, sid: str, ids: set, top: bool = False) -> None:
             _validate_target(st["target"], f"step {sid}")
         if do == "wait" and not isinstance(st.get("ms"), int):
             raise PlanError(f"step {sid}: wait needs ms")
+        if "capture" in st:
+            if do != "click":
+                raise PlanError(f"step {sid}: capture is only for a click step")
+            w = st.get("watch")
+            if not (isinstance(w, dict) and isinstance(w.get("url"), str)):
+                raise PlanError(f"step {sid}: capture needs watch with a url glob")
+            cap = st["capture"]
+            if not (isinstance(cap, dict) and isinstance(cap.get("fields"), dict) and cap["fields"]):
+                raise PlanError(f"step {sid}: capture needs fields")
+            for name, f in cap["fields"].items():
+                if not (isinstance(f, dict) and ("json" in f or "regex" in f)):
+                    raise PlanError(f"step {sid}: capture field {name} needs json or regex")
+                if "regex" in f:
+                    try:
+                        re.compile(f["regex"])
+                    except re.error as e:
+                        raise PlanError(f"step {sid}: capture field {name}: bad regex ({e})") from e
     elif t == "session":
         if not top or not isinstance(st.get("key"), str) or not isinstance(st.get("login"), list) or not st["login"]:
             raise PlanError(f"step {sid}: a session is a top-level step with key and login steps")
@@ -860,7 +877,14 @@ class ActionRunner:
         elif do == "click":
             loc = self._find(st["target"], scope, sid, state, t)
             self._into_view(loc)
-            loc.click(timeout=t, no_wait_after=bool(st.get("no_wait_after", False)))
+
+            def _do_click():
+                loc.click(timeout=t, no_wait_after=bool(st.get("no_wait_after", False)))
+            if st.get("capture"):
+                body = self._watched(st["watch"], _do_click)
+                self._capture(st, sid, body)
+            else:
+                _do_click()
         elif do == "fill":
             value = self._r(st["value"])
             loc = self._find(st["target"], scope, sid, state, t)
@@ -1069,6 +1093,29 @@ class ActionRunner:
             except Exception:  # noqa: BLE001
                 pass
         return (got["body"] or "") if got["received"] else None
+
+    def _capture(self, st: dict, sid: str, body: str | None) -> None:
+        """Store fields read from a watched response body into vars[into]. Each field is a json path or a regex."""
+        cap = st["capture"]
+        if body is None:
+            raise _worded(cap.get("message") or "the site sent no response to capture from")
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            parsed = None
+        out: dict = {}
+        for name, f in cap["fields"].items():
+            v = None
+            if "json" in f:
+                if parsed is not None:
+                    v = lookup_path(parsed, f["json"]) if f["json"] else parsed
+            elif "regex" in f:
+                m = re.search(f["regex"], body)
+                v = (m.group(int(f.get("group", 1))) if m.groups() else m.group(0)) if m else None
+            if v in (None, "") and f.get("required"):
+                raise _worded(f.get("message") or f"could not capture {name} from the response")
+            out[name] = None if v is None else str(v)
+        self.ctx["vars"][cap.get("into") or sid] = out
 
     # -------------------------------------------------------------- extract
     @staticmethod
