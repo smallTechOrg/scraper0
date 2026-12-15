@@ -40,8 +40,8 @@ def seed() -> None:
                                              "vision_model": st.bootstrap_router0_model, "api_key": key,
                                              "is_default": True})
             log.info("bootstrap_router0_provider_created")
-    from scraper0.services.sites import seed_code_actions
-    seed_code_actions()          # v2: connector actions as locked version 1
+    from scraper0.services.recipe_export import seed_shipped_recipes
+    seed_shipped_recipes()       # the event sites as locked learned recipes (a leftover code connector is converted)
     from scraper0.services.sites import seed_plan_actions
     seed_plan_actions()          # shipped action plans as draft actions (an admin locks them)
 

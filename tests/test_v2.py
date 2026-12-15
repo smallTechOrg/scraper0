@@ -102,11 +102,22 @@ class FakeConnector:
 
 
 @pytest.fixture
-def everest(monkeypatch):
-    from scraper0.connectors.base import get
+def everest(app, monkeypatch):
+    """teameverest-ngo/fetch_events backed by a fake connector. The shipped action is a learned recipe; these tests
+    are about how scraper0 refreshes, stores and serves a list action, so the action is pointed at a connector that
+    returns what the test says (or fails, or blocks)."""
+    from scraper0.connectors import base
+    from scraper0.db.models import ActionVersion
     f = FakeConnector([ev(1, "Lake Cleanup", day(1)), ev(2, "Tree Planting", day(3)), ev(3, "Waste Webinar", day(2), True),
                        ev(4, "Old Drive", day(-3)), ev(5, "Dawn Walk", day(0, 0, 30))])
-    monkeypatch.setitem(get("TEAMEVEREST").actions, "FETCH_EVENTS", f)
+    monkeypatch.setitem(base._REGISTRY, "TESTEVENTS", base.Connector(
+        name="TESTEVENTS", source="EVENT_PORTAL", description="test double", actions={"FETCH_EVENTS": f}))
+    snapshot = {"implementation": "code", "connector": "TESTEVENTS", "action": "FETCH_EVENTS"}
+    with session_scope() as s:
+        a = s.scalars(select_action("teameverest-ngo", "fetch_events")).one()
+        a.implementation, a.connector, a.connector_action = "code", "TESTEVENTS", "FETCH_EVENTS"
+        for v in s.query(ActionVersion).filter(ActionVersion.action_id == a.id):
+            v.implementation_snapshot = snapshot
     return f
 
 
@@ -154,9 +165,10 @@ def test_create_site_reuses_existing_and_seeded_actions(app, tenants):
         {"name": "track_issue", "kind": "read", "mode": "lookup", "status": "draft"}]
     assert [s["site_id"] for s in acme.get("/v2/sites?q=bharat").json()["data"]] == ["mybharat-gov-in"]
     a = acme.get("/v2/sites/teameverest-ngo/actions/fetch_events").json()["data"]
-    assert a["implementation"] == "code" and a["locked_version"] == 1 and a["status"] == "locked"
+    assert a["implementation"] == "learned" and a["locked_version"] == 1 and a["status"] == "locked"      # no code connector
     [v] = acme.get("/v2/sites/teameverest-ngo/actions/fetch_events/versions").json()["data"]
-    assert v["status"] == "locked" and v["implementation_snapshot"]["connector"] == "TEAMEVEREST"
+    assert v["status"] == "locked" and v["locked_by"] == "system"
+    assert v["implementation_snapshot"]["implementation"] == "learned" and v["implementation_snapshot"]["plans"]
     assert acme.get("/v2/sites/smartoneblr-com/actions/report_issue/contract").status_code == 404   # not locked
     assert acme.post("/v2/sites/smartoneblr-com/actions/report_issue/versions/1/lock", headers=H).status_code == 200
     c = acme.get("/v2/sites/smartoneblr-com/actions/report_issue/contract").json()["data"]
@@ -702,8 +714,6 @@ def test_items_filters_and_sort(app, tenants, everest):
     acme = tenants["acme"]
     connector_job(acme)
     from scraper0.services.site_runs import store_items
-    from scraper0.services.sites import seed_code_actions
-    seed_code_actions()
     with session_scope() as s:                                               # a second site with one item
         from scraper0.db.models import Site, SiteAction
         s.add(Site(site_id="other-org", base_url="https://other.org", name="other.org"))

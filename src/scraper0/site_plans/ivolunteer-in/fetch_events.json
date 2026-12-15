@@ -1,0 +1,299 @@
+{
+  "action": {
+    "entity": "event",
+    "input_schema": {
+      "properties": {
+        "freshness_hours": {
+          "default": 48,
+          "type": "number"
+        },
+        "options": {
+          "properties": {
+            "categories": {
+              "description": "the caller's category list",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "category_filter": {
+              "description": "extra context for the filter",
+              "type": "string"
+            },
+            "event_filter": {
+              "description": "AI relevance filter",
+              "type": "string"
+            },
+            "from": {
+              "description": "default: today (Asia/Kolkata)",
+              "format": "date",
+              "type": "string"
+            },
+            "include_online": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "timeout_s": {
+          "default": 60,
+          "maximum": 300,
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "kind": "read",
+    "mode": "list",
+    "name": "fetch_events",
+    "output_schema": {
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "ai_error": {
+          "type": "string"
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "health": {
+          "enum": [
+            "ok",
+            "broken"
+          ]
+        },
+        "items": {
+          "items": {
+            "properties": {
+              "data": {
+                "properties": {
+                  "address": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "category": {
+                    "description": "one of the caller's categories; null when none were sent",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "description": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "end_time": {
+                    "description": "ISO-8601 UTC",
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "image": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "is_online": {
+                    "type": "boolean"
+                  },
+                  "latitude": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "link": {
+                    "type": "string"
+                  },
+                  "longitude": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "organisation": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "price": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "source_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "start_time": {
+                    "description": "ISO-8601 UTC",
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "name",
+                  "start_time",
+                  "link"
+                ],
+                "type": "object"
+              },
+              "id": {
+                "pattern": "^itm_[0-9a-f]{24}$",
+                "type": "string"
+              },
+              "updated_at": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "refresh_job_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scraped_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "site_id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "seed_urls": [
+      "https://www.ivolunteer.in"
+    ]
+  },
+  "format": "scraper0.recipe/1",
+  "implementation": {
+    "entity": "event",
+    "implementation": "learned",
+    "plans": [
+      {
+        "plan": {
+          "entity": "event",
+          "entry": {
+            "direct": "https://www.ivolunteer.in/search",
+            "navigate": [
+              {
+                "link": {
+                  "href_contains": [
+                    "/search"
+                  ],
+                  "text": [
+                    "Advanced Search"
+                  ]
+                }
+              }
+            ],
+            "root": "https://www.ivolunteer.in/"
+          },
+          "learned_by": "llm",
+          "link_base": "https://www.ivolunteer.in/search",
+          "link_template": "{OccurrenceUrl}",
+          "mapping": {
+            "address": "Location",
+            "description": "Description",
+            "image": "ImageURL",
+            "is_online": "LocationType",
+            "latitude": "LatitudeLongitude",
+            "longitude": "LatitudeLongitude",
+            "name": "Title",
+            "organisation": "OrganizationName",
+            "start_time": "StartDateTimeValue"
+          },
+          "output": "list",
+          "plan_version": 1,
+          "steps": [
+            {
+              "body": {
+                "form": {
+                  "blockId": "48851",
+                  "parameters[address-suggestion-bias]": "in",
+                  "parameters[age_volunteer_specific]": "",
+                  "parameters[countEvents]": "0",
+                  "parameters[countFilled]": "0",
+                  "parameters[countOpp55]": "0",
+                  "parameters[countRegular]": "0",
+                  "parameters[countTraining]": "0",
+                  "parameters[distance]": "Any",
+                  "parameters[keyword]": "",
+                  "parameters[language]": "en-IN",
+                  "parameters[location-type]": "",
+                  "parameters[location]": "",
+                  "parameters[save_current_search_as]": "",
+                  "parameters[searchvo_date_from]": "",
+                  "parameters[searchvo_date_to]": "",
+                  "parameters[share_search_result]": "",
+                  "parameters[solrQuery]": "-wsTag:\"Subsite RBL\" AND -wsTag:\"Brillio-BringingSmiles\" AND -wsTag:\"Subsite-Welspun\" AND -wsTag:\"DAV-Sushrusha\" AND -wsTag:\"VFS Global\" AND -wsTag:\"ACTcorp\"",
+                  "parameters[sort_by]": "Distance",
+                  "parameters[temporal_auxiliar]": ""
+                }
+              },
+              "expect": {
+                "min_items": 1
+              },
+              "headers": {
+                "accept": "*/*",
+                "accept-language": "en-IN",
+                "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "origin": "https://www.ivolunteer.in",
+                "referer": "https://www.ivolunteer.in/search",
+                "x-requested-with": "XMLHttpRequest"
+              },
+              "id": "list",
+              "items": {
+                "json": "listingOpportunities"
+              },
+              "method": "POST",
+              "type": "request",
+              "url": "https://www.ivolunteer.in/search/RetrieveFirstLoadForListingInSearch"
+            }
+          ]
+        },
+        "seed": "https://www.ivolunteer.in"
+      }
+    ],
+    "seed_urls": [
+      "https://www.ivolunteer.in"
+    ]
+  },
+  "locked_at": null,
+  "locked_by": null,
+  "site": {
+    "base_url": "https://www.ivolunteer.in",
+    "name": "ivolunteer.in",
+    "site_id": "ivolunteer-in"
+  },
+  "version": null
+}

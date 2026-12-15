@@ -5,7 +5,7 @@ Working notes on how the current system behaves and why. The contracts are in `s
 ## Model
 
 - **Onboarding is the only way in.** Sites → actions → versions → lock. Callers use `site_id` + action only.
-  Learned actions are reads of the built-in `event` entity. Writes are code connectors (BBMP).
+  Learned actions are reads of the built-in `event` entity. The event sites (teameverest.ngo, mybharat.gov.in, ivolunteer.in) ship as learned recipes in `site_plans/`; no site runs as code.
 - **One recipe format: plans** ([spec/recipes.md](spec/recipes.md)), frozen into each version. Learning uses a crawler
   with in-memory scratch knowledge for that run only: layout rules, link hints, page cache. Nothing learned outlives
   the run except the plan.
@@ -36,9 +36,13 @@ Working notes on how the current system behaves and why. The contracts are in `s
   the job already claimed. Background jobs therefore get about 60 min.
 - **Captcha:** the vision AI reads it (`core/captcha.py`); a plan's captcha step sets the prompt, the image cleanup
   and which characters to keep. EasyOCR was removed with the BBMP connector (2026-12-03): it was never enabled.
-- **Code connectors** still contain their own optional AI filter (`event_filter`/`category_filter` in connector input).
-  v2 reads never pass a filter to them (filtering happens per tenant at read time), so a code action's refresh makes no
-  AI calls.
+- **Shipped event recipes (SMA-227).** The three event sites were code connectors; their `fetch_events` is now a recipe
+  scraper0 learned itself (staging, 2026-11-28, checked by an admin), kept in `site_plans/<site>/fetch_events.json`.
+  `seed_shipped_recipes` locks it on a fresh database and converts a leftover code action in place (same action row, so
+  item ids hold), once; after that the action is the admins'. Migration `0006` deletes the experimental
+  `fetch_events_learned` actions. The recipes are slower than the connectors were (the first refresh of teameverest.ngo
+  takes about a minute: it reads up to 60 event pages, one second apart) and differ in detail: iVolunteer's keeps events
+  without an address and reads the first result page only.
 
 ## Schema
 

@@ -261,7 +261,7 @@ def test_ad_hoc_jobs_and_uploads_are_gone(app):
     admin = login(app)
     ann, _ = onboard(app, admin)
     for b in ({"kind": "crawl", "input": {"urls": ["https://x.org"]}}, {"kind": "connector",
-              "input": {"connector": "TEAMEVEREST", "action": "FETCH_EVENTS"}}, {"kind": "ingest", "input": {}},
+              "input": {"connector": "ANY", "action": "FETCH_EVENTS"}}, {"kind": "ingest", "input": {}},
               {"kind": "nope"}, {}):
         r = ann.post("/v1/jobs", json=b, headers=H)
         assert r.status_code == 422 and "/v2/sites" in r.json()["error"]["message"], b

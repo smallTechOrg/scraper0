@@ -227,7 +227,7 @@ GET /v2/export                                    (platform admin)   → {"data"
 }
 ```
 
-A code action's `implementation` is `{"implementation": "code", "connector": "TEAMEVEREST", "action": "FETCH_EVENTS"}`.
+A code action's `implementation` is `{"implementation": "code", "connector": "<NAME>", "action": "<ACTION>"}`. No site ships as code any more; the event sites ship as learned recipes of this same format (`site_plans/<site_id>/fetch_events.json`, locked at startup by `recipe_export.seed_shipped_recipes`).
 
 - **Diff-friendly.** Keys are sorted, the layout is fixed, and a file is rewritten only when its content changes.
   Exporting twice with nothing changed touches no file. `index.json` lists the files on disk with a `sha256` of

@@ -96,14 +96,6 @@ def list_output_schema(entity_schema: dict) -> dict:
         "health": {"enum": ["ok", "broken"]}, "ai_error": {"type": "string"}}}
 
 
-# the code actions seeded at startup as locked version 1
-CODE_ACTIONS = [
-    ("https://www.teameverest.ngo", "fetch_events", "read", "list", "event", "TEAMEVEREST", "FETCH_EVENTS"),
-    ("https://mybharat.gov.in", "fetch_events", "read", "list", "event", "MYBHARATGOVIN", "FETCH_EVENTS"),
-    ("https://www.ivolunteer.in", "fetch_events", "read", "list", "event", "IVOLUNTEERIN", "FETCH_EVENTS"),
-]
-
-
 # action plans shipped as data (site_plans/<site_id>/<file>.json), seeded as DRAFT versions: an admin checks a
 # draft and locks it before anyone can call it
 PLAN_ACTIONS = [
@@ -121,32 +113,6 @@ def schemas_for(mode: str) -> tuple[dict, dict]:
     if mode == "list":
         return LIST_INPUT_SCHEMA, list_output_schema(EVENT_DATA_SCHEMA)
     return {"type": "object"}, {"type": "object"}
-
-
-def seed_code_actions() -> int:
-    """Idempotent: create the code sites/actions (locked version 1) that do not exist yet."""
-    created = 0
-    with session_scope() as s:
-        for base, name, kind, mode, entity, conn, conn_action in CODE_ACTIONS:
-            site_id, base_url, host = parse_base_url(base)
-            if s.get(Site, site_id) is None:
-                s.add(Site(site_id=site_id, base_url=base_url, name=host))
-                s.flush()
-            if s.scalar(select(SiteAction).where(SiteAction.site_id == site_id, SiteAction.name == name)):
-                continue
-            ins, outs = schemas_for(mode)
-            a = SiteAction(site_id=site_id, name=name, kind=kind, mode=mode, entity=entity, implementation="code",
-                           connector=conn, connector_action=conn_action, seed_urls=[base_url], status="locked",
-                           locked_version=1, input_schema=ins, output_schema=outs)
-            s.add(a)
-            s.flush()
-            s.add(ActionVersion(action_id=a.id, version=1, status="locked", locked_at=now(), locked_by="system",
-                                implementation_snapshot={"implementation": "code", "connector": conn,
-                                                         "action": conn_action}))
-            created += 1
-    if created:
-        log.info("code_actions_seeded", created=created)
-    return created
 
 
 def seed_plan_actions() -> int:
