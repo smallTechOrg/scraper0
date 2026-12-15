@@ -101,6 +101,30 @@ def test_page_mode_fewer_than_and_max_pages_and_ignored_param():
     assert len(items) == 10 and st.pages == 1                                   # same page again: param ignored, stop
 
 
+def _api_failing_after_first_page(status):
+    allev = [ev(i) for i in range(30)]
+
+    def h(q, body, headers):
+        off = int(q.get("offset", 0))
+        if off >= 10:
+            return status, "error"
+        return 200, json.dumps({"total": 30, "data": allev[off:off + 10]})
+    return FakeHTTP({("GET", "https://api.x/events"): h})
+
+
+def test_a_transient_failure_on_a_later_page_marks_the_run_incomplete():
+    plan = page_plan(mode="offset", start=0, step=10, stop={"total_path": "total"})
+    for status in (503, 429):
+        items, st = plans.run_plan(plan, _api_failing_after_first_page(status), EVENT_SPEC, "https://x/")
+        assert len(items) == 10 and [t["cap"] for t in st.truncated] == ["page_failed"]
+
+
+def test_a_4xx_after_the_last_page_is_how_some_apis_end_the_list():
+    plan = page_plan(mode="offset", start=0, step=10)
+    items, st = plans.run_plan(plan, _api_failing_after_first_page(404), EVENT_SPEC, "https://x/")
+    assert len(items) == 10 and st.truncated == []
+
+
 def test_cursor_paging():
     pages = {"": ("c2", [ev(1), ev(2)]), "c2": ("c3", [ev(3)]), "c3": (None, [ev(4)])}
 

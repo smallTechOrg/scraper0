@@ -380,6 +380,16 @@ def test_a_run_that_finds_no_events_is_not_a_failure(app, tenants, everest):
     assert [i["data"]["name"] for i in d["items"]] == ["Lake Cleanup"]
 
 
+def test_items_read_but_all_unusable_is_a_failure_not_an_empty_site(app, tenants, everest):
+    """Selectors that drift leave events without a start time. That must not look like a site with nothing coming up."""
+    key, acme = tenants["acme_key"], tenants["acme"]
+    assert len(read(key).json()["data"]["items"]) == 3
+    everest.events = [{**ev(1, "Lake Cleanup", None), "start_time": None}, {**ev(2, "Tree Planting", None), "start_time": None}]
+    d = read(key, freshness_hours=0).json()["data"]
+    assert len(d["items"]) == 3                                            # stored items untouched
+    assert acme.get("/v2/sites/teameverest-ngo/actions/fetch_events").json()["data"]["consecutive_failures"] == 1
+
+
 def test_a_connector_error_still_counts_as_a_failure(app, tenants, everest):
     key, acme = tenants["acme_key"], tenants["acme"]
     read(key)

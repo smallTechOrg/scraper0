@@ -481,11 +481,14 @@ class Runner:
                     if mode == "cursor" and n > 0:
                         break
                     raise
-                except PlanError:
+                except PlanError as e:
                     if n == 0 and sweep == 0:
                         raise
                     if self.stats.requests >= max_requests:
                         self._truncated(step, "max_requests", len(out), total)
+                    elif re.search(r"no response|HTTP (429|5\d\d)", str(e)):
+                        # a transient failure: the list is incomplete. (A 4xx past the last page is how some APIs end.)
+                        self._truncated(step, "page_failed", len(out), total)
                     log.info("plan_page_failed", step=step["id"], page=n + 1)
                     break
                 if n == 0 and sweep == 0:

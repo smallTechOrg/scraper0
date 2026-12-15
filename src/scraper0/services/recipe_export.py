@@ -17,6 +17,7 @@ from pathlib import Path
 
 import structlog
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from scraper0.db.models import ActionVersion, Site, SiteAction, now
 from scraper0.db.session import session_scope
@@ -293,6 +294,7 @@ def import_document(doc: dict, lock: bool = False, locked_by: str = "import") ->
             v.status, v.locked_at, v.locked_by = "locked", now(), locked_by
             a.locked_version, a.status, a.consecutive_failures = last + 1, "locked", 0
             a.last_scraped_at, a.last_item_count = None, None
+            a.last_error, a.last_failure_at = None, None
         return outcome
 
 
@@ -349,7 +351,11 @@ def seed_shipped_recipes() -> int:
             a = s.scalar(select(SiteAction).where(SiteAction.site_id == site_id, SiteAction.name == "fetch_events"))
             if a is not None and a.implementation != "code":
                 continue
-        import_document(doc, lock=True, locked_by="system")
+        try:
+            import_document(doc, lock=True, locked_by="system")
+        except IntegrityError:        # another instance converted it first (uq_action_version): nothing left to do
+            log.info("event_recipe_seeded_elsewhere", site_id=site_id)
+            continue
         log.info("event_recipe_seeded", site_id=site_id)
         done += 1
     return done

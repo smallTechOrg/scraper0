@@ -49,6 +49,7 @@ def _make_code_action(site_id: str, failures: int = 49) -> str:
         s.flush()
         a.implementation, a.connector, a.connector_action = "code", "OLDCONNECTOR", "FETCH_EVENTS"
         a.status, a.locked_version, a.consecutive_failures, a.last_item_count = "broken", 1, failures, 1
+        a.last_error, a.last_failure_at = "0 valid items (the last run had 1)", now()
         s.add(ActionVersion(action_id=a.id, version=1, status="locked", locked_at=now(), locked_by="system",
                             implementation_snapshot={"implementation": "code", "connector": "OLDCONNECTOR",
                                                      "action": "FETCH_EVENTS"}))
@@ -67,6 +68,7 @@ def test_a_leftover_code_connector_is_converted_in_place(app):  # noqa: F811
             assert (a.implementation, a.status, a.locked_version, a.connector, a.connector_action) == \
                 ("learned", "locked", 2, None, None)
             assert a.consecutive_failures == 0 and a.last_item_count is None      # the next read refreshes
+            assert a.last_error is None and a.last_failure_at is None            # the old connector's error is gone
             vs = {v.version: v for v in s.scalars(select(ActionVersion).where(ActionVersion.action_id == a.id))}
             assert vs[1].status == "retired" and vs[2].status == "locked" and vs[2].implementation_snapshot["plans"]
             assert s.get(Item, ids[site_id]) is not None                        # same id: #local sees no new item
@@ -103,10 +105,12 @@ def test_migration_0006_removes_the_experimental_learned_actions(tmp_path):
     with Session(eng) as s:
         s.add(Site(site_id="mybharat-gov-in", base_url="https://mybharat.gov.in", name="mybharat.gov.in"))
         s.add(Site(site_id="other-org", base_url="https://other.org", name="other.org"))
+        s.add(Site(site_id="ivolunteer-in", base_url="https://www.ivolunteer.in", name="ivolunteer.in"))
         s.flush()
         for site_id, name, impl in (("mybharat-gov-in", "fetch_events", "code"),
                                     ("mybharat-gov-in", "fetch_events_learned", "learned"),
-                                    ("other-org", "fetch_events_learned", "learned")):
+                                    ("other-org", "fetch_events_learned", "learned"),
+                                    ("ivolunteer-in", "fetch_events_learned", "code")):
             a = SiteAction(site_id=site_id, name=name, kind="read", mode="list", entity="event", implementation=impl,
                            seed_urls=[], status="locked", locked_version=1)
             s.add(a)
@@ -118,9 +122,35 @@ def test_migration_0006_removes_the_experimental_learned_actions(tmp_path):
     command.upgrade(cfg, "head")
     with eng.begin() as c:
         rows = {(r.site_id, r.name) for r in c.execute(text("SELECT site_id, name FROM site_actions"))}
-        assert rows == {("mybharat-gov-in", "fetch_events"), ("other-org", "fetch_events_learned")}
+        assert rows == {("mybharat-gov-in", "fetch_events"), ("other-org", "fetch_events_learned"),
+                        ("ivolunteer-in", "fetch_events_learned")}                 # a non-learned one is not touched
+        assert c.execute(text("SELECT count(*) FROM items WHERE site_id = 'ivolunteer-in'")).scalar() == 1
         assert {r.action for r in c.execute(text("SELECT action FROM items WHERE site_id = 'mybharat-gov-in'"))} == \
             {"fetch_events"}
         assert c.execute(text("SELECT count(*) FROM items WHERE site_id = 'other-org'")).scalar() == 1   # not an event site
-        assert c.execute(text("SELECT count(*) FROM action_versions")).scalar() == 2
+        assert c.execute(text("SELECT count(*) FROM action_versions")).scalar() == 3
     command.downgrade(cfg, "0005")
+
+
+def test_a_second_instance_racing_the_conversion_does_not_crash_startup(app, monkeypatch):  # noqa: F811
+    from sqlalchemy.exc import IntegrityError
+    _make_code_action("mybharat-gov-in")
+
+    def lost_the_race(*a, **k):
+        raise IntegrityError("INSERT", {}, Exception("uq_action_version"))
+    monkeypatch.setattr(rx, "import_document", lost_the_race)
+    assert rx.seed_shipped_recipes() == 0                                       # nothing raised; the other instance won
+
+
+def test_a_page_that_failed_makes_a_refresh_fail_and_keeps_the_stored_items(app, monkeypatch):  # noqa: F811
+    from scraper0.core import plans
+    from scraper0.services import site_runs
+    snapshot = {"plans": [{"seed": "https://x.org/", "plan": {}}]}
+
+    def run(plan, fetcher, spec, seed, **k):
+        st = plans.RunStats()
+        st.truncated.append({"step": "list", "cap": "page_failed", "items": 10, "total": 30})
+        return [{"name": "A", "start_time": "2099-01-01T00:00:00.000Z", "link": "https://x.org/a"}], st
+    monkeypatch.setattr(plans, "run_plan", run)
+    with pytest.raises(site_runs.ScrapeFailed, match="incomplete"):
+        site_runs.run_plans(snapshot, "X", lambda *a, **k: None, ai=None)

@@ -28,16 +28,17 @@ def upgrade() -> None:
     c = op.get_bind()
     for site in SITES:
         p = {"s": site, "n": NAME}
+        act = c.execute(sa.text("SELECT id FROM site_actions WHERE site_id = :s AND name = :n "
+                                "AND implementation = 'learned'"), p).scalar()
+        if act is None:
+            continue
         ids = "SELECT id FROM items WHERE site_id = :s AND action = :n"
         c.execute(sa.text(f"DELETE FROM item_changes WHERE item_id IN ({ids})"), p)
         c.execute(sa.text(f"DELETE FROM ai_verdicts WHERE item_id IN ({ids})"), p)
         c.execute(sa.text("DELETE FROM items WHERE site_id = :s AND action = :n"), p)
         c.execute(sa.text("DELETE FROM sources WHERE site_id = :s AND action = :n"), p)
-        act = c.execute(sa.text("SELECT id FROM site_actions WHERE site_id = :s AND name = :n "
-                                "AND implementation = 'learned'"), p).scalar()
-        if act is not None:
-            c.execute(sa.text("DELETE FROM action_versions WHERE action_id = :id"), {"id": act})
-            c.execute(sa.text("DELETE FROM site_actions WHERE id = :id"), {"id": act})
+        c.execute(sa.text("DELETE FROM action_versions WHERE action_id = :id"), {"id": act})
+        c.execute(sa.text("DELETE FROM site_actions WHERE id = :id"), {"id": act})
 
 
 def downgrade() -> None:
