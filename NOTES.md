@@ -21,8 +21,9 @@ Working notes on how the current system behaves and why. The contracts are in `s
 
 - **The preview is a cold run.** A learn ends by running its plans with no browser and no AI. The preview is that
   output, so a draft shows exactly what refreshes will produce. If that run yields nothing, the version is `broken`.
-- **Failures:** a failed refresh (a step error, a failed `expect`, 0 items after a run that had items) keeps the
-  stored items and counts toward `consecutive_failures`. After 3 the action is `broken`, and a repair learns a
+- **Failures:** a failed refresh (a step error, a failed `expect`) keeps the
+  stored items and counts toward `consecutive_failures`. A run that reads the site fine and finds no events (nothing
+  coming up, or only events that already ended) is a success: the stored items it no longer sees drop out of reads. After 3 the action is `broken`, and a repair learns a
   new draft for an admin to lock.
 - **Server-rendered sites:** the plan's link patterns come from the detail pages that produced items while learning.
   `entry.navigate` records the home-page link to the list page, so a moved list page is found again (the run stats

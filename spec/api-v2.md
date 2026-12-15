@@ -69,8 +69,8 @@ Contract = {site_id, action, kind, version, input_schema, output_schema, endpoin
 | `mybharat-gov-in` | https://mybharat.gov.in | `fetch_events` | read | MYBHARATGOVIN → FETCH_EVENTS |
 | `ivolunteer-in` | https://www.ivolunteer.in | `fetch_events` | read | IVOLUNTEERIN → FETCH_EVENTS |
 
-- **Broken:** after `3` consecutive failed runs (an error, or zero valid items where the last run had some), the action is
-  `broken`, and its locked version is still kept. The dashboard shows it, and a repair creates a draft.
+- **Broken:** after `3` consecutive failed runs (an error: a failed request or `expect`; a run that finds no events is not
+  a failure), the action is `broken`, and its locked version is still kept. The dashboard shows it, and a repair creates a draft.
 
 ## Read: list actions (items)
 

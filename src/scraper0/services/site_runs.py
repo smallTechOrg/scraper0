@@ -358,8 +358,6 @@ def refresh(job_id: str, tenant_id: str, inp: dict, rep, ai) -> dict:
                 raise JobFailed(str(e)) from e
             raise
         stored = store_items(site_id, name, version, job_id, events)
-        if stored is None:
-            raise JobFailed("0 valid items (the last run had some)")
         rep(f"{len(events)} item(s) stored", {"items": len(events)}, force=True)
         out = {"site_id": site_id, "action": name, "version": version, "count": len(events), "stored": stored}
         if runs:
@@ -381,15 +379,11 @@ def record_failure(site_id: str, name: str, error: str) -> None:
             log.warning("action_broken", site_id=site_id, action=name, error=error)
 
 
-def store_items(site_id: str, name: str, version: int, job_id: str, events: list[dict]) -> dict | None:
-    """Upsert into the shared store and record the successful scrape. None = a zero-item run that counts as
-    a failure (the previous run had items); stored items are then left untouched."""
-    with session_scope() as s:
-        a = sites_svc.get_action(s, site_id, name)
-        prev = a.last_item_count or 0
-    if not events and prev > 0:
-        record_failure(site_id, name, f"0 valid items (the last run had {prev})")
-        return None
+def store_items(site_id: str, name: str, version: int, job_id: str, events: list[dict]) -> dict:
+    """Upsert into the shared store and record the successful scrape. A run that finished and found no events
+    is a success, not a failure: a site can have nothing coming up (or only events that already ended). A run
+    that could not read the site raises before this point (a failed request, a failed `expect`) and is the failure.
+    The items an empty run does not see drop out of reads, which return what the last refresh saw."""
     datas = [event_data(e) for e in events]
     seen, payload = set(), []
     for k, d in zip(batch_keys(datas), datas):

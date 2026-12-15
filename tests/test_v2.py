@@ -347,14 +347,34 @@ def test_broken_after_three_failures_keeps_serving(app, tenants, everest):
     assert read(key).json()["data"]["health"] == "ok"
 
 
-def test_zero_items_after_items_counts_as_failure(app, tenants, everest):
-    key = tenants["acme_key"]
-    read(key)
+def test_a_run_that_finds_no_events_is_not_a_failure(app, tenants, everest):
+    """A site can have nothing coming up. A run that completes with no events is healthy; the items it no longer
+    sees drop out of reads (a read returns what the last refresh saw)."""
+    key, acme = tenants["acme_key"], tenants["acme"]
+    assert len(read(key).json()["data"]["items"]) == 3
     everest.events = []
+    for _ in range(4):                                                     # more than BROKEN_AFTER
+        d = read(key, freshness_hours=0).json()["data"]
+        assert d["items"] == [] and d["complete"] is True and d["health"] == "ok"
+    a = acme.get("/v2/sites/teameverest-ngo/actions/fetch_events").json()["data"]
+    assert a["consecutive_failures"] == 0 and a["status"] == "locked"
+
+    everest.events = [ev(4, "Old Drive", day(-3))]                         # only events that already ended: same
+    d = read(key, freshness_hours=0).json()["data"]
+    assert d["items"] == [] and d["health"] == "ok"
+
+    everest.events = [ev(1, "Lake Cleanup", day(1))]                       # and it recovers when events appear
+    d = read(key, freshness_hours=0).json()["data"]
+    assert [i["data"]["name"] for i in d["items"]] == ["Lake Cleanup"]
+
+
+def test_a_connector_error_still_counts_as_a_failure(app, tenants, everest):
+    key, acme = tenants["acme_key"], tenants["acme"]
+    read(key)
+    everest.fail = "portal is down"
     d = read(key, freshness_hours=0).json()["data"]
     assert len(d["items"]) == 3                                            # stored items untouched
-    a = tenants["acme"].get("/v2/sites/teameverest-ngo/actions/fetch_events").json()["data"]
-    assert a["consecutive_failures"] == 1
+    assert acme.get("/v2/sites/teameverest-ngo/actions/fetch_events").json()["data"]["consecutive_failures"] == 1
 
 
 # ------------------------------------------------------------------ AI filter + categories, cached per tenant
