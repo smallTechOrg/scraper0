@@ -115,6 +115,11 @@ if gc secrets describe "$(secret_name router0-api-key)" >/dev/null 2>&1; then
 else
   echo "    no $(secret_name router0-api-key): router0 provider keys stay as stored in the database"
 fi
+# MCP for Zer0 (production): scraper0-mcp-token (infra repo; same value as Zer0's zer0-mcp-token-scraper0), mounted as
+# SCRAPER0_MCP_TOKEN once it has a version. Without it POST /mcp answers 401.
+if [ "$STAGE" = production ] && [ -n "$(gc secrets versions list scraper0-mcp-token --filter state=enabled --format 'value(name)' 2>/dev/null)" ]; then
+  API_SECRETS+=",SCRAPER0_MCP_TOKEN=scraper0-mcp-token:latest"
+fi
 # Key rotation (docs/deploy.md): while scraper0-<stage>-secret-key-previous exists, mount it as
 # SCRAPER0_SECRET_KEY_PREVIOUS. Never created here. Once it is deleted, the next deploy drops the mount
 # (--set-secrets below replaces the whole list).
@@ -155,7 +160,7 @@ WEB_URL="$(gc run services describe "$WEB_SERVICE" --region "$REGION" --format '
 
 echo "==> wire URLs back into the API"
 gc run services update "$API_SERVICE" --region "$REGION" \
-  --update-env-vars "^|^SCRAPER0_PUBLIC_BASE_URL=${API_URL}|SCRAPER0_FRONTEND_URL=${WEB_URL}|SCRAPER0_CORS_ORIGINS=[\"${WEB_URL}\"]"
+  --update-env-vars "^|^SCRAPER0_PUBLIC_BASE_URL=${API_URL}|SCRAPER0_FRONTEND_URL=${WEB_URL}|SCRAPER0_PUBLIC_URL=${WEB_URL}|SCRAPER0_CORS_ORIGINS=[\"${WEB_URL}\"]"
 
 echo "==> Cloud Scheduler tick (every minute)"
 TOKEN="$(gc secrets versions access latest --secret "$(secret_name internal-token)")"
@@ -170,7 +175,7 @@ fi
 unset TOKEN
 
 echo
-echo "API:       $API_URL   (health: $API_URL/api/health, docs: $API_URL/api/docs)"
+echo "API:       $API_URL   (health: $API_URL/health, docs: $API_URL/api/docs, MCP: ${WEB_URL}/mcp)"
 echo "Dashboard: $WEB_URL"
 echo "Sign-in:   Google via Zer0 ($ZER0_ISSUER, tenant $ZER0_TENANT, client $ZER0_CLIENT_ID); redirect URI ${WEB_URL}/auth/zer0/callback"
 echo "           platform admins = Zer0 role admin for scraper0; check: curl -sI ${WEB_URL}/auth/zer0/start"

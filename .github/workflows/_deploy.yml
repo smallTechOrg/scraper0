@@ -42,7 +42,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: tag
-        run: echo "tag=$(git rev-parse --short HEAD)-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "tag=$(git rev-parse --short HEAD)-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
       - uses: google-github-actions/auth@v2
         with:
           project_id: ${{ vars.GCP_PROJECT }}
@@ -79,10 +81,18 @@ jobs:
           else
             echo "::warning::Cannot check secret $PREVIOUS_KEY_SECRET (the deployer needs roles/secretmanager.viewer); SCRAPER0_SECRET_KEY_PREVIOUS left as it is"
           fi
+          # Production: SCRAPER0_MCP_TOKEN, the bearer token Zer0 calls /mcp with (scraper0-mcp-token, same value as
+          # Zer0's zer0-mcp-token-scraper0; docs/deploy.md). Staging has no MCP.
+          mcp=()
+          if [ "${{ inputs.stage }}" = production ]; then
+            mcp=(--update-secrets "SCRAPER0_MCP_TOKEN=scraper0-mcp-token:latest")
+          fi
           # scraper0's own router0 token (docs/deploy.md): every start writes it into the router0 provider rows.
+          # SCRAPER0_VERSION: the deployed commit, shown by GET /health.
           gcloud run services update "$API_SERVICE" --region "$REGION" --quiet \
-            --image "$REPO/api:${{ steps.tag.outputs.tag }}" "${rotation[@]}" \
-            --update-secrets "SCRAPER0_ROUTER0_API_KEY=${ROUTER0_KEY_SECRET}:latest"
+            --image "$REPO/api:${{ steps.tag.outputs.tag }}" "${rotation[@]}" "${mcp[@]}" \
+            --update-secrets "SCRAPER0_ROUTER0_API_KEY=${ROUTER0_KEY_SECRET}:latest" \
+            --update-env-vars "SCRAPER0_VERSION=${{ steps.tag.outputs.sha }}"
 
       - name: API URL (compiled into the dashboard)
         id: api
@@ -109,6 +119,8 @@ jobs:
           API="${{ steps.api.outputs.url }}"
           WEB="$(gcloud run services describe "$WEB_SERVICE" --region "$REGION" --format 'value(status.url)')"
           curl -fsS "$API/api/health" | tee /dev/stderr | grep -q '"db":"ok"'
+          # the agent standard's /health, through the dashboard (the URL Zer0 checks)
+          curl -fsS "$WEB/health" | tee /dev/stderr | grep -q '"version":"${{ steps.tag.outputs.sha }}"'
           curl -fsS -o /dev/null "$WEB/login"
           # Sign in with Google via Zer0: the dashboard proxies /auth/zer0/start to the API, which redirects to Zer0
           loc="$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' "$WEB/auth/zer0/start")"
