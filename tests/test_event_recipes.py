@@ -147,10 +147,11 @@ def test_a_page_that_failed_makes_a_refresh_fail_and_keeps_the_stored_items(app,
     from scraper0.services import site_runs
     snapshot = {"plans": [{"seed": "https://x.org/", "plan": {}}]}
 
-    def run(plan, fetcher, spec, seed, **k):
-        st = plans.RunStats()
-        st.truncated.append({"step": "list", "cap": "page_failed", "items": 10, "total": 30})
-        return [{"name": "A", "start_time": "2099-01-01T00:00:00.000Z", "link": "https://x.org/a"}], st
-    monkeypatch.setattr(plans, "run_plan", run)
-    with pytest.raises(site_runs.ScrapeFailed, match="incomplete"):
-        site_runs.run_plans(snapshot, "X", lambda *a, **k: None, ai=None)
+    for cap in ("page_failed", "short_of_total"):
+        def run(plan, fetcher, spec, seed, cap=cap, **k):
+            st = plans.RunStats()
+            st.truncated.append({"step": "list", "cap": cap, "items": 10, "total": 30})
+            return [{"name": "A", "start_time": "2099-01-01T00:00:00.000Z", "link": "https://x.org/a"}], st
+        monkeypatch.setattr(plans, "run_plan", run)
+        with pytest.raises(site_runs.ScrapeFailed, match=r"incomplete, read 10 of 30"):
+            site_runs.run_plans(snapshot, "X", lambda *a, **k: None, ai=None)

@@ -119,6 +119,25 @@ def test_a_transient_failure_on_a_later_page_marks_the_run_incomplete():
         assert len(items) == 10 and [t["cap"] for t in st.truncated] == ["page_failed"]
 
 
+def test_fewer_items_than_the_apis_total_is_incomplete_whatever_ended_the_paging():
+    plan = page_plan(mode="offset", start=0, step=10, stop={"total_path": "total"})
+    for status in (403, 404, 401):
+        items, st = plans.run_plan(plan, _api_failing_after_first_page(status), EVENT_SPEC, "https://x/")
+        assert len(items) == 10 and [(t["cap"], t["items"], t["total"]) for t in st.truncated] == [("short_of_total", 10, 30)]
+    items, st = plans.run_plan(plan, offset_api(total=25), EVENT_SPEC, "https://x/")        # all read: complete
+    assert len(items) == 25 and st.truncated == []
+
+    allev = [ev(i) for i in range(30)]
+    del allev[17]                                    # a live list drifted by one item while it was paged
+    drift = FakeHTTP({("GET", "https://api.x/events"): lambda q, b, h: (200, json.dumps(
+        {"total": 30, "data": allev[int(q.get("offset", 0)):int(q.get("offset", 0)) + 10]}))})
+    items, st = plans.run_plan(plan, drift, EVENT_SPEC, "https://x/")
+    assert len(items) == 29 and st.truncated == []                                          # tolerated, not a failure
+    items, st = plans.run_plan(page_plan(mode="offset", start=0, step=10, max_pages=2, stop={"total_path": "total"}),
+                               offset_api(total=100), EVENT_SPEC, "https://x/")
+    assert [t["cap"] for t in st.truncated] == ["max_pages"]                                # a cap is not a short read
+
+
 def test_a_4xx_after_the_last_page_is_how_some_apis_end_the_list():
     plan = page_plan(mode="offset", start=0, step=10)
     items, st = plans.run_plan(plan, _api_failing_after_first_page(404), EVENT_SPEC, "https://x/")

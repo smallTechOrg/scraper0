@@ -22,8 +22,11 @@ Working notes on how the current system behaves and why. The contracts are in `s
 - **The preview is a cold run.** A learn ends by running its plans with no browser and no AI. The preview is that
   output, so a draft shows exactly what refreshes will produce. If that run yields nothing, the version is `broken`.
 - **Failures:** a failed refresh (a step error, a failed `expect`) keeps the
-  stored items and counts toward `consecutive_failures`. A run that reads the site fine and finds no events (nothing
-  coming up, or only events that already ended) is a success: the stored items it no longer sees drop out of reads. After 3 the action is `broken`, and a repair learns a
+  stored items and counts toward `consecutive_failures`. A run whose events have all ended, or that finds nothing usable after the
+  list step passed, is a success: the stored items it no longer sees drop out of reads. A list step with
+  `expect.min_items` (all three shipped event recipes have it) still fails when the list itself is empty. A paged list
+  that ends short of the API's reported total (a 403, an empty page) fails as incomplete, unless it is within an item
+  or two (or 10%), which a live list drifts by while it is paged. After 3 the action is `broken`, and a repair learns a
   new draft for an admin to lock.
 - **Server-rendered sites:** the plan's link patterns come from the detail pages that produced items while learning.
   `entry.navigate` records the home-page link to the list page, so a moved list page is found again (the run stats

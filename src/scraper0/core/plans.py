@@ -63,6 +63,8 @@ MAX_REQUESTS = 300        # per plan run
 MAX_PAGES = 200           # per paginated step
 MAX_ITEMS = 5000          # per step
 MAX_FOR_EACH = 120        # detail requests per for_each step
+SHORT_TOLERANCE_ITEMS = 2     # a paged live list drifts by an item or two between pages ...
+SHORT_TOLERANCE_SHARE = 0.1   # ... or up to this share of a long one: reading fewer than the API's total by more fails
 MAX_SWEEPS = 3            # passes over a paged list whose order is unstable (paginate.unstable_order)
 
 
@@ -538,6 +540,12 @@ class Runner:
             if sweeps > 1 and (total is None or len(out) >= total or (sweep > 0 and len(out) == before)
                                or len(out) >= max_items):
                 break
+        if (total is not None and total - len(out) > max(SHORT_TOLERANCE_ITEMS, SHORT_TOLERANCE_SHARE * total)
+                and not any(t["step"] == step["id"] for t in self.stats.truncated)):
+            # the API said how many there are and clearly fewer were read, whatever ended the paging (a 403, a 404, an
+            # empty page): the list is incomplete. A live list drifts by an item or two while it is paged, so a small
+            # shortfall is not this. (A cap that was hit is already recorded above and is not this either.)
+            self._truncated(step, "short_of_total", len(out), total)
         if pg.get("unstable_order"):
             self.stats.paging[step["id"]] = {"unique": len(out), "total": total, "sweeps": used}
         return out[:max_items]

@@ -264,9 +264,11 @@ def run_plans(snapshot: dict, portal: str, rep, ai) -> tuple[list[dict], list[di
                                        progress=rep, ai=ai)
         except plans.PlanError as e:
             raise ScrapeFailed(f"{entry['seed']}: {e}") from e
-        cut = next((t for t in st.truncated if t.get("cap") == "page_failed"), None)
+        cut = next((t for t in st.truncated if t.get("cap") in ("page_failed", "short_of_total")), None)
         if cut:       # the stored items stay: a list missing pages must not replace a complete one
-            raise ScrapeFailed(f"{entry['seed']}: incomplete, a page failed after {cut['items']} item(s) (step {cut['step']})")
+            of = f" of {cut['total']}" if cut.get("total") else ""
+            raise ScrapeFailed(f"{entry['seed']}: incomplete, read {cut['items']}{of} item(s) before paging ended "
+                               f"(step {cut['step']})")
         for it in items:
             it.setdefault("_meta", {"url": it.get("link") or entry["seed"], "extraction": "plan"})
         raw += items
@@ -387,9 +389,11 @@ def record_failure(site_id: str, name: str, error: str) -> None:
 
 
 def store_items(site_id: str, name: str, version: int, job_id: str, events: list[dict]) -> dict:
-    """Upsert into the shared store and record the successful scrape. A run that finished and found no events
-    is a success, not a failure: a site can have nothing coming up (or only events that already ended). A run
-    that could not read the site raises before this point (a failed request, a failed `expect`) and is the failure.
+    """Upsert into the shared store and record the successful scrape. A run that finished with no usable events
+    is a success, not a failure: a site can have nothing coming up, or only events that already ended. A run that
+    could not read the site raises before this point (a failed request, an incomplete list, a failed `expect`) and
+    is the failure. That includes a plan whose list step says `expect.min_items`: it fails when the list itself
+    comes back empty, so a recipe decides whether an empty list is a failure or an empty success.
     The items an empty run does not see drop out of reads, which return what the last refresh saw."""
     if not events:
         with session_scope() as s:
