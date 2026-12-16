@@ -155,3 +155,36 @@ def test_a_page_that_failed_makes_a_refresh_fail_and_keeps_the_stored_items(app,
         monkeypatch.setattr(plans, "run_plan", run)
         with pytest.raises(site_runs.ScrapeFailed, match=r"incomplete, read 10 of 30"):
             site_runs.run_plans(snapshot, "X", lambda *a, **k: None, ai=None)
+
+
+def _empty_site(site_id: str):
+    """What each site answers when it has no events: teameverest.ngo a page with no event links, the other two their
+    search API with no results."""
+    from scraper0.core.fetch import HTTPResult
+    bodies = {"teameverest-ngo": ("text/html", "<html><body><h1>Events</h1><p>No events this month.</p>"
+                                              "<a href='/about'>About</a></body></html>"),
+              "mybharat-gov-in": ("application/json", json.dumps({"records": [], "total": 0})),
+              "ivolunteer-in": ("application/json", json.dumps({"listingOpportunities": [], "total": 0}))}
+    ctype, text = bodies[site_id]
+
+    class Site:
+        def request(self, method, url, headers=None, data=None):
+            return HTTPResult(200, text, ctype, {})
+
+        def cookie(self, name):
+            return None
+    return Site()
+
+
+@pytest.mark.parametrize("site_id", SITES)
+def test_a_site_with_no_events_is_an_empty_success_not_a_failure(site_id):
+    """A recipe with expect.min_items on its list step fails when the list is empty. These must not: Team Everest
+    sat at 49 failures and `broken` for a site that simply had nothing coming up."""
+    from scraper0.core import plans
+    from scraper0.core.entities import EVENT_SPEC
+    doc = site_plans.load(site_id, "fetch_events")
+    [entry] = doc["implementation"]["plans"]
+    assert all("expect" not in step for step in entry["plan"]["steps"])
+    items, st = plans.run_plan(entry["plan"], _empty_site(site_id), EVENT_SPEC, entry["seed"],
+                               structured=lambda html, url: [], progress=lambda *a, **k: None, ai=None)
+    assert items == [] and st.truncated == []

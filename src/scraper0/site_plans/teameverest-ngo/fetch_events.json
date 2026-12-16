@@ -224,9 +224,6 @@
           "plan_version": 1,
           "steps": [
             {
-              "expect": {
-                "min_items": 1
-              },
               "id": "list",
               "items": {
                 "links": {

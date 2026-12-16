@@ -23,8 +23,9 @@ Working notes on how the current system behaves and why. The contracts are in `s
   output, so a draft shows exactly what refreshes will produce. If that run yields nothing, the version is `broken`.
 - **Failures:** a failed refresh (a step error, a failed `expect`) keeps the
   stored items and counts toward `consecutive_failures`. A run whose events have all ended, or that finds nothing usable after the
-  list step passed, is a success: the stored items it no longer sees drop out of reads. A list step with
-  `expect.min_items` (all three shipped event recipes have it) still fails when the list itself is empty. A paged list
+  list step passed, is a success: the stored items it no longer sees drop out of reads. A recipe whose list step
+  has `expect.min_items` fails when the list itself is empty; the three shipped event recipes do not have it, so a
+  site with no events is an empty success for them. A paged list
   that ends short of the API's reported total (a 403, an empty page) fails as incomplete, unless it is within an item
   or two (or 10%), which a live list drifts by while it is paged. After 3 the action is `broken`, and a repair learns a
   new draft for an admin to lock.

@@ -260,9 +260,6 @@
                   "parameters[temporal_auxiliar]": ""
                 }
               },
-              "expect": {
-                "min_items": 1
-              },
               "headers": {
                 "accept": "*/*",
                 "accept-language": "en-IN",

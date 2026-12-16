@@ -279,9 +279,6 @@
                   ]
                 }
               },
-              "expect": {
-                "min_items": 1
-              },
               "headers": {
                 "accept": "application/json, text/plain, */*",
                 "accept-language": "en-IN",
