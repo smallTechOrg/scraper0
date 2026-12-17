@@ -222,7 +222,20 @@
           "link_base": "https://mybharat.gov.in/pages/events",
           "link_template": "{event_link}",
           "mapping": {
-            "address": "event_address",
+            "address": {
+              "join": [
+                {
+                  "first_of": [
+                    "event_address",
+                    "event_address_1"
+                  ]
+                },
+                "district",
+                "state",
+                "nyf_event_pincode"
+              ],
+              "sep": ", "
+            },
             "description": "description",
             "end_time": [
               "event_to_date",

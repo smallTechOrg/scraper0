@@ -45,8 +45,11 @@ Working notes on how the current system behaves and why. The contracts are in `s
   `seed_shipped_recipes` locks it on a fresh database and converts a leftover code action in place (same action row, so
   item ids hold), once; after that the action is the admins'. Migration `0006` deletes the experimental
   `fetch_events_learned` actions. The recipes are slower than the connectors were (the first refresh of teameverest.ngo
-  takes about a minute: it reads up to 60 event pages, one second apart) and differ in detail: iVolunteer's keeps events
-  without an address and reads the first result page only.
+  takes about a minute: it reads up to 60 event pages, one second apart). Differences from the connectors, checked on
+  staging 2026-12-17 (same minute, same site data): MyBharat 102 events against 104, addresses built like the old code
+  (street, district, state, pincode); iVolunteer 20 against 20, but its recipe reads the first result page only (50 of
+  55 events), has no `end_time` (the endpoint it learned does not send `endDate`) and no image for events without one
+  (the engine drops an image that repeats across many items as a stand-in; the connector put the site's logo there).
 
 ## Schema
 

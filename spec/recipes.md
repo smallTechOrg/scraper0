@@ -47,6 +47,11 @@ fetched).
 }
 ```
 
+A `mapping` value is one of: a dotted path; a list of paths joined with a space (a date and a time kept in separate
+keys); `{"first_of": [path | template, ...]}` (the first that has a value); `{"template": "https://cdn/{image_path}"}` (a link, resolved against the page
+URL, empty if any field is empty); or `{"join": [path | {"first_of": [paths]}, ...], "sep": ", "}`, which joins the
+parts that have a value (an address kept as street, district and pincode, any of which may be empty).
+
 ### Step types
 
 | Type | What it does |

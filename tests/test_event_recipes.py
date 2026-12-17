@@ -188,3 +188,36 @@ def test_a_site_with_no_events_is_an_empty_success_not_a_failure(site_id):
     items, st = plans.run_plan(entry["plan"], _empty_site(site_id), EVENT_SPEC, entry["seed"],
                                structured=lambda html, url: [], progress=lambda *a, **k: None, ai=None)
     assert items == [] and st.truncated == []
+
+
+# ------------------------------------------------------------------ the shipped field mappings, on records like the sites send
+
+def _mapping(site_id: str) -> dict:
+    [entry] = site_plans.load(site_id, "fetch_events")["implementation"]["plans"]
+    return entry["plan"]["mapping"]
+
+
+def test_join_mapping_keeps_the_parts_that_have_a_value():
+    from scraper0.core.entities import EVENT_SPEC
+    from scraper0.core.json_extract import apply_mapping
+    m = {"address": {"join": [{"first_of": ["a", "a1"]}, "district", "pin"], "sep": ", "}}
+    base = "https://x.org/"
+    assert apply_mapping(EVENT_SPEC, {"a": "Hall 3", "district": "Pune", "pin": 411001}, m, base)["address"] == "Hall 3, Pune, 411001"
+    assert apply_mapping(EVENT_SPEC, {"a": "", "a1": " Back lane ", "pin": 5}, m, base)["address"] == "Back lane, 5"
+    assert apply_mapping(EVENT_SPEC, {"a": None, "district": "", "pin": 272207}, m, base)["address"] == "272207"
+    assert "address" not in apply_mapping(EVENT_SPEC, {"a": None, "district": "", "pin": None}, m, base)
+
+
+def test_mybharat_address_is_built_like_the_old_connector_did():
+    """address (or address_1), district, state, pincode: the parts that exist, joined with ", ". Events that only have
+    a pincode used to come out with no address at all (the recipe read event_address alone)."""
+    from scraper0.core.entities import EVENT_SPEC
+    from scraper0.core.json_extract import apply_mapping
+    m, base = _mapping("mybharat-gov-in"), "https://mybharat.gov.in/"
+    def addr(**rec):
+        return apply_mapping(EVENT_SPEC, {"event_name": "X", **rec}, m, base).get("address")
+    assert addr(event_address="Hashmi Girls PG College, Amroha", nyf_event_pincode=244221) == "Hashmi Girls PG College, Amroha, 244221"
+    assert addr(event_address=None, event_address_1="", district="", state="", nyf_event_pincode=272207) == "272207"
+    assert addr(event_address="", event_address_1="Ward 4", district="Bhopal", state="MP", nyf_event_pincode=462001) == "Ward 4, Bhopal, MP, 462001"
+    assert addr(event_address="Only a street") == "Only a street"
+    assert addr(event_address=None, nyf_event_pincode=None) is None
