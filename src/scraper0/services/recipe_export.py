@@ -341,12 +341,8 @@ def seed_shipped_recipes() -> int:
     scraper0 and checked by an admin on staging). A database that lacks the action gets the recipe as its locked
     version; one whose `fetch_events` is still the old code connector is converted in place: the recipe becomes the
     next locked version and the connector version is retired. The action row stays, so stored items keep their ids and
-    callers see the same site and action.
-
-    A learned action follows the shipped recipe only while its locked version is the system's own (locked_by "system"):
-    a fix to a shipped recipe then reaches environments that converted earlier, as the next locked version. Once a
-    person has locked a version (a repair, a new learn) the action is theirs and is never touched here again.
-    → actions created, converted or brought up to date."""
+    callers see the same site and action. Once an action is learned it belongs to its admins (repairs, new versions):
+    it is never touched here again. → actions created or converted."""
     from scraper0 import site_plans
     done = 0
     for site_id in SHIPPED_EVENT_SITES:
@@ -354,16 +350,12 @@ def seed_shipped_recipes() -> int:
         with session_scope() as s:
             a = s.scalar(select(SiteAction).where(SiteAction.site_id == site_id, SiteAction.name == "fetch_events"))
             if a is not None and a.implementation != "code":
-                cur = s.scalar(select(ActionVersion).where(ActionVersion.action_id == a.id,
-                                                           ActionVersion.version == a.locked_version))
-                if cur is None or cur.locked_by != "system":
-                    continue
+                continue
         try:
-            outcome = import_document(doc, lock=True, locked_by="system")
+            import_document(doc, lock=True, locked_by="system")
         except IntegrityError:        # another instance converted it first (uq_action_version): nothing left to do
             log.info("event_recipe_seeded_elsewhere", site_id=site_id)
             continue
-        if outcome != "unchanged":
-            log.info("event_recipe_seeded", site_id=site_id, outcome=outcome)
-            done += 1
+        log.info("event_recipe_seeded", site_id=site_id)
+        done += 1
     return done

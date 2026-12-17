@@ -43,9 +43,7 @@ Working notes on how the current system behaves and why. The contracts are in `s
 - **Shipped event recipes (SMA-227).** The three event sites were code connectors; their `fetch_events` is now a recipe
   scraper0 learned itself (staging, 2026-11-28, checked by an admin), kept in `site_plans/<site>/fetch_events.json`.
   `seed_shipped_recipes` locks it on a fresh database and converts a leftover code action in place (same action row, so
-  item ids hold). While its locked version is still the system's own, a fix to a shipped recipe reaches it at the next
-  start as the next locked version; once a person has locked a version the action is theirs and is never touched
-  again. Migration `0006` deletes the experimental
+  item ids hold), once; after that the action is the admins'. Migration `0006` deletes the experimental
   `fetch_events_learned` actions. The recipes are slower than the connectors were (the first refresh of teameverest.ngo
   takes about a minute: it reads up to 60 event pages, one second apart). Differences from the connectors, checked on
   staging 2026-12-17 (same minute, same site data): MyBharat 102 events against 104, addresses built like the old code

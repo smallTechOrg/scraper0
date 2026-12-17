@@ -64,10 +64,8 @@ Contract = {site_id, action, kind, version, input_schema, output_schema, endpoin
 - **Shipped event recipes.** These three sites ship a learned `fetch_events` (recipe files in `site_plans/<site_id>/`),
   locked at startup when the action does not exist, as **locked version 1** by `system`. No code connector runs them. A
   deployment that still has the old code `fetch_events` is converted in place: the recipe becomes the next locked version
-  and the connector version is retired, so stored items keep their ids. While the locked version is still the system's
-  own (`locked_by: system`), a fix to a shipped recipe reaches the action at the next start, as the next locked version.
-  Once a person has locked a version (a repair, a new learn), the action belongs to its admins and startup never touches
-  it again:
+  and the connector version is retired, so stored items keep their ids. Once learned, an action belongs to its admins
+  (repair, new versions) and startup never touches it again:
 
 | site_id | base_url | action | kind | implementation |
 |---|---|---|---|---|
