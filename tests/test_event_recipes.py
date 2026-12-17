@@ -403,6 +403,25 @@ def test_migration_0007_adds_the_default_image_as_the_next_locked_version(tmp_pa
     assert [(v, st) for v, st, _, _ in _versions(eng)[0]] == [(1, "retired"), (2, "retired"), (3, "locked")]
 
 
+def test_migration_0007_also_removes_the_bad_coordinates_mapping_staging_holds(tmp_path):
+    def setup(s):
+        a = _learned_action(s, plan_extra={"mapping": {"name": "Title", "latitude": "LatitudeLongitude", "longitude": "LatitudeLongitude"}})
+        b = _learned_action(s, site_id="other-org", plan_extra={"mapping": {"latitude": "lat", "longitude": "lon"}})
+        assert a.id != b.id
+    _, eng = _migrate_0007(tmp_path, setup)
+    versions, _ = _versions(eng)
+    assert versions[-1][3]["plans"][0]["plan"]["mapping"] == {"name": "Title"}                 # the exact bad mapping went
+    assert versions[-1][3]["plans"][0]["plan"]["defaults"] == {"image": LOGO}
+    other, _ = _versions(eng, "other-org")
+    assert [(v, st) for v, st, _, _ in other] == [(1, "retired"), (2, "locked")]               # another site: untouched
+    assert other[1][3]["plans"][0]["plan"]["mapping"] == {"latitude": "lat", "longitude": "lon"}
+    cfg, eng2 = _migrate_0007(tmp_path / "has_default", lambda s: _learned_action(s, plan_extra={
+        "defaults": {"image": LOGO}, "mapping": {"latitude": "LatitudeLongitude", "longitude": "LatitudeLongitude"}}))
+    v2, _ = _versions(eng2)
+    assert [(v, st) for v, st, _, _ in v2] == [(1, "retired"), (2, "retired"), (3, "locked")]   # a default is not enough: the mapping goes too
+    assert "latitude" not in v2[2][3]["plans"][0]["plan"]["mapping"]
+
+
 def test_migration_0007_leaves_alone_what_it_should(tmp_path):
     def setup(s):
         _learned_action(s, locked_by="admin@smalltech.in")                      # a person locked this version: theirs

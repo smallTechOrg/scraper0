@@ -10,6 +10,9 @@ command line on that database, so this migration adds the next locked version: a
 default. It touches only an action that is learned, whose locked version is still the system's own (locked_by
 "system": nobody has repaired or re-locked it), and which has no default image yet, so it is safe to run again. A
 database that has not converted yet (or is new) is left to the startup seeding, which ships the recipe with the default.
+The same version also drops a bad mapping that staging holds (it converted before the fix): the learner read the one
+`"lat,lon"` string into both `latitude` and `longitude`, and stored a wrong number in each. Only that exact mapping is
+removed; the connector stored no coordinates. Production converted after the fix and does not have it.
 Nothing else changes: the action keeps its id and its stored items; its counters reset so the next read refreshes.
 
 Revision ID: 0007
@@ -41,6 +44,11 @@ def _as_dict(value):
     return json.loads(value) if isinstance(value, (str, bytes)) else value
 
 
+def _bad_coordinates(plan: dict) -> bool:
+    m = plan.get("mapping") or {}
+    return m.get("latitude") == "LatitudeLongitude" and m.get("longitude") == "LatitudeLongitude"
+
+
 def upgrade() -> None:
     c = op.get_bind()
     act = c.execute(sa.text("SELECT id, locked_version FROM site_actions WHERE site_id = :s AND name = :n "
@@ -53,11 +61,14 @@ def upgrade() -> None:
         return                                      # a person locked it: it is theirs
     snapshot = _as_dict(cur.implementation_snapshot) or {}
     entries = snapshot.get("plans") or []
-    if not entries or all(((e.get("plan") or {}).get("defaults") or {}).get("image") for e in entries):
-        return                                      # nothing to add, or already there
+    if not entries or all(((e.get("plan") or {}).get("defaults") or {}).get("image") and not _bad_coordinates(e.get("plan") or {})
+                          for e in entries):
+        return                                      # nothing to add or remove: already there
     new = json.loads(json.dumps(snapshot))
     for e in new["plans"]:
         e["plan"]["defaults"] = {**(e["plan"].get("defaults") or {}), "image": LOGO}
+        if _bad_coordinates(e["plan"]):
+            del e["plan"]["mapping"]["latitude"], e["plan"]["mapping"]["longitude"]
     last = c.execute(sa.text("SELECT max(version) FROM action_versions WHERE action_id = :a"), {"a": act.id}).scalar()
     now = datetime.now(timezone.utc)
     c.execute(sa.insert(versions).values(action_id=act.id, version=last + 1, status="locked", preview=None,
