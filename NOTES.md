@@ -46,10 +46,18 @@ Working notes on how the current system behaves and why. The contracts are in `s
   item ids hold), once; after that the action is the admins'. Migration `0006` deletes the experimental
   `fetch_events_learned` actions. The recipes are slower than the connectors were (the first refresh of teameverest.ngo
   takes about a minute: it reads up to 60 event pages, one second apart). Differences from the connectors, checked on
-  staging 2026-12-17 (same minute, same site data): MyBharat 102 events against 104, addresses built like the old code
-  (street, district, state, pincode); iVolunteer 20 against 20, but its recipe reads the first result page only (50 of
-  55 events), has no `end_time` (the endpoint it learned does not send `endDate`) and no image for events without one
-  (the engine drops an image that repeats across many items as a stand-in; the connector put the site's logo there).
+  staging 2026-12-17 (same minute, same site data):
+  - MyBharat: 102 to 113 events against 104 for the connector (the numbers move with the day). The recipe asks only for
+    Upcoming events (`event_from_date > today`); the connector also read the Ongoing tab. A default read returns events
+    starting today or later, so Ongoing events that started earlier never reached callers with either; events starting
+    *today* are the one case not proven equal. Addresses are built like the old code (address or address_1, district,
+    state, pincode). The old fallbacks for a missing organiser or link are not needed on today's data (0 of 135 records).
+  - iVolunteer: 20 against 20. The recipe reads the first result page only (50 of 55 events), has no `end_time` (the
+    endpoint it learned does not send `endDate`) and no image for events without one (the engine drops an image that
+    repeats across many items as a stand-in; the connector put the site's logo there). It stores no coordinates, like
+    the connector: the learned mapping read the single `"lat,lon"` string into both fields and stored a wrong number in
+    each, so the mapping was removed. `LocationType: Virtual` now means online (a boolean field reads "virtual" and
+    "online" as true).
 
 ## Schema
 

@@ -496,6 +496,10 @@ class Runner:
                 if n == 0 and sweep == 0:
                     self._capture(step, res, ctx)
                 got, data = self._items(step, url, res)
+                if not got and stop.get("total_path") and isinstance(data, (dict, list)):
+                    t = lookup_path(data, stop["total_path"])      # an empty page that still reports a total: the
+                    if isinstance(t, (int, float, str)) and str(t).isdigit():     # response changed shape, not "no events"
+                        total = int(t)
                 keys = {json.dumps(r.raw, sort_keys=True, default=str)[:400] for r in got}
                 if not got or (prev_keys is not None and keys == prev_keys):     # empty, or the param was ignored
                     break

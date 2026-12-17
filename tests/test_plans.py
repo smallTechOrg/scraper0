@@ -138,6 +138,17 @@ def test_fewer_items_than_the_apis_total_is_incomplete_whatever_ended_the_paging
     assert [t["cap"] for t in st.truncated] == ["max_pages"]                                # a cap is not a short read
 
 
+def test_an_empty_first_page_that_still_reports_a_total_is_incomplete_not_an_empty_site():
+    """records renamed, or the data moved: the API still says total=30 but the items path finds none."""
+    plan = page_plan(mode="offset", start=0, step=10, stop={"total_path": "total"})
+    changed = FakeHTTP({("GET", "https://api.x/events"): lambda q, b, h: (200, json.dumps({"total": 30, "rows": []}))})
+    items, st = plans.run_plan(plan, changed, EVENT_SPEC, "https://x/")
+    assert items == [] and [(t["cap"], t["items"], t["total"]) for t in st.truncated] == [("short_of_total", 0, 30)]
+    empty = FakeHTTP({("GET", "https://api.x/events"): lambda q, b, h: (200, json.dumps({"total": 0, "data": []}))})
+    items, st = plans.run_plan(plan, empty, EVENT_SPEC, "https://x/")                     # a real empty site: total 0
+    assert items == [] and st.truncated == []
+
+
 def test_a_4xx_after_the_last_page_is_how_some_apis_end_the_list():
     plan = page_plan(mode="offset", start=0, step=10)
     items, st = plans.run_plan(plan, _api_failing_after_first_page(404), EVENT_SPEC, "https://x/")

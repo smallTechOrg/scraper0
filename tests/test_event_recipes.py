@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import select
 
 from scraper0 import site_plans
-from scraper0.db.models import ActionVersion, Item, Site, SiteAction, now
+from scraper0.db.models import ActionVersion, AIVerdict, Item, ItemChange, Site, SiteAction, Source, now
 from scraper0.db.session import session_scope
 from scraper0.services import recipe_export as rx
 from scraper0.services.sites import item_id
@@ -56,6 +56,9 @@ def _make_code_action(site_id: str, failures: int = 49) -> str:
         s.add(Item(id=item_id(site_id, "fetch_events", link), site_id=site_id, action="fetch_events",
                    entity_key="event", item_key=link, data={"name": "Old", "link": link}, content_hash="h",
                    first_seen_at=now(), last_seen_at=now(), updated_at=now(), seen_seq=1))
+        s.add(ItemChange(item_id=item_id(site_id, "fetch_events", link), change="created"))
+        s.add(AIVerdict(tenant_id="t1", item_id=item_id(site_id, "fetch_events", link), content_hash="h", options_hash="o"))
+        s.add(Source(tenant_id="t1", name=f"{site_id}/fetch_events", site_id=site_id, action="fetch_events"))
     return item_id(site_id, "fetch_events", link)
 
 
@@ -72,6 +75,9 @@ def test_a_leftover_code_connector_is_converted_in_place(app):  # noqa: F811
             vs = {v.version: v for v in s.scalars(select(ActionVersion).where(ActionVersion.action_id == a.id))}
             assert vs[1].status == "retired" and vs[2].status == "locked" and vs[2].implementation_snapshot["plans"]
             assert s.get(Item, ids[site_id]) is not None                        # same id: #local sees no new item
+            assert s.scalars(select(ItemChange).where(ItemChange.item_id == ids[site_id])).all()     # and nothing around it is lost
+            assert s.scalars(select(AIVerdict).where(AIVerdict.item_id == ids[site_id])).all()
+            assert s.scalars(select(Source).where(Source.site_id == site_id, Source.action == "fetch_events")).all()
     assert rx.seed_shipped_recipes() == 0
 
 
@@ -116,8 +122,12 @@ def test_migration_0006_removes_the_experimental_learned_actions(tmp_path):
             s.add(a)
             s.flush()
             s.add(ActionVersion(action_id=a.id, version=1, status="locked", implementation_snapshot={}))
-            s.add(Item(id=item_id(site_id, name, "k"), site_id=site_id, action=name, entity_key="event", item_key="k",
+            iid = item_id(site_id, name, "k")
+            s.add(Item(id=iid, site_id=site_id, action=name, entity_key="event", item_key="k",
                        data={}, content_hash="h", first_seen_at=now(), last_seen_at=now(), updated_at=now(), seen_seq=1))
+            s.add(ItemChange(item_id=iid, change="created"))
+            s.add(AIVerdict(tenant_id="t1", item_id=iid, content_hash="h", options_hash="o", selected=True))
+            s.add(Source(tenant_id="t1", name=f"{site_id}/{name}", site_id=site_id, action=name))
         s.commit()
     command.upgrade(cfg, "head")
     with eng.begin() as c:
@@ -129,6 +139,18 @@ def test_migration_0006_removes_the_experimental_learned_actions(tmp_path):
             {"fetch_events"}
         assert c.execute(text("SELECT count(*) FROM items WHERE site_id = 'other-org'")).scalar() == 1   # not an event site
         assert c.execute(text("SELECT count(*) FROM action_versions")).scalar() == 3
+        # what hung off the deleted experimental action goes with it; what hung off everything else stays
+        for table, col in (("item_changes", "item_id"), ("ai_verdicts", "item_id")):
+            kept = {r[0] for r in c.execute(text(f"SELECT {col} FROM {table}"))}
+            assert kept == {item_id("mybharat-gov-in", "fetch_events", "k"), item_id("other-org", "fetch_events_learned", "k"),
+                            item_id("ivolunteer-in", "fetch_events_learned", "k")}, table
+        assert {(r.site_id, r.action) for r in c.execute(text("SELECT site_id, action FROM sources"))} == {
+            ("mybharat-gov-in", "fetch_events"), ("other-org", "fetch_events_learned"), ("ivolunteer-in", "fetch_events_learned")}
+    command.stamp(cfg, "0005")                                                  # run it again over the result: nothing more to do
+    command.upgrade(cfg, "head")
+    with eng.begin() as c:
+        assert c.execute(text("SELECT count(*) FROM site_actions")).scalar() == 3
+        assert c.execute(text("SELECT count(*) FROM sources")).scalar() == 3
     command.downgrade(cfg, "0005")
 
 
@@ -224,3 +246,85 @@ def test_mybharat_address_is_built_like_the_old_connector_did():
     assert addr(event_address=None, nyf_event_pincode=None) is None
     assert addr(event_address="Online", nyf_event_pincode=0) == "Online"                 # online events carry a pincode of 0
     assert addr(event_address=None, nyf_event_pincode=0) is None
+
+
+# ------------------------------------------------------------------ the shipped recipes end to end, on payloads shaped like the live APIs
+
+def _serving(content_type: str, text: str):
+    from scraper0.core.fetch import HTTPResult
+
+    class Site:
+        def request(self, method, url, headers=None, data=None):
+            return HTTPResult(200, text, content_type, {})
+
+        def cookie(self, name):
+            return None
+    return Site()
+
+
+def _run_recipe(site_id: str, content_type: str, text: str) -> list[dict]:
+    from scraper0.core import plans
+    from scraper0.core.entities import EVENT_SPEC
+    [entry] = site_plans.load(site_id, "fetch_events")["implementation"]["plans"]
+    items, st = plans.run_plan(entry["plan"], _serving(content_type, text), EVENT_SPEC, entry["seed"],
+                               structured=lambda html, url: [], progress=lambda *a, **k: None, ai=None)
+    assert st.truncated == []
+    return items
+
+
+def test_mybharat_recipe_reads_a_search_response_like_the_site_sends_it():
+    def rec(**kw):
+        return {"_source": {"event_name": "Yuva Samvad", "event_from_date": "2026-12-18", "event_start_time": "10:00:00",
+                            "event_to_date": "2026-12-18", "event_end_time": "13:00:00", "org_name": "Mera Yuva Bharat",
+                            "event_link": "https://mybharat.gov.in/pages/event_detail?event_name=Yuva-Samvad&key=1",
+                            "image_path": "abc.jpg", "description": "A day for youth.", "event_address": "Govt School, Kanpur",
+                            "nyf_event_pincode": "208011", "district": "", "state": "", **kw}}
+    body = {"statusCode": 200, "total": 3, "message": "ok", "records": [
+        rec(),
+        rec(event_name="Pincode only", event_address=None, event_link="https://mybharat.gov.in/pages/event_detail?event_name=P&key=2"),
+        rec(event_name="Online", event_address="Online", nyf_event_pincode=0, event_link="https://mybharat.gov.in/pages/event_detail?event_name=O&key=3")]}
+    first, pin_only, online = _run_recipe("mybharat-gov-in", "application/json", json.dumps(body))
+    assert first["name"] == "Yuva Samvad" and first["link"].endswith("&key=1")
+    assert first["start_time"] == "2026-12-18T04:30:00.000Z" and first["end_time"] == "2026-12-18T07:30:00.000Z"   # IST → UTC
+    assert first["address"] == "Govt School, Kanpur, 208011" and first["organisation"] == "Mera Yuva Bharat"
+    assert first["image"] == "https://cdn-prod.mybharats.in/events/abc.jpg" and first["description"] == "A day for youth."
+    assert pin_only["address"] == "208011" and online["address"] == "Online"
+
+
+def test_ivolunteer_recipe_reads_a_listing_like_the_site_sends_it():
+    def opp(**kw):
+        return {"Title": "Beach clean", "StartDateTimeValue": "2026-12-30T08:30:00Z", "Location": "Mumbai, MH 400006",
+                "OrganizationName": "Fazlani Trust", "ImageURL": "https://cdn0.handsonconnect.org/x.jpg", "Description": "Bring gloves.",
+                "LatitudeLongitude": "19.0760,72.8777", "LocationType": "Address", "OccurrenceUrl": "/opportunity/a0C1", **kw}
+    body = {"listingOpportunities": json.dumps([opp(), opp(Title="Remote mentoring", Location="Virtual (Virtual)", LocationType="Virtual",
+                                                         OccurrenceUrl="/opportunity/a0C2")]),
+            "totalOccurrences": 2, "occurrencesMore": 0}
+    real, virtual = _run_recipe("ivolunteer-in", "application/json", json.dumps(body))
+    assert real["name"] == "Beach clean" and real["link"] == "https://www.ivolunteer.in/opportunity/a0C1"
+    assert real["start_time"] == "2026-12-30T08:30:00.000Z" and real["address"] == "Mumbai, MH 400006"
+    assert real["organisation"] == "Fazlani Trust" and real["image"].endswith("/x.jpg") and not real.get("is_online")
+    for it in (real, virtual):                       # the combined "lat,lon" string must not become two wrong numbers
+        assert it.get("latitude") is None and it.get("longitude") is None
+    assert virtual["is_online"] is True              # LocationType "Virtual" is online
+
+
+def test_a_boolean_field_reads_virtual_and_online_as_true():
+    from scraper0.core.entities import EVENT_SPEC
+    for v, want in (("Virtual", True), ("online", True), (True, True), ("Address", False), ("", False), (False, False), ("false", False)):
+        assert EVENT_SPEC.coerce("is_online", v, "https://x.org/") is want, v
+
+
+def test_the_shipped_recipes_are_seeded_inside_the_instance_lock(app, monkeypatch):  # noqa: F811
+    """Instances that start together must seed one after the other (a real lock on PostgreSQL), or each locks a version."""
+    from scraper0 import bootstrap
+    events = []
+
+    class Recording:
+        def __init__(self, key): self.key = key
+        def __enter__(self): events.append(("enter", self.key))
+        def __exit__(self, *a): events.append(("exit", self.key))
+    monkeypatch.setattr(bootstrap, "one_instance_at_a_time", lambda key: Recording(key))
+    monkeypatch.setattr(rx, "seed_shipped_recipes", lambda: events.append(("seeding", None)) or 0)
+    bootstrap.seed()
+    assert events == [("enter", bootstrap.SHIPPED_RECIPES_LOCK), ("seeding", None), ("exit", bootstrap.SHIPPED_RECIPES_LOCK)]
+    assert bootstrap.SHIPPED_RECIPES_LOCK != 735001                              # not migrate()'s lock

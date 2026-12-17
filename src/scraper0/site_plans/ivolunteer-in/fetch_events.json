@@ -226,8 +226,6 @@
             "description": "Description",
             "image": "ImageURL",
             "is_online": "LocationType",
-            "latitude": "LatitudeLongitude",
-            "longitude": "LatitudeLongitude",
             "name": "Title",
             "organisation": "OrganizationName",
             "start_time": "StartDateTimeValue"

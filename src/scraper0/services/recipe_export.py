@@ -352,10 +352,11 @@ def seed_shipped_recipes() -> int:
             if a is not None and a.implementation != "code":
                 continue
         try:
-            import_document(doc, lock=True, locked_by="system")
+            outcome = import_document(doc, lock=True, locked_by="system")
         except IntegrityError:        # another instance converted it first (uq_action_version): nothing left to do
             log.info("event_recipe_seeded_elsewhere", site_id=site_id)
             continue
-        log.info("event_recipe_seeded", site_id=site_id)
-        done += 1
+        if outcome != "unchanged":
+            log.info("event_recipe_seeded", site_id=site_id, outcome=outcome)
+            done += 1
     return done
