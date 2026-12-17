@@ -205,6 +205,7 @@ def test_join_mapping_keeps_the_parts_that_have_a_value():
     assert apply_mapping(EVENT_SPEC, {"a": "Hall 3", "district": "Pune", "pin": 411001}, m, base)["address"] == "Hall 3, Pune, 411001"
     assert apply_mapping(EVENT_SPEC, {"a": "", "a1": " Back lane ", "pin": 5}, m, base)["address"] == "Back lane, 5"
     assert apply_mapping(EVENT_SPEC, {"a": None, "district": "", "pin": 272207}, m, base)["address"] == "272207"
+    assert apply_mapping(EVENT_SPEC, {"a": "Hall 3", "pin": 0}, m, base)["address"] == "Hall 3"      # 0 counts as empty
     assert "address" not in apply_mapping(EVENT_SPEC, {"a": None, "district": "", "pin": None}, m, base)
 
 
@@ -221,3 +222,42 @@ def test_mybharat_address_is_built_like_the_old_connector_did():
     assert addr(event_address="", event_address_1="Ward 4", district="Bhopal", state="MP", nyf_event_pincode=462001) == "Ward 4, Bhopal, MP, 462001"
     assert addr(event_address="Only a street") == "Only a street"
     assert addr(event_address=None, nyf_event_pincode=None) is None
+    assert addr(event_address="Online", nyf_event_pincode=0) == "Online"                 # online events carry a pincode of 0
+    assert addr(event_address=None, nyf_event_pincode=0) is None
+
+
+def _stale_system_lock(site_id: str) -> None:
+    """The shipped recipe as an older release left it: same action, locked by the system, a different plan."""
+    with session_scope() as s:
+        a = s.scalars(select(SiteAction).where(SiteAction.site_id == site_id, SiteAction.name == "fetch_events")).one()
+        v = s.scalars(select(ActionVersion).where(ActionVersion.action_id == a.id,
+                                                  ActionVersion.version == a.locked_version)).one()
+        snap = json.loads(json.dumps(v.implementation_snapshot))
+        snap["plans"][0]["plan"]["mapping"]["address"] = "event_address"          # what an earlier release shipped
+        v.implementation_snapshot = snap
+
+
+def test_a_fix_to_a_shipped_recipe_reaches_an_action_the_system_still_owns(app):  # noqa: F811
+    _stale_system_lock("mybharat-gov-in")
+    assert rx.seed_shipped_recipes() == 1
+    with session_scope() as s:
+        a = s.scalars(select(SiteAction).where(SiteAction.site_id == "mybharat-gov-in",
+                                               SiteAction.name == "fetch_events")).one()
+        vs = {v.version: v for v in s.scalars(select(ActionVersion).where(ActionVersion.action_id == a.id))}
+        assert a.locked_version == 2 and a.status == "locked" and vs[1].status == "retired" and vs[2].status == "locked"
+        assert vs[2].implementation_snapshot["plans"][0]["plan"]["mapping"]["address"]["join"]
+        assert vs[2].locked_by == "system"
+    assert rx.seed_shipped_recipes() == 0                                           # and then it is up to date
+
+
+def test_an_action_a_person_has_locked_is_never_brought_back_to_the_shipped_recipe(app):  # noqa: F811
+    _stale_system_lock("mybharat-gov-in")
+    with session_scope() as s:
+        a = s.scalars(select(SiteAction).where(SiteAction.site_id == "mybharat-gov-in",
+                                               SiteAction.name == "fetch_events")).one()
+        s.scalars(select(ActionVersion).where(ActionVersion.action_id == a.id)).one().locked_by = "admin@smalltech.in"
+    assert rx.seed_shipped_recipes() == 0
+    with session_scope() as s:
+        a = s.scalars(select(SiteAction).where(SiteAction.site_id == "mybharat-gov-in",
+                                               SiteAction.name == "fetch_events")).one()
+        assert a.locked_version == 1                                                # untouched: still the admin's version

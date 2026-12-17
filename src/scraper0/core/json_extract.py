@@ -6,7 +6,7 @@ templates and lookups. A mapping value is a dotted path ("location.address", "me
 joined with a space (date + time in separate keys), {"first_of": [paths]} (first with a value),
 {"template": "https://cdn/{image_path}"} (a link: it is resolved against the page URL), or
 {"join": [path | {"first_of": [paths]}, ...], "sep": ", "} (the parts that have a value, joined: an address kept in
-separate keys for street, district and pincode, any of which may be empty).
+separate keys for street, district and pincode, any of which may be empty or 0).
 """
 from __future__ import annotations
 
@@ -295,6 +295,8 @@ def apply_mapping(spec: EntitySpec, item: dict, mapping: dict, base: str) -> dic
                 v = get_path(item, p) if isinstance(p, str) else None
                 if isinstance(v, str):
                     v = v.strip()
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0:
+                    v = None                      # a pincode of 0 is "none" (online events carry one)
                 if v not in (None, "", [], {}) and not isinstance(v, (dict, list)):
                     parts.append(str(v))
             val = spec.coerce(fname, str(path.get("sep", ", ")).join(parts), base) if parts else None
