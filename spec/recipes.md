@@ -47,6 +47,10 @@ fetched).
 }
 ```
 
+A plan may also carry `"defaults": {"image": "https://…"}`: a value for a field the item has none of, applied after stand-in
+images (a logo repeated on most items, or named like one) have been dropped. The iVolunteer recipe uses it for the site's
+logo, as its connector did.
+
 A `mapping` value is one of: a dotted path; a list of paths joined with a space (a date and a time kept in separate
 keys); `{"first_of": [path | template, ...]}` (the first that has a value); `{"template": "https://cdn/{image_path}"}` (a link, resolved against the page
 URL, empty if any field is empty); or `{"join": [path | {"first_of": [paths]}, ...], "sep": ", "}`, which joins the

@@ -155,6 +155,33 @@ def test_a_4xx_after_the_last_page_is_how_some_apis_end_the_list():
     assert len(items) == 10 and st.truncated == []
 
 
+def _image_api(rows):
+    return FakeHTTP({("GET", "https://api.x/events"): lambda q, b, h: (200, json.dumps({"data": rows}))})
+
+
+def _image_plan(**extra):
+    return {"plan_version": 1, "steps": [{"id": "list", "type": "request", "url": "https://api.x/events", "items": {"json": "data"}}],
+            "mapping": {"name": "title", "start_time": "date", "image": "img"}, **extra}
+
+
+def test_a_default_fills_a_field_the_item_has_none_of_after_stand_in_images_are_dropped():
+    logo = "https://cdn.x/site-logo.png"
+    rows = [{"title": "A", "date": "2099-01-01", "img": "https://cdn.x/a.jpg"},
+            {"title": "B", "date": "2099-01-02", "img": ""},
+            {"title": "C", "date": "2099-01-03"},
+            {"title": "D", "date": "2099-01-04", "img": "https://cdn.x/Square-logo.png"}]     # named like a stand-in: dropped
+    items, _ = plans.run_plan(_image_plan(defaults={"image": logo}), _image_api(rows), EVENT_SPEC, "https://x/")
+    assert [i["image"] for i in items] == ["https://cdn.x/a.jpg", logo, logo, logo]
+    items, _ = plans.run_plan(_image_plan(), _image_api(rows), EVENT_SPEC, "https://x/")      # without it: stays empty
+    assert [i.get("image") for i in items] == ["https://cdn.x/a.jpg", None, None, None]
+
+
+@pytest.mark.parametrize("bad", [5, ["x"], {"image": ""}, {"image": 3}])
+def test_defaults_must_be_field_names_with_text_values(bad):
+    with pytest.raises(plans.PlanError, match="defaults"):
+        plans.validate(_image_plan(defaults=bad))
+
+
 def test_cursor_paging():
     pages = {"": ("c2", [ev(1), ev(2)]), "c2": ("c3", [ev(3)]), "c3": (None, [ev(4)])}
 

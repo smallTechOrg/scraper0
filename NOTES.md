@@ -53,8 +53,10 @@ Working notes on how the current system behaves and why. The contracts are in `s
     *today* are the one case not proven equal. Addresses are built like the old code (address or address_1, district,
     state, pincode). The old fallbacks for a missing organiser or link are not needed on today's data (0 of 135 records).
   - iVolunteer: 20 against 20. The recipe reads the first result page only (50 of 55 events), has no `end_time` (the
-    endpoint it learned does not send `endDate`) and no image for events without one (the engine drops an image that
-    repeats across many items as a stand-in; the connector put the site's logo there). It stores no coordinates, like
+    endpoint it learned does not send `endDate`). An event without an image of its own gets the site's logo, as the
+    connector gave it: the engine drops an image repeated across items as a stand-in, so the recipe carries
+    `"defaults": {"image": <the logo>}`, applied after that (migration `0007` adds it to an action that had already
+    converted). It stores no coordinates, like
     the connector: the learned mapping read the single `"lat,lon"` string into both fields and stored a wrong number in
     each, so the mapping was removed. `LocationType: Virtual` now means online (a boolean field reads "virtual" and
     "online" as true).
