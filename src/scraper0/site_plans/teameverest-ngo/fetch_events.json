@@ -1,0 +1,464 @@
+{
+  "action": {
+    "entity": "event",
+    "input_schema": {
+      "properties": {
+        "freshness_hours": {
+          "default": 48,
+          "type": "number"
+        },
+        "options": {
+          "properties": {
+            "categories": {
+              "description": "the caller's category list",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "category_filter": {
+              "description": "extra context for the filter",
+              "type": "string"
+            },
+            "event_filter": {
+              "description": "AI relevance filter",
+              "type": "string"
+            },
+            "from": {
+              "description": "default: today (Asia/Kolkata)",
+              "format": "date",
+              "type": "string"
+            },
+            "include_online": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "timeout_s": {
+          "default": 60,
+          "maximum": 300,
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "kind": "read",
+    "mode": "list",
+    "name": "fetch_events",
+    "output_schema": {
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "ai_error": {
+          "type": "string"
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "health": {
+          "enum": [
+            "ok",
+            "broken"
+          ]
+        },
+        "items": {
+          "items": {
+            "properties": {
+              "data": {
+                "properties": {
+                  "address": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "category": {
+                    "description": "one of the caller's categories; null when none were sent",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "description": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "end_time": {
+                    "description": "ISO-8601 UTC",
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "image": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "is_online": {
+                    "type": "boolean"
+                  },
+                  "latitude": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "link": {
+                    "type": "string"
+                  },
+                  "longitude": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "organisation": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "price": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "source_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "start_time": {
+                    "description": "ISO-8601 UTC",
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "name",
+                  "start_time",
+                  "link"
+                ],
+                "type": "object"
+              },
+              "id": {
+                "pattern": "^itm_[0-9a-f]{24}$",
+                "type": "string"
+              },
+              "updated_at": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "refresh_job_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scraped_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "site_id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "seed_urls": [
+      "https://www.teameverest.ngo/events"
+    ]
+  },
+  "format": "scraper0.recipe/1",
+  "implementation": {
+    "entity": "event",
+    "implementation": "learned",
+    "plans": [
+      {
+        "plan": {
+          "entity": "event",
+          "entry": {
+            "direct": "https://www.teameverest.ngo/events",
+            "navigate": [
+              {
+                "link": {
+                  "href_contains": [
+                    "/events"
+                  ],
+                  "text": [
+                    "Events",
+                    "See our Events to Volunteer",
+                    "See our Events"
+                  ]
+                }
+              }
+            ],
+            "root": "https://www.teameverest.ngo/"
+          },
+          "output": "list",
+          "plan_version": 1,
+          "steps": [
+            {
+              "id": "list",
+              "items": {
+                "links": {
+                  "patterns": [
+                    "/events/*",
+                    "/events/in-person-volunteering/*",
+                    "/events/virtual-volunteering/*"
+                  ]
+                }
+              },
+              "method": "GET",
+              "paginate": {
+                "max_pages": 5,
+                "mode": "next_link"
+              },
+              "type": "request",
+              "url": "{entry}"
+            },
+            {
+              "extract": {
+                "selectors": [
+                  {
+                    "path_pattern": "/events/virtual-volunteering/*",
+                    "rules": {
+                      "address": [
+                        {
+                          "attr": "text",
+                          "sel": "span[data-inline-binding-encoded=\"ZHluYW1pY19wYWdlX2NvbGxlY3Rpb24uSVBFIExvY2F0aW9uIChGb3JtdWxhKQ==\"]"
+                        }
+                      ],
+                      "description": [
+                        {
+                          "attr": "text",
+                          "sel": "span[data-inline-binding=\"dynamic_page_collection.About the Program​\"]"
+                        }
+                      ],
+                      "end_time": [
+                        {
+                          "attr": "text",
+                          "sel": "span[data-inline-binding=\"dynamic_page_collection.Event End Date (Formula)\"]"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "span[data-encoded-value=\"MDcgTWF5IDIwMjQ=\"]"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#dm_content > div.dmHomeRespTmpl.mainBorder > div.dmRespRow:nth-of-type(5) > div.dmRespColsWrapper > div.dmRespCol.large-3:nth-of-type(4) > div.dmNewParagraph:nth-of-type(3) > p.text-align-center > span > span.inline-data-binding"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#dm_content > div.dmHomeRespTmpl.mainBorder > div.dmRespRow:nth-of-type(5) > div.dmRespColsWrapper > div.dmRespCol.large-3:nth-of-type(4) > div.dmNewParagraph:nth-of-type(3) > p.text-align-center > span"
+                        }
+                      ],
+                      "image": [
+                        {
+                          "attr": "content",
+                          "sel": "meta[property=\"og:image\"]"
+                        }
+                      ],
+                      "name": [
+                        {
+                          "attr": "text",
+                          "sel": "span[data-inline-binding=\"dynamic_page_collection.Header Text\"]"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "span[data-encoded-value=\"SGVscCBhIGNvbGxlZ2Ugc3R1ZGVudCBrbm93IGRpZmZlcmVudCBjYXJlZXIgb3B0aW9ucw==\"]"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#AbouttheEvent > div.dmRespColsWrapper > div.dmRespCol.small-12 > div.dmNewParagraph:nth-of-type(2) > p.m-size-24.text-align-center > span.font-size-30.m-font-size-24 > span.inline-data-binding"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#AbouttheEvent > div.dmRespColsWrapper > div.dmRespCol.small-12 > div.dmNewParagraph:nth-of-type(2) > p.m-size-24.text-align-center > span.font-size-30.m-font-size-24"
+                        }
+                      ],
+                      "organisation": [
+                        {
+                          "attr": "text",
+                          "sel": "#fcontainer > div.dmFooterResp.generalFooter:nth-of-type(1) > div.dmRespRow:nth-of-type(2) > div.dmRespColsWrapper > div.dmRespCol.large-12 > div.dmNewParagraph > p.m-size-13.text-align-center:nth-of-type(1) > span.m-font-size-13.font-size-16"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#fcontainer > div.dmFooterResp.generalFooter:nth-of-type(1) > div.dmRespRow:nth-of-type(2) > div.dmRespColsWrapper > div.dmRespCol.large-12 > div.dmNewParagraph > p.m-size-13.text-align-center:nth-of-type(1)"
+                        }
+                      ],
+                      "start_time": [
+                        {
+                          "attr": "text",
+                          "sel": "span[data-inline-binding=\"dynamic_page_collection.Event Start Date (Formula)\"]"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "span[data-encoded-value=\"MjMgQXByaWwgMjAyNA==\"]"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#dm_content > div.dmHomeRespTmpl.mainBorder > div.dmRespRow:nth-of-type(5) > div.dmRespColsWrapper > div.dmRespCol.small-12:nth-of-type(3) > div.dmNewParagraph:nth-of-type(3) > p.text-align-center > span > span.inline-data-binding"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#dm_content > div.dmHomeRespTmpl.mainBorder > div.dmRespRow:nth-of-type(5) > div.dmRespColsWrapper > div.dmRespCol.small-12:nth-of-type(3) > div.dmNewParagraph:nth-of-type(3) > p.text-align-center > span"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "path_pattern": "/events/in-person-volunteering/*",
+                    "rules": {
+                      "address": [
+                        {
+                          "attr": "text",
+                          "sel": "span[data-inline-binding-encoded=\"ZHluYW1pY19wYWdlX2NvbGxlY3Rpb24uSVBFIExvY2F0aW9uIChGb3JtdWxhKQ==\"]"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#dm_content > div.dmHomeRespTmpl.mainBorder > div.dmRespRow:nth-of-type(5) > div.dmRespColsWrapper > div.dmRespCol.small-12:nth-of-type(3) > div.dmNewParagraph:nth-of-type(3) > p.text-align-center > span.inline-data-binding:nth-of-type(1)"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#dm_content > div.dmHomeRespTmpl.mainBorder > div.dmRespRow:nth-of-type(5) > div.dmRespColsWrapper > div.dmRespCol.small-12:nth-of-type(3) > div.dmNewParagraph:nth-of-type(3) > p.text-align-center"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#dm_content > div.dmHomeRespTmpl.mainBorder > div.dmRespRow:nth-of-type(5) > div.dmRespColsWrapper > div.dmRespCol.small-12:nth-of-type(3) > div.dmNewParagraph:nth-of-type(3)"
+                        }
+                      ],
+                      "description": [
+                        {
+                          "attr": "text",
+                          "sel": "span[data-inline-binding=\"dynamic_page_collection.About the Program​\"]"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#dm_content > div.dmHomeRespTmpl.mainBorder > div.dmRespRow:nth-of-type(2) > div.dmRespColsWrapper > div.dmRespCol.small-12 > div.dmNewParagraph:nth-of-type(3) > p.text-align-center.m-size-13 > span.m-font-size-13.font-size-16 > span.inline-data-binding"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#dm_content > div.dmHomeRespTmpl.mainBorder > div.dmRespRow:nth-of-type(2) > div.dmRespColsWrapper > div.dmRespCol.small-12 > div.dmNewParagraph:nth-of-type(3) > p.text-align-center.m-size-13 > span.m-font-size-13.font-size-16"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#dm_content > div.dmHomeRespTmpl.mainBorder > div.dmRespRow:nth-of-type(2) > div.dmRespColsWrapper > div.dmRespCol.small-12 > div.dmNewParagraph:nth-of-type(3) > p.text-align-center.m-size-13"
+                        }
+                      ],
+                      "end_time": [
+                        {
+                          "attr": "text",
+                          "sel": "span[data-inline-binding=\"dynamic_page_collection.Event End Date (Formula)\"]"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "span[data-encoded-value=\"MDcgTWF5IDIwMjQ=\"]"
+                        }
+                      ],
+                      "image": [
+                        {
+                          "attr": "content",
+                          "sel": "meta[property=\"og:image\"]"
+                        }
+                      ],
+                      "name": [
+                        {
+                          "attr": "text",
+                          "sel": "span[data-inline-binding=\"dynamic_page_collection.Header Text\"]"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "span[data-encoded-value=\"SGVhZGVyIFRleHQ=\"]"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#dm_content > div.dmHomeRespTmpl.mainBorder > div.dmRespRow:nth-of-type(2) > div.dmRespColsWrapper > div.dmRespCol.small-12 > div.dmNewParagraph:nth-of-type(2) > p.size-30.m-size-24 > span.font-size-30.m-font-size-24 > span.inline-data-binding"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#dm_content > div.dmHomeRespTmpl.mainBorder > div.dmRespRow:nth-of-type(2) > div.dmRespColsWrapper > div.dmRespCol.small-12 > div.dmNewParagraph:nth-of-type(2) > p.size-30.m-size-24 > span.font-size-30.m-font-size-24"
+                        }
+                      ],
+                      "organisation": [
+                        {
+                          "attr": "text",
+                          "re": "(?:\\s[|–—·:»-]\\s|[|–—·:»])\\s*([^|–—·:»]+?)\\s*$",
+                          "sel": "title"
+                        }
+                      ],
+                      "start_time": [
+                        {
+                          "attr": "text",
+                          "sel": "span[data-inline-binding=\"dynamic_page_collection.Orientation Date Formula\"]"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "span[data-encoded-value=\"T2N0b2JlciAyNSwgMjAyNSB8IDY6MzAgYW0gSVNU\"]"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "span[data-inline-binding-encoded=\"ZHluYW1pY19wYWdlX2NvbGxlY3Rpb24uT3JpZW50YXRpb24gRGF0ZSBGb3JtdWxh\"]"
+                        },
+                        {
+                          "attr": "text",
+                          "sel": "#dm_content > div.dmHomeRespTmpl.mainBorder > div.dmRespRow:nth-of-type(5) > div.dmRespColsWrapper > div.dmRespCol.small-12:nth-of-type(2) > div.dmNewParagraph:nth-of-type(3) > p.text-align-center > span.inline-data-binding:nth-of-type(1)"
+                        }
+                      ]
+                    }
+                  }
+                ],
+                "structured": true
+              },
+              "id": "detail",
+              "max": 60,
+              "over": "list",
+              "request": {
+                "method": "GET",
+                "url": "{item.url}"
+              },
+              "type": "for_each"
+            }
+          ]
+        },
+        "seed": "https://www.teameverest.ngo/events"
+      }
+    ],
+    "seed_urls": [
+      "https://www.teameverest.ngo/events"
+    ]
+  },
+  "locked_at": null,
+  "locked_by": null,
+  "site": {
+    "base_url": "https://www.teameverest.ngo",
+    "name": "teameverest.ngo",
+    "site_id": "teameverest-ngo"
+  },
+  "version": null
+}

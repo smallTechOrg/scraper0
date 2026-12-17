@@ -5,7 +5,7 @@ Working notes on how the current system behaves and why. The contracts are in `s
 ## Model
 
 - **Onboarding is the only way in.** Sites → actions → versions → lock. Callers use `site_id` + action only.
-  Learned actions are reads of the built-in `event` entity. Writes are code connectors (BBMP).
+  Learned actions are reads of the built-in `event` entity. The event sites (teameverest.ngo, mybharat.gov.in, ivolunteer.in) ship as learned recipes in `site_plans/`; no site runs as code.
 - **One recipe format: plans** ([spec/recipes.md](spec/recipes.md)), frozen into each version. Learning uses a crawler
   with in-memory scratch knowledge for that run only: layout rules, link hints, page cache. Nothing learned outlives
   the run except the plan.
@@ -21,8 +21,13 @@ Working notes on how the current system behaves and why. The contracts are in `s
 
 - **The preview is a cold run.** A learn ends by running its plans with no browser and no AI. The preview is that
   output, so a draft shows exactly what refreshes will produce. If that run yields nothing, the version is `broken`.
-- **Failures:** a failed refresh (a step error, a failed `expect`, 0 items after a run that had items) keeps the
-  stored items and counts toward `consecutive_failures`. After 3 the action is `broken`, and a repair learns a
+- **Failures:** a failed refresh (a step error, a failed `expect`) keeps the
+  stored items and counts toward `consecutive_failures`. A run whose events have all ended, or that finds nothing usable after the
+  list step passed, is a success: the stored items it no longer sees drop out of reads. A recipe whose list step
+  has `expect.min_items` fails when the list itself is empty; the three shipped event recipes do not have it, so a
+  site with no events is an empty success for them. A paged list
+  that ends short of the API's reported total (a 403, an empty page) fails as incomplete, unless it is within an item
+  or two (or 10%), which a live list drifts by while it is paged. After 3 the action is `broken`, and a repair learns a
   new draft for an admin to lock.
 - **Server-rendered sites:** the plan's link patterns come from the detail pages that produced items while learning.
   `entry.navigate` records the home-page link to the list page, so a moved list page is found again (the run stats
@@ -35,9 +40,24 @@ Working notes on how the current system behaves and why. The contracts are in `s
   the job already claimed. Background jobs therefore get about 60 min.
 - **Captcha:** the vision AI reads it (`core/captcha.py`); a plan's captcha step sets the prompt, the image cleanup
   and which characters to keep. EasyOCR was removed with the BBMP connector (2026-12-03): it was never enabled.
-- **Code connectors** still contain their own optional AI filter (`event_filter`/`category_filter` in connector input).
-  v2 reads never pass a filter to them (filtering happens per tenant at read time), so a code action's refresh makes no
-  AI calls.
+- **Shipped event recipes (SMA-227).** The three event sites were code connectors; their `fetch_events` is now a recipe
+  scraper0 learned itself (staging, 2026-11-28, checked by an admin), kept in `site_plans/<site>/fetch_events.json`.
+  `seed_shipped_recipes` locks it on a fresh database and converts a leftover code action in place (same action row, so
+  item ids hold), once; after that the action is the admins'. Migration `0006` deletes the experimental
+  `fetch_events_learned` actions. The recipes are slower than the connectors were (the first refresh of teameverest.ngo
+  takes about a minute: it reads up to 60 event pages, one second apart). Differences from the connectors, checked on
+  staging 2026-12-17 (same minute, same site data):
+  - MyBharat: 102 to 113 events against 104 for the connector (the numbers move with the day). The recipe asks only for
+    Upcoming events (`event_from_date > today`); the connector also read the Ongoing tab. A default read returns events
+    starting today or later, so Ongoing events that started earlier never reached callers with either; events starting
+    *today* are the one case not proven equal. Addresses are built like the old code (address or address_1, district,
+    state, pincode). The old fallbacks for a missing organiser or link are not needed on today's data (0 of 135 records).
+  - iVolunteer: 20 against 20. The recipe reads the first result page only (50 of 55 events), has no `end_time` (the
+    endpoint it learned does not send `endDate`) and no image for events without one (the engine drops an image that
+    repeats across many items as a stand-in; the connector put the site's logo there). It stores no coordinates, like
+    the connector: the learned mapping read the single `"lat,lon"` string into both fields and stored a wrong number in
+    each, so the mapping was removed. `LocationType: Virtual` now means online (a boolean field reads "virtual" and
+    "online" as true).
 
 ## Schema
 

@@ -28,7 +28,7 @@ def snapshot(root):
 def test_export_is_deterministic_and_idempotent(app, tenants, acts, tmp_path):  # noqa: F811
     learn_and_lock(tenants["acme"])
     r = rx.export_dir(tmp_path)
-    assert r["written"] == 4 and r["unchanged"] == 0            # 3 seeded code actions + the learned one
+    assert r["written"] == 4 and r["unchanged"] == 0            # the 3 shipped event recipes + the learned one
     assert "acts-org/fetch_events.json" in r["files"]           # SmartOne's plans are drafts until locked: not exported
     before = snapshot(tmp_path)
     r2 = rx.export_dir(tmp_path)
@@ -43,8 +43,9 @@ def test_export_is_deterministic_and_idempotent(app, tenants, acts, tmp_path):  
     impl = doc["implementation"]
     assert impl["implementation"] == "learned" and impl["plans"][0]["plan"]["steps"]
     assert "learn" not in impl and "check_run" not in impl and "preview" not in doc     # no run state
-    code = json.loads((tmp_path / "teameverest-ngo" / "fetch_events.json").read_text())
-    assert code["implementation"] == {"implementation": "code", "connector": "TEAMEVEREST", "action": "FETCH_EVENTS"}
+    shipped = json.loads((tmp_path / "teameverest-ngo" / "fetch_events.json").read_text())     # a recipe, not a connector
+    assert shipped["implementation"]["implementation"] == "learned" and shipped["locked_by"] == "system"
+    assert shipped["implementation"]["plans"][0]["seed"] == "https://www.teameverest.ngo/events"
 
     index = json.loads((tmp_path / rx.INDEX).read_text())
     assert [e["file"] for e in index["recipes"]] == sorted(r["files"])

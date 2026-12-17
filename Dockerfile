@@ -13,7 +13,7 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PATH="/app/.venv/bin:$PATH" PYT
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright SCRAPER0_LOG_FORMAT=json SCRAPER0_AUTO_MIGRATE=true
 WORKDIR /app
 COPY --from=build /app/.venv /app/.venv
-# Chromium + its system libraries (≈ 400 MB); needed only by the browser-driven connectors
+# Chromium + its system libraries (≈ 400 MB); needed by the browser-driven action plans (SmartOne BLR) and JS-rendered sites
 # Playwright's bundled Node needs libatomic1 before it can run its own --with-deps installer
 RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
     && playwright install --with-deps chromium && rm -rf /var/lib/apt/lists/* \

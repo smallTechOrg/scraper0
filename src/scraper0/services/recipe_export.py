@@ -17,6 +17,7 @@ from pathlib import Path
 
 import structlog
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from scraper0.db.models import ActionVersion, Site, SiteAction, now
 from scraper0.db.session import session_scope
@@ -293,6 +294,7 @@ def import_document(doc: dict, lock: bool = False, locked_by: str = "import") ->
             v.status, v.locked_at, v.locked_by = "locked", now(), locked_by
             a.locked_version, a.status, a.consecutive_failures = last + 1, "locked", 0
             a.last_scraped_at, a.last_item_count = None, None
+            a.last_error, a.last_failure_at = None, None
         return outcome
 
 
@@ -327,3 +329,34 @@ def import_path(path: str | Path, lock: bool = False, locked_by: str = "import")
         except RecipeError as e:
             report["errors"].append({"file": label, "error": str(e)})
     return report
+
+
+# ------------------------------------------------------------------ recipes shipped with scraper0
+
+SHIPPED_EVENT_SITES = ("teameverest-ngo", "mybharat-gov-in", "ivolunteer-in")
+
+
+def seed_shipped_recipes() -> int:
+    """Idempotent: the event sites ship as learned recipes (site_plans/<site_id>/fetch_events.json, learned by
+    scraper0 and checked by an admin on staging). A database that lacks the action gets the recipe as its locked
+    version; one whose `fetch_events` is still the old code connector is converted in place: the recipe becomes the
+    next locked version and the connector version is retired. The action row stays, so stored items keep their ids and
+    callers see the same site and action. Once an action is learned it belongs to its admins (repairs, new versions):
+    it is never touched here again. → actions created or converted."""
+    from scraper0 import site_plans
+    done = 0
+    for site_id in SHIPPED_EVENT_SITES:
+        doc = validate_document(site_plans.load(site_id, "fetch_events"))
+        with session_scope() as s:
+            a = s.scalar(select(SiteAction).where(SiteAction.site_id == site_id, SiteAction.name == "fetch_events"))
+            if a is not None and a.implementation != "code":
+                continue
+        try:
+            outcome = import_document(doc, lock=True, locked_by="system")
+        except IntegrityError:        # another instance converted it first (uq_action_version): nothing left to do
+            log.info("event_recipe_seeded_elsewhere", site_id=site_id)
+            continue
+        if outcome != "unchanged":
+            log.info("event_recipe_seeded", site_id=site_id, outcome=outcome)
+            done += 1
+    return done
