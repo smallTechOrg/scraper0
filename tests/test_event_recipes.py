@@ -306,7 +306,7 @@ def test_ivolunteer_recipe_reads_a_listing_like_the_site_sends_it():
     for it in (real, virtual):                       # the combined "lat,lon" string must not become two wrong numbers
         assert it.get("latitude") is None and it.get("longitude") is None
     assert virtual["is_online"] is True              # LocationType "Virtual" is online
-    logo = "https://cdn0.handsonconnect.org/00006c/images/__thumbs/Square%20logo_green.png/Square%20logo_green__300x300.png"
+    logo = "https://cdn0.handsonconnect.org/00006c/images/Logos%2BIcons-%20iVolunteer/iVolunteer%20Logo.png"
     assert real["image"] == "https://cdn0.handsonconnect.org/x.jpg"       # an image of its own is kept ...
     assert virtual["image"] == logo                                        # ... none gets the site's logo, as the connector gave it
 
@@ -335,7 +335,8 @@ def test_the_shipped_recipes_are_seeded_inside_the_instance_lock(app, monkeypatc
 
 # ------------------------------------------------------------------ migration 0007: the logo default reaches an action that already converted
 
-LOGO = ("https://cdn0.handsonconnect.org/00006c/images/__thumbs/Square%20logo_green.png/Square%20logo_green__300x300.png")
+LOGO = "https://cdn0.handsonconnect.org/00006c/images/Logos%2BIcons-%20iVolunteer/iVolunteer%20Logo.png"      # iVolunteer's current logo (the one the connector used was deleted from its CDN)
+DEAD_LOGO = "https://cdn0.handsonconnect.org/00006c/images/__thumbs/Square%20logo_green.png/Square%20logo_green__300x300.png"
 
 
 def _migrate_0007(tmp_path, setup):
@@ -437,3 +438,24 @@ def test_migration_0007_leaves_alone_what_it_should(tmp_path):
     assert [(v, st) for v, st, _, _ in _versions(eng3)[0]] == [(1, "retired"), (2, "locked")]   # not converted yet: seeding does it
     _, eng4 = _migrate_0007(tmp_path / "none", lambda s: None)                                  # no such action: no error
     assert _versions(eng4)[1] is None
+
+
+def test_migration_0008_replaces_the_deleted_logo_url_staging_holds(tmp_path):
+    """Staging ran the first 0007, which shipped the logo URL iVolunteer has since deleted."""
+    _, eng = _migrate_0007(tmp_path, lambda s: _learned_action(s, plan_extra={"defaults": {"image": DEAD_LOGO}}))
+    versions, act = _versions(eng)
+    assert [(v, st) for v, st, _, _ in versions] == [(1, "retired"), (2, "retired"), (3, "locked")]
+    assert versions[2][3]["plans"][0]["plan"]["defaults"] == {"image": LOGO}
+    assert versions[2][3]["plans"][0]["plan"]["mapping"] == {"name": "Title"}                  # the rest is a copy
+    assert act.locked_version == 3 and act.last_scraped_at is None
+    # a person's lock, and a default that is not the dead URL, are left alone
+    _, eng2 = _migrate_0007(tmp_path / "admin", lambda s: _learned_action(s, locked_by="admin@smalltech.in",
+                                                                         plan_extra={"defaults": {"image": DEAD_LOGO}}))
+    assert [(v, st) for v, st, _, _ in _versions(eng2)[0]] == [(1, "retired"), (2, "locked")]
+    _, eng3 = _migrate_0007(tmp_path / "own", lambda s: _learned_action(s, plan_extra={"defaults": {"image": "https://x/own.png"}}))
+    assert [(v, st) for v, st, _, _ in _versions(eng3)[0]] == [(1, "retired"), (2, "locked")]
+
+
+def test_the_shipped_default_image_is_not_the_deleted_logo():
+    plan = site_plans.load("ivolunteer-in", "fetch_events")["implementation"]["plans"][0]["plan"]
+    assert plan["defaults"] == {"image": LOGO} and plan["defaults"]["image"] != DEAD_LOGO

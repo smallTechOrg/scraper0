@@ -1,6 +1,7 @@
 """iVolunteer events without an image of their own get the site's logo again, as the connector gave them.
 
-The old iVolunteer connector set `image = ImageURL or <the site's logo>`. The learned recipe that replaced it leaves the
+The old iVolunteer connector set `image = ImageURL or <the site's logo>`. (That logo file has since been deleted from
+iVolunteer's CDN, and their own home page still points at it: it answers 404. The default is iVolunteer's current logo.) The learned recipe that replaced it leaves the
 image empty for an event the site has no image for (43 of 50 opportunities), and #local saves such an event without a
 picture, hidden on the site, and never updates it. The recipe now carries `"defaults": {"image": <the logo>}`, applied
 after the engine has dropped stand-in images.
@@ -30,8 +31,7 @@ branch_labels = None
 depends_on = None
 
 SITE, ACTION = "ivolunteer-in", "fetch_events"
-LOGO = ("https://cdn0.handsonconnect.org/00006c/images/__thumbs/"
-        "Square%20logo_green.png/Square%20logo_green__300x300.png")
+LOGO = ("https://cdn0.handsonconnect.org/00006c/images/Logos%2BIcons-%20iVolunteer/iVolunteer%20Logo.png")
 
 versions = sa.table(
     "action_versions", sa.column("action_id"), sa.column("version"), sa.column("status"),
