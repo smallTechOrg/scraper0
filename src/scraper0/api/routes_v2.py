@@ -7,6 +7,7 @@ from sqlalchemy import func, or_, select
 from scraper0.api.deps import APIError, Principal, require_admin, require_platform_admin, resolve
 from scraper0.db.models import Site
 from scraper0.db.session import session_scope
+from scraper0.services import activity as activity_svc
 from scraper0.services import recipe_export, site_calls
 from scraper0.services import sites as sites_svc
 from scraper0.services.sites import SiteError
@@ -57,6 +58,16 @@ def export_all(request: Request):
 
 
 # ------------------------------------------------------------------ sites
+
+@router.get("/activity")
+def activity(request: Request, site_id: str | None = None, days: int = 30):
+    """What scraper0 did on each site, by version (runs, events created, what started them). Platform-wide: every
+    signed-in caller sees the same numbers. `days=0` is all history."""
+    _viewer(request)
+    if not 0 <= days <= activity_svc.MAX_DAYS:
+        raise APIError(422, "invalid_input", f"days must be 0 (all) to {activity_svc.MAX_DAYS}")
+    return {"data": activity_svc.build(site_id=(site_id or None), days=days or None)}
+
 
 @router.get("/sites")
 def list_sites(request: Request, q: str | None = None):
@@ -115,12 +126,12 @@ def action_items(site_id: str, name: str, request: Request, q: str | None = None
     return {"data": rows, "total": total}
 
 
-def _learn(site_id: str, name: str, request: Request, response: Response):
+def _learn(site_id: str, name: str, request: Request, response: Response, by: str = "learn"):
     p = _admin(request)
     if p.tenant is None:
         raise APIError(400, "no_tenant", "pick a tenant (X-Tenant) to run the learn job as")
     response.status_code = 202
-    return {"data": _call(sites_svc.start_learn, site_id, name, p.tenant.id)}
+    return {"data": _call(sites_svc.start_learn, site_id, name, p.tenant.id, trigger=activity_svc.trigger_from(p, by))}
 
 
 @router.post("/sites/{site_id}/actions/{name}/learn")
@@ -130,7 +141,7 @@ def learn(site_id: str, name: str, request: Request, response: Response):
 
 @router.post("/sites/{site_id}/actions/{name}/repair")
 def repair(site_id: str, name: str, request: Request, response: Response):
-    return _learn(site_id, name, request, response)
+    return _learn(site_id, name, request, response, by="repair")
 
 
 @router.post("/sites/{site_id}/actions/{name}/refresh")
@@ -142,7 +153,7 @@ def refresh(site_id: str, name: str, request: Request, response: Response):
         raise APIError(400, "no_tenant", "pick a tenant (X-Tenant) to run the refresh as")
     from scraper0.db.models import Job, now
     t0 = now()
-    job_id = _call(site_calls.refresh_now, p.tenant.id, site_id, name)
+    job_id = _call(site_calls.refresh_now, p.tenant.id, site_id, name, trigger=activity_svc.trigger_from(p, "refresh_now"))
     if job_id is None:
         raise APIError(503, "dispatch_failed", "the refresh could not be started; try again")
     with session_scope() as s:
@@ -197,16 +208,18 @@ def read(site_id: str, name: str, request: Request, response: Response, body: di
     with session_scope() as s:
         mode = _call(sites_svc.get_action, s, site_id, name).mode
     if mode == "lookup":
-        status, data = _call(site_calls.read_lookup, p.tenant_id, site_id, name, body)
+        status, data = _call(site_calls.read_lookup, p.tenant_id, site_id, name, body,
+                             trigger=activity_svc.trigger_from(p, "lookup"))
         response.status_code = status
         return {"data": data}
-    return {"data": _call(site_calls.read_list, p.tenant_id, site_id, name, body)}
+    return {"data": _call(site_calls.read_list, p.tenant_id, site_id, name, body,
+                          trigger=activity_svc.trigger_from(p, "read"))}
 
 
 @router.post("/sites/{site_id}/actions/{name}/write")
 def write(site_id: str, name: str, request: Request, response: Response, body: dict | None = Body(None)):
     p = resolve(request)
     status, data = _call(site_calls.write, p.tenant_id, site_id, name, body or {},
-                         request.headers.get("idempotency-key"))
+                         request.headers.get("idempotency-key"), trigger=activity_svc.trigger_from(p, "write"))
     response.status_code = status
     return {"data": data}

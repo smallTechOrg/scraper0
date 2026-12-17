@@ -323,7 +323,7 @@ def _add_plan_version(s, a: SiteAction, plan: dict) -> ActionVersion:
     return v
 
 
-def start_learn(site_id: str, name: str, tenant_id: str) -> dict:
+def start_learn(site_id: str, name: str, tenant_id: str, trigger: dict | None = None) -> dict:
     """Create a draft version and the job that fills its preview and snapshot."""
     from scraper0.jobs import runner
     with session_scope() as s:
@@ -332,7 +332,8 @@ def start_learn(site_id: str, name: str, tenant_id: str) -> dict:
             raise SiteError(422, "invalid_input", "only list read actions can be learned or repaired")
         last = s.scalar(select(ActionVersion.version).where(ActionVersion.action_id == a.id)
                         .order_by(ActionVersion.version.desc()).limit(1)) or 0
-        j = runner.add_job(s, tenant_id, "site_learn", {"site_id": site_id, "action": name, "version": last + 1})
+        j = runner.add_job(s, tenant_id, "site_learn", {"site_id": site_id, "action": name, "version": last + 1,
+                                                        **({"trigger": trigger} if trigger else {})})
         s.add(ActionVersion(action_id=a.id, version=last + 1, status="draft", job_id=j.id,
                             implementation_snapshot={}))
         job_id, version = j.id, last + 1

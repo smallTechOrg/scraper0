@@ -155,6 +155,29 @@ Idempotency-Key: hashtaglocal-issue-1234          // optional; default = sha256(
   automatically.
 - **Credentials:** `auth` is never stored in clear (Fernet, as v1 jobs) and never echoed back.
 
+## Activity
+
+```
+GET /v2/activity?site_id=&days=30      any signed-in caller (viewer+), or an API key; days 0 = all history, max 730
+```
+
+What scraper0 did on each site, by version, counted from the jobs table at request time (so history from before this
+shipped counts). **Platform-wide**: every tenant's runs, the same numbers for every caller. `{"data": {window_days,
+site_id, since, generated_at, truncated, sites: [{site_id, name, base_url, events_created_by_implementation:
+{"hard-coded"|"recipe"|"action plan"|"removed": n}, actions: [{action, kind, mode, status, locked_version, versions:
+[{version, implementation, label, status, locked_by, locked_at, refresh: {runs, succeeded, failed, cancelled,
+in_progress, events_created, events_updated, events_unchanged, avg_events_read, last_events_read, avg_seconds,
+first_run, last_run, last_error, last_error_at}, other: {learn|lookup|write: {runs, failed}}, triggers: [{by, via, key,
+key_prefix, tenant, runs}]}]}]}], daily: [{site_id, action, version, date (IST), created, runs, failed}]}}`.
+
+- A refresh run belongs to the version it ran: its job input carries `version` (also for failed runs).
+- `events_created` / `updated` / `unchanged` are the run's `stored` counts in scraper0's shared store, not what a caller
+  imported. Reads that only join a refresh already running record nothing (one refresh = one run).
+- `triggers` come from `input.trigger`, written for runs since this shipped: `by` (read, refresh_now, schedule, learn,
+  repair, lookup, write), `via` (api_key with the key's label and shown prefix, dashboard, scheduler). No person's name
+  or secret is stored. Older jobs have `by: null`.
+- Capped at 20,000 jobs per request (`truncated: true`). The same data is the Zer0 MCP tool `activity`.
+
 ## Errors (v2 codes)
 
 `site_not_onboarded`, `action_not_available`, `action_exists`, `invalid_input`, `action_failed`, `outcome_unknown`,

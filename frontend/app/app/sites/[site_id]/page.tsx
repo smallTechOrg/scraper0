@@ -9,6 +9,7 @@ import {
   Alert,
   Badge,
   Button,
+  ButtonLink,
   Card,
   CardHeader,
   EmptyState,
@@ -177,11 +178,14 @@ function SiteView({ siteId }: { siteId: string }) {
           </span>
         }
         actions={
-          canAdmin && (
-            <Button variant="primary" onClick={() => setAddOpen(true)}>
-              Add action
-            </Button>
-          )
+          <div className="flex items-center gap-2">
+            <ButtonLink href={`/app/activity?site=${encodeURIComponent(s.site_id)}`}>Activity</ButtonLink>
+            {canAdmin && (
+              <Button variant="primary" onClick={() => setAddOpen(true)}>
+                Add action
+              </Button>
+            )}
+          </div>
         }
       />
 

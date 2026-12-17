@@ -51,6 +51,8 @@ class Principal:
     role: str            # admin | member | service (API key) | none
     via: str             # session | api_key
     zer0_role: str | None = None   # the session's scraper0 role in Zer0 (viewer | editor | admin)
+    api_key_name: str | None = None      # via api_key: the key's label and its shown prefix ("s0_ab12…"), never the secret
+    api_key_prefix: str | None = None
 
     @property
     def is_platform_admin(self) -> bool:
@@ -75,10 +77,11 @@ def resolve(request: Request, *, need_tenant: bool = True) -> Principal:
     key = request.headers.get("x-api-key")
     if key:
         with session_scope() as s:
-            t = auth_svc.api_key_tenant(s, key)
-            if t is None:
+            found = auth_svc.api_key_lookup(s, key)
+            if found is None:
                 raise APIError(401, "invalid_api_key", "invalid or revoked API key")
-            p = Principal(None, _tref(t), "service", "api_key")
+            t, k = found
+            p = Principal(None, _tref(t), "service", "api_key", api_key_name=k.name, api_key_prefix=k.prefix)
     else:
         raw = request.cookies.get(SESSION_COOKIE)
         with session_scope() as s:

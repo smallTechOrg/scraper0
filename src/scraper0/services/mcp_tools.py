@@ -295,6 +295,44 @@ def list_items(s, scope: Scope, args: dict) -> dict:
     return _page(rows, total, "items", dates=dates)
 
 
+def activity(s, scope: Scope, args: dict) -> dict:
+    """What scraper0 did on each site, by version. Platform-wide like the dashboard's Activity page (every tenant's
+    runs, the same numbers for everyone); only counts and labels, never a job input."""
+    from scraper0.services import activity as activity_svc
+    days = args.get("days", 30)
+    if isinstance(days, bool) or not isinstance(days, int) or not 0 <= days <= activity_svc.MAX_DAYS:
+        raise ToolError(f"days must be an integer from 0 (all history) to {activity_svc.MAX_DAYS}")
+    site_id = _str(args, "site_id")
+    data = activity_svc.build(site_id=site_id, days=days or None)
+    rows = []
+    for site in data["sites"]:
+        for act in site["actions"]:
+            for v in act["versions"]:
+                r = v["refresh"]
+                if not (r["runs"] or any(o["runs"] for o in v["other"].values())):
+                    continue
+                rows.append({
+                    "site_id": site["site_id"], "action": act["action"], "version": v["version"],
+                    "implementation": v["label"], "status": v["status"], "locked": v["version"] == act["locked_version"],
+                    "runs": r["runs"], "succeeded": r["succeeded"], "failed": r["failed"],
+                    "events_created": r["events_created"], "events_updated": r["events_updated"],
+                    "events_unchanged": r["events_unchanged"], "avg_events_read": r["avg_events_read"],
+                    "first_run": r["first_run"], "last_run": r["last_run"], "last_error": _clip(r["last_error"]),
+                    "other_runs": {k: o["runs"] for k, o in v["other"].items() if o["runs"]},
+                    "started_by": [{"by": t["by"], "via": t["via"], "key": t["key"], "runs": t["runs"]}
+                                   for t in v["triggers"][:5]]})
+    totals: dict[str, int] = {}
+    for site in data["sites"]:
+        for impl, n in site["events_created_by_implementation"].items():
+            totals[impl] = totals.get(impl, 0) + n
+    shown = rows[:MAX_LIMIT * 4]
+    return _page(shown, len(rows), "versions", window_days=data["window_days"], since=data["since"],
+                 events_created_by_implementation=totals, truncated_jobs=data["truncated"],
+                 url=_url("/app/activity", site=site_id),
+                 note="events_created = new in scraper0's shared store (not what a downstream app imported). "
+                      "started_by is recorded only for runs after it shipped.")
+
+
 # ---------------------------------------------------------------------- registry
 
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT,
@@ -344,5 +382,13 @@ TOOLS: list[Tool] = [
                  dates={"type": "string", "enum": list(_ITEM_DATES), "default": "first_seen"},
                  **{"from": _FROM, "to": _TO}, limit=_LIMIT),
          list_items),
+    Tool("activity",
+         "What scraper0 did on each site by version: runs, successes and failures, events created / updated / "
+         "unchanged, and how many events each kind of implementation (hard-coded, recipe, action plan) created; plus "
+         "what started the runs (API key, dashboard, scheduler). Platform-wide, the same for everyone.",
+         _schema(site_id={"type": "string", "description": "Only this site, e.g. mybharat-gov-in."},
+                 days={"type": "integer", "minimum": 0, "maximum": 730, "default": 30,
+                       "description": "Look back this many days (0 = all history)."}),
+         activity),
 ]
 BY_NAME = {t.name: t for t in TOOLS}
