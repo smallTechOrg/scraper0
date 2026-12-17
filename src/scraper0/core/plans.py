@@ -96,6 +96,9 @@ def validate(plan: dict) -> dict:
     steps = plan.get("steps")
     if not isinstance(steps, list) or not steps:
         raise PlanError("a plan needs at least one step")
+    d = plan.get("defaults")
+    if d is not None and (not isinstance(d, dict) or not all(isinstance(k, str) and isinstance(v, str) and v for k, v in d.items())):
+        raise PlanError("defaults must be an object of field name to a non-empty text value")
     ids: list[str] = []
     gotos: list[tuple[str, str]] = []
     for i, st in enumerate(steps):
@@ -706,7 +709,12 @@ class Runner:
             raise failed
         self.stats.items = len(records)
         from scraper0.core.json_extract import drop_placeholder_images
-        return drop_placeholder_images(self._entities(plan, spec, records, tables, seed), plan.get("placeholders"))
+        items = drop_placeholder_images(self._entities(plan, spec, records, tables, seed), plan.get("placeholders"))
+        for name, value in (plan.get("defaults") or {}).items():      # after the stand-ins went: an item with none gets this
+            for item in items:
+                if item.get(name) in (None, ""):
+                    item[name] = value
+        return items
 
     def _run_steps(self, plan: dict, ctx: dict) -> tuple[list[Record], dict]:
         steps = plan["steps"]

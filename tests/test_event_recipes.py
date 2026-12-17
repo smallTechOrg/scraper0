@@ -297,7 +297,7 @@ def test_ivolunteer_recipe_reads_a_listing_like_the_site_sends_it():
                 "OrganizationName": "Fazlani Trust", "ImageURL": "https://cdn0.handsonconnect.org/x.jpg", "Description": "Bring gloves.",
                 "LatitudeLongitude": "19.0760,72.8777", "LocationType": "Address", "OccurrenceUrl": "/opportunity/a0C1", **kw}
     body = {"listingOpportunities": json.dumps([opp(), opp(Title="Remote mentoring", Location="Virtual (Virtual)", LocationType="Virtual",
-                                                         OccurrenceUrl="/opportunity/a0C2")]),
+                                                         ImageURL="", OccurrenceUrl="/opportunity/a0C2")]),
             "totalOccurrences": 2, "occurrencesMore": 0}
     real, virtual = _run_recipe("ivolunteer-in", "application/json", json.dumps(body))
     assert real["name"] == "Beach clean" and real["link"] == "https://www.ivolunteer.in/opportunity/a0C1"
@@ -306,6 +306,9 @@ def test_ivolunteer_recipe_reads_a_listing_like_the_site_sends_it():
     for it in (real, virtual):                       # the combined "lat,lon" string must not become two wrong numbers
         assert it.get("latitude") is None and it.get("longitude") is None
     assert virtual["is_online"] is True              # LocationType "Virtual" is online
+    logo = "https://cdn0.handsonconnect.org/00006c/images/__thumbs/Square%20logo_green.png/Square%20logo_green__300x300.png"
+    assert real["image"] == "https://cdn0.handsonconnect.org/x.jpg"       # an image of its own is kept ...
+    assert virtual["image"] == logo                                        # ... none gets the site's logo, as the connector gave it
 
 
 def test_a_boolean_field_reads_virtual_and_online_as_true():
@@ -328,3 +331,90 @@ def test_the_shipped_recipes_are_seeded_inside_the_instance_lock(app, monkeypatc
     bootstrap.seed()
     assert events == [("enter", bootstrap.SHIPPED_RECIPES_LOCK), ("seeding", None), ("exit", bootstrap.SHIPPED_RECIPES_LOCK)]
     assert bootstrap.SHIPPED_RECIPES_LOCK != 735001                              # not migrate()'s lock
+
+
+# ------------------------------------------------------------------ migration 0007: the logo default reaches an action that already converted
+
+LOGO = ("https://cdn0.handsonconnect.org/00006c/images/__thumbs/Square%20logo_green.png/Square%20logo_green__300x300.png")
+
+
+def _migrate_0007(tmp_path, setup):
+    """Build the schema at 0006, run `setup(session)`, upgrade to head, return (engine, rows of action_versions)."""
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from scraper0.config import REPO_ROOT
+    from scraper0.db.models import Base
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    eng = create_engine(f"sqlite:///{tmp_path}/m.db")
+    Base.metadata.create_all(eng)
+    cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(REPO_ROOT / "migrations"))
+    cfg.attributes["connection_engine"] = eng
+    command.stamp(cfg, "0006")
+    with Session(eng) as s:
+        s.add(Site(site_id="ivolunteer-in", base_url="https://www.ivolunteer.in", name="ivolunteer.in"))
+        s.add(Site(site_id="other-org", base_url="https://other.org", name="other.org"))
+        s.flush()
+        setup(s)
+        s.commit()
+    command.upgrade(cfg, "head")
+    return cfg, eng
+
+
+def _learned_action(s, site_id="ivolunteer-in", locked_by="system", implementation="learned", status="locked", plan_extra=None):
+    a = SiteAction(site_id=site_id, name="fetch_events", kind="read", mode="list", entity="event", implementation=implementation,
+                   seed_urls=[], status=status, locked_version=2, consecutive_failures=7, last_error="boom",
+                   last_item_count=20, last_scraped_at=now())
+    s.add(a)
+    s.flush()
+    plan = {"plan_version": 1, "steps": [], "mapping": {"name": "Title"}, **(plan_extra or {})}
+    s.add(ActionVersion(action_id=a.id, version=1, status="retired", implementation_snapshot={"implementation": "code"}))
+    s.add(ActionVersion(action_id=a.id, version=2, status="locked", locked_by=locked_by,
+                        implementation_snapshot={"implementation": "learned", "plans": [{"seed": "https://x/", "plan": plan}]}))
+    return a
+
+
+def _versions(eng, site_id="ivolunteer-in"):
+    from sqlalchemy import text
+    with eng.begin() as c:
+        rows = c.execute(text("SELECT v.version, v.status, v.locked_by, v.implementation_snapshot FROM action_versions v "
+                              "JOIN site_actions a ON a.id = v.action_id WHERE a.site_id = :s ORDER BY v.version"), {"s": site_id}).all()
+        act = c.execute(text("SELECT locked_version, status, consecutive_failures, last_error, last_item_count, last_scraped_at "
+                             "FROM site_actions WHERE site_id = :s"), {"s": site_id}).first()
+    return [(r.version, r.status, r.locked_by, json.loads(r.implementation_snapshot) if isinstance(r.implementation_snapshot, str)
+             else r.implementation_snapshot) for r in rows], act
+
+
+def test_migration_0007_adds_the_default_image_as_the_next_locked_version(tmp_path):
+    cfg, eng = _migrate_0007(tmp_path, lambda s: _learned_action(s))
+    versions, act = _versions(eng)
+    assert [(v, st) for v, st, _, _ in versions] == [(1, "retired"), (2, "retired"), (3, "locked")]
+    new = versions[2][3]["plans"][0]["plan"]
+    assert new["defaults"] == {"image": LOGO} and new["mapping"] == {"name": "Title"}      # the rest is a copy
+    assert versions[2][2] == "system"
+    assert (act.locked_version, act.status, act.consecutive_failures, act.last_error) == (3, "locked", 0, None)
+    assert act.last_item_count is None and act.last_scraped_at is None                       # the next read refreshes
+    from alembic import command
+    command.stamp(cfg, "0006")                                                              # run it again: nothing more to add
+    command.upgrade(cfg, "head")
+    assert [(v, st) for v, st, _, _ in _versions(eng)[0]] == [(1, "retired"), (2, "retired"), (3, "locked")]
+
+
+def test_migration_0007_leaves_alone_what_it_should(tmp_path):
+    def setup(s):
+        _learned_action(s, locked_by="admin@smalltech.in")                      # a person locked this version: theirs
+        _learned_action(s, site_id="other-org")                                 # another site
+    _, eng = _migrate_0007(tmp_path, setup)
+    assert [(v, st) for v, st, _, _ in _versions(eng)[0]] == [(1, "retired"), (2, "locked")]
+    other, _ = _versions(eng, "other-org")
+    assert [(v, st) for v, st, _, _ in other] == [(1, "retired"), (2, "locked")]
+    assert "defaults" not in other[1][3]["plans"][0]["plan"]
+    _, eng2 = _migrate_0007(tmp_path / "again", lambda s: _learned_action(s, plan_extra={"defaults": {"image": "https://x/own.png"}}))
+    assert [(v, st) for v, st, _, _ in _versions(eng2)[0]] == [(1, "retired"), (2, "locked")]   # already has a default
+    _, eng3 = _migrate_0007(tmp_path / "code", lambda s: _learned_action(s, implementation="code"))
+    assert [(v, st) for v, st, _, _ in _versions(eng3)[0]] == [(1, "retired"), (2, "locked")]   # not converted yet: seeding does it
+    _, eng4 = _migrate_0007(tmp_path / "none", lambda s: None)                                  # no such action: no error
+    assert _versions(eng4)[1] is None

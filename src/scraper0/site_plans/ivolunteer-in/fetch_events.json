@@ -201,6 +201,9 @@
     "plans": [
       {
         "plan": {
+          "defaults": {
+            "image": "https://cdn0.handsonconnect.org/00006c/images/__thumbs/Square%20logo_green.png/Square%20logo_green__300x300.png"
+          },
           "entity": "event",
           "entry": {
             "direct": "https://www.ivolunteer.in/search",
