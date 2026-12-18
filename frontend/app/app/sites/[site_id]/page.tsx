@@ -179,7 +179,7 @@ function SiteView({ siteId }: { siteId: string }) {
         }
         actions={
           <div className="flex items-center gap-2">
-            <ButtonLink href={`/app/activity?site=${encodeURIComponent(s.site_id)}`}>Activity</ButtonLink>
+            <ButtonLink href={`/app/monitoring?site=${encodeURIComponent(s.site_id)}`}>Monitoring</ButtonLink>
             {canAdmin && (
               <Button variant="primary" onClick={() => setAddOpen(true)}>
                 Add action

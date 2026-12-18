@@ -129,9 +129,9 @@ def test_initialize_list_and_protocol(client):
     assert res["protocolVersion"] == "2025-03-26" and res["serverInfo"]["name"] == "scraper0"
     assert res["capabilities"] == {"tools": {}}
     tools = rpc(client, "tools/list").json()["result"]["tools"]
-    assert {t["name"] for t in tools} == {"list_sites", "list_actions", "list_jobs", "list_items", "activity"}
+    assert {t["name"] for t in tools} == {"list_sites", "list_actions", "list_jobs", "list_items", "monitoring"}
     assert all(t["annotations"] == {"readOnlyHint": True} for t in tools)
-    assert all(t["inputSchema"]["properties"]["limit"]["maximum"] == 50 for t in tools if t["name"] != "activity")
+    assert all(t["inputSchema"]["properties"]["limit"]["maximum"] == 50 for t in tools if t["name"] != "monitoring")
     r = client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}, headers=AUTH)
     assert r.status_code == 202
     assert rpc(client, "nope").json()["error"]["code"] == -32601
@@ -272,7 +272,7 @@ def test_health_503_when_db_down(client, monkeypatch):
     assert r.status_code == 503 and r.json()["status"] == "error"
 
 
-def test_activity_tool_is_platform_wide_and_never_shows_inputs(client, data):
+def test_monitoring_tool_is_platform_wide_and_never_shows_inputs(client, data):
     from scraper0.db.models import ActionVersion
     with session_scope() as s:
         a = s.query(SiteAction).filter_by(site_id="karmana-in").one()
@@ -282,12 +282,12 @@ def test_activity_tool_is_platform_wide_and_never_shows_inputs(client, data):
                          "trigger": {"by": "read", "via": "api_key", "key": "ci-key", "key_prefix": "s0_ab"}},
                   result={"version": 2, "count": 3, "stored": {"created": 2, "updated": 1, "unchanged": 0}},
                   created_at=datetime.now(timezone.utc)))
-    res = ok(call(client, "activity", {"days": 30}, identity()))              # vi is only in acme: still sees other's run
+    res = ok(call(client, "monitoring", {"days": 30}, identity()))              # vi is only in acme: still sees other's run
     row = next(r for r in res["versions"] if r["version"] == 2)
     assert row["implementation"] == "recipe" and row["events_created"] == 2 and row["runs"] == 1
     assert row["started_by"] == [{"by": "read", "via": "api_key", "key": "ci-key", "runs": 1}]
-    assert res["events_created_by_implementation"]["recipe"] == 2 and res["url"].startswith(APP_URL + "/app/activity")
+    assert res["events_created_by_implementation"]["recipe"] == 2 and res["url"].startswith(APP_URL + "/app/monitoring")
     assert "s0_ab" not in str(res) and "9999999999" not in str(res)
-    only = ok(call(client, "activity", {"site_id": "smartoneblr-com", "days": 0}, identity()))
+    only = ok(call(client, "monitoring", {"site_id": "smartoneblr-com", "days": 0}, identity()))
     assert only["total"] == 1 and only["versions"][0]["other_runs"] == {"write": 1}      # the write job: counted, no input
-    assert "days must be" in err(call(client, "activity", {"days": 9999}, identity()))
+    assert "days must be" in err(call(client, "monitoring", {"days": 9999}, identity()))

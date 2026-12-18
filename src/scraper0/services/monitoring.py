@@ -1,4 +1,4 @@
-"""Activity: what scraper0 did on each site, by version: how many runs, how many events each version created, what
+"""Monitoring: what scraper0 did on each site, by version: how many runs, how many events each version created, what
 started the runs. Computed at query time from the jobs and the versions, so the history that is already there counts.
 
 A refresh job's input carries the version it ran (also when it failed) and its result the numbers: `count` (events read)
@@ -10,7 +10,7 @@ Everyone who is signed in sees the same platform-wide numbers (runs of every ten
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from sqlalchemy import select
 
@@ -61,24 +61,34 @@ def _empty_bucket() -> dict:
             "triggers": Counter()}
 
 
-def build(site_id: str | None = None, days: int | None = 30) -> dict:
-    """The dashboard data. `days` None = all history; `site_id` None = every site."""
+def build(site_ids: list[str] | None = None, days: int | None = 30, start: date | None = None,
+          end: date | None = None) -> dict:
+    """The dashboard data. `site_ids` None/empty = every site. The window is `start`..`end` (IST calendar days, both
+    included, either may be open) when either is given, else the last `days` (None = all history)."""
     from scraper0.db.session import session_scope
-    since = now() - timedelta(days=days) if days else None
+    site_ids = [x for x in (site_ids or []) if x] or None
+    until = None
+    if start is not None or end is not None:
+        since = datetime.combine(start, time.min, tzinfo=IST).astimezone(timezone.utc) if start else None
+        until = datetime.combine(end + timedelta(days=1), time.min, tzinfo=IST).astimezone(timezone.utc) if end else None
+        days = None
+    else:
+        since = now() - timedelta(days=days) if days else None
     with session_scope() as s:
         q = select(Job).where(Job.kind.in_(KINDS))
         if since is not None:
             q = q.where(Job.created_at >= since)
-        if site_id:
-            q = q.where(Job.input["site_id"].as_string() == site_id)
+        if until is not None:
+            q = q.where(Job.created_at < until)
+        if site_ids:
+            q = q.where(Job.input["site_id"].as_string().in_(site_ids))
         jobs = list(s.scalars(q.order_by(Job.created_at.desc()).limit(MAX_JOBS + 1)))
         truncated = len(jobs) > MAX_JOBS
         jobs = list(reversed(jobs[:MAX_JOBS]))
         tenants = {t.id: t.slug for t in s.scalars(select(Tenant))}
-        sites = {x.site_id: x for x in s.scalars(select(Site).where(Site.site_id == site_id) if site_id else select(Site))}
-        rows = s.execute(select(SiteAction, ActionVersion).join(ActionVersion, ActionVersion.action_id == SiteAction.id)
-                         .where(SiteAction.site_id == site_id) if site_id else
-                         select(SiteAction, ActionVersion).join(ActionVersion, ActionVersion.action_id == SiteAction.id)).all()
+        sites = {x.site_id: x for x in s.scalars(select(Site).where(Site.site_id.in_(site_ids)) if site_ids else select(Site))}
+        rq = select(SiteAction, ActionVersion).join(ActionVersion, ActionVersion.action_id == SiteAction.id)
+        rows = s.execute(rq.where(SiteAction.site_id.in_(site_ids)) if site_ids else rq).all()
         actions: dict[tuple, dict] = {}
         versions: dict[tuple, dict] = {}
         for a, v in rows:
@@ -180,5 +190,7 @@ def build(site_id: str | None = None, days: int | None = 30) -> dict:
 
     series = [{"site_id": k[0], "action": k[1], "version": k[2], "date": k[3], **v}
               for k, v in sorted(daily.items(), key=lambda kv: (kv[0][3], kv[0][0], kv[0][1], kv[0][2] or -1))]
-    return {"window_days": days, "site_id": site_id, "since": _iso(since), "generated_at": _iso(now()),
+    return {"window_days": days, "site_ids": site_ids or [], "since": _iso(since), "until": _iso(until),
+            "from": start.isoformat() if start else None, "to": end.isoformat() if end else None,
+            "generated_at": _iso(now()),
             "truncated": truncated, "sites": list(out_sites.values()), "daily": series}

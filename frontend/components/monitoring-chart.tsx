@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import type { ActivityDay } from "@/lib/api";
+import type { MonitoringDay } from "@/lib/api";
 
 /** Colour per kind of implementation. Always paired with a text legend and the hover read-out. */
 export const IMPLEMENTATION_COLOR: Record<string, string> = {
@@ -18,7 +18,7 @@ export interface DayBar {
 }
 
 /** One bar per IST day with events created, split by implementation. Days with no run are filled in. */
-export function bucketDays(days: ActivityDay[], labelOf: (d: ActivityDay) => string, from: string, to: string): DayBar[] {
+export function bucketDays(days: MonitoringDay[], labelOf: (d: MonitoringDay) => string, from: string, to: string): DayBar[] {
   const map = new Map<string, DayBar>();
   for (const d of days) {
     const bar = map.get(d.date) ?? { date: d.date, parts: {}, total: 0 };

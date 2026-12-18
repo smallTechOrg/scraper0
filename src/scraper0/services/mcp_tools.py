@@ -295,15 +295,29 @@ def list_items(s, scope: Scope, args: dict) -> dict:
     return _page(rows, total, "items", dates=dates)
 
 
-def activity(s, scope: Scope, args: dict) -> dict:
-    """What scraper0 did on each site, by version. Platform-wide like the dashboard's Activity page (every tenant's
+def _day(args: dict, key: str) -> date | None:
+    value = _str(args, key, 10)
+    if value is None:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise ToolError(f"{key} must be a date like 2026-12-01 (IST day, included)") from None
+
+
+def monitoring(s, scope: Scope, args: dict) -> dict:
+    """What scraper0 did on each site, by version. Platform-wide like the dashboard's Monitoring page (every tenant's
     runs, the same numbers for everyone); only counts and labels, never a job input."""
-    from scraper0.services import activity as activity_svc
+    from scraper0.services import monitoring as monitoring_svc
     days = args.get("days", 30)
-    if isinstance(days, bool) or not isinstance(days, int) or not 0 <= days <= activity_svc.MAX_DAYS:
-        raise ToolError(f"days must be an integer from 0 (all history) to {activity_svc.MAX_DAYS}")
-    site_id = _str(args, "site_id")
-    data = activity_svc.build(site_id=site_id, days=days or None)
+    if isinstance(days, bool) or not isinstance(days, int) or not 0 <= days <= monitoring_svc.MAX_DAYS:
+        raise ToolError(f"days must be an integer from 0 (all history) to {monitoring_svc.MAX_DAYS}")
+    site_id = _str(args, "site_id", 400)                       # one site, or several separated by commas
+    ids = [x.strip() for x in (site_id or "").split(",") if x.strip()]
+    start, end = _day(args, "from"), _day(args, "to")
+    if start and end and start > end:
+        raise ToolError("from must not be after to")
+    data = monitoring_svc.build(site_ids=ids, days=days or None, start=start, end=end)
     rows = []
     for site in data["sites"]:
         for act in site["actions"]:
@@ -326,9 +340,9 @@ def activity(s, scope: Scope, args: dict) -> dict:
         for impl, n in site["events_created_by_implementation"].items():
             totals[impl] = totals.get(impl, 0) + n
     shown = rows[:MAX_LIMIT * 4]
-    return _page(shown, len(rows), "versions", window_days=data["window_days"], since=data["since"],
+    return _page(shown, len(rows), "versions", window_days=data["window_days"], since=data["since"], until=data["until"],
                  events_created_by_implementation=totals, truncated_jobs=data["truncated"],
-                 url=_url("/app/activity", site=site_id),
+                 url=_url("/app/monitoring", site=",".join(ids), **{"from": data["from"], "to": data["to"]}),
                  note="events_created = new in scraper0's shared store (not what a downstream app imported). "
                       "started_by is recorded only for runs after it shipped.")
 
@@ -382,13 +396,16 @@ TOOLS: list[Tool] = [
                  dates={"type": "string", "enum": list(_ITEM_DATES), "default": "first_seen"},
                  **{"from": _FROM, "to": _TO}, limit=_LIMIT),
          list_items),
-    Tool("activity",
+    Tool("monitoring",
          "What scraper0 did on each site by version: runs, successes and failures, events created / updated / "
          "unchanged, and how many events each kind of implementation (hard-coded, recipe, action plan) created; plus "
          "what started the runs (API key, dashboard, scheduler). Platform-wide, the same for everyone.",
-         _schema(site_id={"type": "string", "description": "Only this site, e.g. mybharat-gov-in."},
+         _schema(site_id={"type": "string", "description": "Only this site, e.g. mybharat-gov-in; several separated "
+                                                          "by commas. Omit for every site."},
                  days={"type": "integer", "minimum": 0, "maximum": 730, "default": 30,
-                       "description": "Look back this many days (0 = all history)."}),
-         activity),
+                       "description": "Look back this many days (0 = all history). Ignored when from or to is given."},
+                 **{"from": {"type": "string", "description": "First day (YYYY-MM-DD, IST), included."},
+                    "to": {"type": "string", "description": "Last day (YYYY-MM-DD, IST), included."}}),
+         monitoring),
 ]
 BY_NAME = {t.name: t for t in TOOLS}
