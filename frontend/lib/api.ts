@@ -363,6 +363,92 @@ export interface ActionSummary {
   status: ActionStatus;
 }
 
+// ---------------------------------------------------------------------------
+// Monitoring (GET /v2/monitoring): what ran on each site, by version. Platform-wide.
+// ---------------------------------------------------------------------------
+
+export interface MonitoringTrigger {
+  /** What was asked: read, refresh_now, learn, repair, lookup, write, schedule. null = before this was recorded. */
+  by: string | null;
+  /** Through what: api_key, dashboard, scheduler. */
+  via: string | null;
+  key: string | null;
+  key_prefix: string | null;
+  tenant: string;
+  runs: number;
+}
+
+export interface MonitoringVersion {
+  version: number | null;
+  implementation: string | null;
+  /** hard-coded | recipe | action plan | removed */
+  label: string;
+  status: string;
+  locked_by: string | null;
+  locked_at: ISODate | null;
+  refresh: {
+    runs: number;
+    succeeded: number;
+    failed: number;
+    cancelled: number;
+    in_progress: number;
+    events_created: number;
+    events_updated: number;
+    events_unchanged: number;
+    avg_events_read: number | null;
+    last_events_read: number | null;
+    avg_seconds: number | null;
+    first_run: ISODate | null;
+    last_run: ISODate | null;
+    last_error: string | null;
+    last_error_at: ISODate | null;
+  };
+  other: Record<"learn" | "lookup" | "write", { runs: number; failed: number }>;
+  triggers: MonitoringTrigger[];
+}
+
+export interface MonitoringAction {
+  action: string;
+  kind: string | null;
+  mode: string | null;
+  status: string;
+  locked_version: number | null;
+  versions: MonitoringVersion[];
+}
+
+export interface MonitoringSite {
+  site_id: string;
+  name: string;
+  base_url: string | null;
+  events_created_by_implementation: Record<string, number>;
+  actions: MonitoringAction[];
+}
+
+export interface MonitoringDay {
+  site_id: string;
+  action: string;
+  version: number | null;
+  /** IST calendar day, YYYY-MM-DD. */
+  date: string;
+  created: number;
+  runs: number;
+  failed: number;
+}
+
+export interface Monitoring {
+  window_days: number | null;
+  site_ids: string[];
+  since: ISODate | null;
+  until: ISODate | null;
+  /** The custom range, as YYYY-MM-DD IST days; null when the window is "last N days". */
+  from: string | null;
+  to: string | null;
+  generated_at: ISODate;
+  truncated: boolean;
+  sites: MonitoringSite[];
+  daily: MonitoringDay[];
+}
+
 export interface SiteSummary {
   site_id: string;
   base_url: string;
@@ -795,6 +881,23 @@ export const api = {
 // v2 responses keep their codes; messages are made friendly (see V2_MESSAGES).
 const v2 = <T>(path: string, opts?: RequestOptions) => data<T>(path, opts).catch(friendlyV2);
 const actionPath = (siteId: string, name: string) => `/v2/sites/${enc(siteId)}/actions/${enc(name)}`;
+
+export const monitoringApi = {
+  /**
+   * Several sites (none = all) and either the last `days` (0 = all history) or a `from`..`to` range of IST days.
+   * Platform-wide: every signed-in person sees the same numbers.
+   */
+  get: (query: { sites: string[]; days: number; from?: string; to?: string }) =>
+    v2<Monitoring>("/v2/monitoring", {
+      query: {
+        site_id: query.sites.length ? query.sites.join(",") : undefined,
+        days: query.days,
+        from: query.from || undefined,
+        to: query.to || undefined,
+      },
+      noTenant: true,
+    }),
+};
 
 export const sitesApi = {
   list: (q?: string) => v2<SiteSummary[]>("/v2/sites", { query: { q } }),

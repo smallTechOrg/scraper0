@@ -24,7 +24,8 @@ def run_source(source_id: str, force: bool = False) -> str | None:
         src = s.get(Source, source_id)
         tenant_id, site_id, action, interval = src.tenant_id, src.site_id, src.action, src.interval_minutes
         src.next_run_at = now() + timedelta(minutes=max(interval, MIN_INTERVAL))
-    job_id = site_calls.refresh_now(tenant_id, site_id, action, force=force)
+        trigger = {"by": "schedule", "via": "scheduler", "source": src.name, "source_id": source_id}
+    job_id = site_calls.refresh_now(tenant_id, site_id, action, force=force, trigger=trigger)
     if job_id:
         with session_scope() as s:
             s.get(Source, source_id).last_job_id = job_id

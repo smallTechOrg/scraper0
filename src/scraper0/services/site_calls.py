@@ -135,7 +135,7 @@ def _parse_iso(v) -> datetime | None:
 
 
 def ensure_refresh(site_id: str, name: str, tenant_id: str, version: int, freshness_h: float,
-                   force: bool = False) -> str | None:
+                   force: bool = False, trigger: dict | None = None) -> str | None:
     """→ id of the refresh job to wait for (started now or already running), or None when the data is fresh.
     Fresh means scraped within freshness_h *and* no stored image link about to expire."""
     cutoff = now() - timedelta(hours=freshness_h)
@@ -162,8 +162,8 @@ def ensure_refresh(site_id: str, name: str, tenant_id: str, version: int, freshn
         claimed = s.execute(update(SiteAction).where(SiteAction.id == a.id, SiteAction.refresh_job_id.is_(None))
                             .values(refresh_job_id=jid)).rowcount
         if claimed:
-            runner.add_job(s, tenant_id, "site_refresh", {"site_id": site_id, "action": name, "version": version},
-                           job_id=jid)
+            runner.add_job(s, tenant_id, "site_refresh", {"site_id": site_id, "action": name, "version": version,
+                                                          **({"trigger": trigger} if trigger else {})}, job_id=jid)
             start = jid
         else:
             s.expire_all()
@@ -182,7 +182,7 @@ def ensure_refresh(site_id: str, name: str, tenant_id: str, version: int, freshn
     return start
 
 
-def refresh_now(tenant_id: str, site_id: str, name: str, force: bool = True) -> str | None:
+def refresh_now(tenant_id: str, site_id: str, name: str, force: bool = True, trigger: dict | None = None) -> str | None:
     """Refresh a locked list action now, ignoring freshness (dashboard "Refresh now", scheduled sources).
     Joins a refresh that is already running. `force=False` (schedules) keeps a broken action's hourly retry
     limit. → the job id, or None when nothing was started."""
@@ -191,7 +191,7 @@ def refresh_now(tenant_id: str, site_id: str, name: str, force: bool = True) -> 
         if a.mode != "list":
             raise SiteError(422, "invalid_input", f"{name} is a {a.mode} action; only list actions refresh")
         version = v.version
-    return ensure_refresh(site_id, name, tenant_id, version, 0, force=force)
+    return ensure_refresh(site_id, name, tenant_id, version, 0, force=force, trigger=trigger)
 
 
 def wait_job(job_id: str, timeout_s: float) -> str | None:
@@ -339,7 +339,7 @@ def _starts_on_or_after(d: dict, day: date) -> bool:
     return t.astimezone(IST).date() >= day
 
 
-def read_list(tenant_id: str, site_id: str, name: str, body: dict) -> dict:
+def read_list(tenant_id: str, site_id: str, name: str, body: dict, trigger: dict | None = None) -> dict:
     o = parse_options(body.get("options"))
     freshness = _num(body.get("freshness_hours"), "freshness_hours", DEFAULT_FRESHNESS_H, 0)
     timeout = _num(body.get("timeout_s"), "timeout_s", DEFAULT_READ_TIMEOUT_S, 0, MAX_READ_TIMEOUT_S)
@@ -349,7 +349,7 @@ def read_list(tenant_id: str, site_id: str, name: str, body: dict) -> dict:
             raise SiteError(422, "invalid_input", f"{name} is a {a.mode} action: "
                             + ("send input" if a.mode == "lookup" else f"POST …/{name}/write"))
         version = v.version
-    job_id = ensure_refresh(site_id, name, tenant_id, version, freshness)
+    job_id = ensure_refresh(site_id, name, tenant_id, version, freshness, trigger=trigger)
     complete = True
     if job_id:
         complete = wait_job(job_id, timeout) is not None
@@ -390,7 +390,7 @@ def _check_plan_input(plan: dict, inp: dict, auth: dict | None) -> None:
         raise SiteError(422, "invalid_input", str(e)) from None
 
 
-def read_lookup(tenant_id: str, site_id: str, name: str, body: dict) -> tuple[int, dict]:
+def read_lookup(tenant_id: str, site_id: str, name: str, body: dict, trigger: dict | None = None) -> tuple[int, dict]:
     timeout = _num(body.get("timeout_s"), "timeout_s", DEFAULT_READ_TIMEOUT_S, 0, MAX_READ_TIMEOUT_S)
     inp, auth = body.get("input"), body.get("auth")
     if not isinstance(inp, dict):
@@ -412,6 +412,8 @@ def read_lookup(tenant_id: str, site_id: str, name: str, body: dict) -> tuple[in
         kind = "connector"
     if auth:
         job["auth"] = auth
+    if trigger:
+        job["trigger"] = trigger
     job_id = runner.submit(tenant_id, kind, job)
     runner.dispatch(job_id)
     st = wait_job(job_id, timeout)
@@ -466,7 +468,8 @@ def _answer(rec: dict, replayed: bool) -> tuple[int, dict]:
     raise SiteError(422, "action_failed", rec["error"] or "the write failed")
 
 
-def write(tenant_id: str, site_id: str, name: str, body: dict, idem_key: str | None) -> tuple[int, dict]:
+def write(tenant_id: str, site_id: str, name: str, body: dict, idem_key: str | None,
+          trigger: dict | None = None) -> tuple[int, dict]:
     timeout = _num(body.get("timeout_s"), "timeout_s", DEFAULT_WRITE_TIMEOUT_S, 0, MAX_WRITE_TIMEOUT_S)
     inp, auth, force = body.get("input"), body.get("auth"), body.get("force", False)
     if not isinstance(inp, dict):
@@ -507,6 +510,8 @@ def write(tenant_id: str, site_id: str, name: str, body: dict, idem_key: str | N
                        "version": version, "data": inp, "write_record_id": rec.id, "idempotency_key": key}
                 if auth:
                     job["auth"] = auth
+                if trigger:
+                    job["trigger"] = trigger
                 j = runner.add_job(s, tenant_id, "site_write", job)
                 rec.status, rec.job_id, rec.submit_started, rec.output, rec.error, rec.updated_at = \
                     "running", j.id, False, None, None, now()

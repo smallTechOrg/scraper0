@@ -62,7 +62,8 @@ def create_api_key(s, tenant_id: str, name: str) -> tuple[ApiKey, str]:
     return k, raw
 
 
-def api_key_tenant(s, raw: str | None) -> Tenant | None:
+def api_key_lookup(s, raw: str | None) -> tuple[Tenant, ApiKey] | None:
+    """The tenant and the key row of a valid, unrevoked API key (None otherwise)."""
     if not raw or not raw.startswith(API_KEY_PREFIX):
         return None
     k = s.scalar(select(ApiKey).where(ApiKey.key_hash == sha256(raw)))
@@ -70,7 +71,12 @@ def api_key_tenant(s, raw: str | None) -> Tenant | None:
         return None
     if k.last_used_at is None or _aware(k.last_used_at) < now() - timedelta(minutes=5):
         k.last_used_at = now()      # throttled write
-    return s.get(Tenant, k.tenant_id)
+    return s.get(Tenant, k.tenant_id), k
+
+
+def api_key_tenant(s, raw: str | None) -> Tenant | None:
+    found = api_key_lookup(s, raw)
+    return found[0] if found else None
 
 
 # ------------------------------------------------------------------ members

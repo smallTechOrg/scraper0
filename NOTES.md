@@ -82,6 +82,15 @@ first sign-in. Migration `0005_drop_password_hash` dropped the unused `users.pas
 verified `X-Zer0-Identity` on every tool call, read tools only. Job inputs are never returned: they can hold encrypted
 portal logins and complaint payloads.
 
+## Monitoring dashboard
+
+`GET /v2/monitoring`, the Monitoring page and the MCP tool `monitoring` (services/monitoring.py): counted at request time from the
+jobs table, per site / action / version, platform-wide (every tenant's runs; same for everyone). A refresh job's input
+holds the `version` it ran, so failed runs count against the right version; its result holds `stored.created/updated/
+unchanged`. New jobs also carry `input.trigger` (`by`, `via`, API key label + prefix): routes pass
+`monitoring.trigger_from(principal, by)`, the scheduler passes `schedule`/`scheduler`. Runs from before it shipped have no
+trigger. A reader that joins a refresh already running records nothing (only the run's starter is known).
+
 ## AI: router0 only
 
 Every LLM call goes through router0 (`core/llm.py`). Groq, Anthropic and arbitrary OpenAI-compatible endpoints were
