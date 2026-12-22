@@ -193,3 +193,28 @@ The spec now states what the build and its audits decided; each is a numbered `A
 - **`cancelled` is decided by the server's flag.** A runner that reports `cancelled` on a job with no cancel flag
   gets status `failed` with `error_code = "cancelled"`.
 - `runner_online_window_s` minimums (A34) are guidance; `config.py` accepts any value from 1.
+
+## Local runner: Phase 2 specified (2026-12-22, SMA-187)
+
+Spec only; nothing of Phase 2 is built yet. Contract: `spec/local-runner.md` "Phase 2" (P2.1 to P2.13, A38 to A54);
+slices, gate and human test: `spec/roadmap.md` "Phase 2".
+
+- **Strip on the machine (the user's decision at the Phase 1 gate).** `core/redact.py` (stdlib only) removes tokens
+  by secret name, value shape (`ajax:…`, `AQE…`, JWT, Bearer), name-value pairs, hidden inputs and meta tags, and the
+  exact values of the profile's own session cookies. The agent applies it per job, again at the client's door, and
+  to every stderr line; the server re-checks failure reports and plan outputs. Plans return only their output;
+  render actions are refused on signed-in sites.
+- **Local plans** reuse `core/action_plans.py` with small additions (`{site.base_url}`, input `normalize`, goto
+  `encode`, session `sign_in`, extract `each`, `run_in_context`). URLs are built from `{site.base_url}` so the same
+  plan runs against LinkedIn and the test fixture `tests/fake_linkedin.py`. Nobody contacts LinkedIn during the
+  build; selectors may need adjusting at the human gate (an edited shipped plan becomes the next draft on restart).
+- **Needs login is reported, never fixed by the runner.** `agent login <site_id>` takes the sign-in page from
+  `GET /v1/runner/sites/{site_id}/sign-in` (locked local plans, else the shipped ones) and needs `agent run`
+  stopped (one process per Chrome profile). No fail-fast at submit on a stale `logged_out`.
+- **Pacing** is per person and site in a `runner_pacing` table, one conditional `UPDATE` (safe on SQLite and
+  Postgres); LinkedIn 20 s and 80 a day are limits admins can only tighten.
+- **Base URL bug** (`https://example.comhttps://example.com` became site `example.comhttps`): `parse_base_url` now
+  refuses pasted-together addresses, empty ports and hosts without a real TLD; the junk row stays in the local DB.
+- Also: removed members' runners are revoked; `runner_busy` only when a job is running; `scraper0.core` is lazy and
+  the URL/SSRF helpers live in `core/urls.py`, so the agent no longer loads the crawler, `curl_cffi` or `bs4` at
+  import; the WebSocket guard is kept (watch for LinkedIn security checks at the human gate).

@@ -21,7 +21,7 @@ what the project calls the **0token architecture**:
 | Phase | AI capability | Why |
 |---|---|---|
 | 1. Pair a runner and render a page | **No AI capability needed** | Pairing, polling, rendering and returning a page are deterministic transport. |
-| 2. LinkedIn reads and sign-in state | **No AI capability needed** | Plans are written by hand and run as data; logged-in detection is a plan condition. |
+| 2. LinkedIn reads and sign-in state | **No AI capability needed** | Plans are written by hand and run as data; logged-in detection is a plan condition; redaction is pattern rules plus the profile's own cookie values; pacing is a counter. |
 | 3. Posting to LinkedIn and X | **No AI capability needed** | A write must do exactly what was locked; evidence capture is a screenshot, not a judgement. |
 | 4. Learn from failures and repair | **Yes: plan repair** (composition below) | A broken selector or a changed flow is the one place where reading a page with judgement saves a person's time. |
 
@@ -43,8 +43,17 @@ Opportunities considered for Phases 1–3 and rejected, one line each (pattern n
   automatically; the outcome rules of `write_records` stand.
 - **AI classifies failures at run time:** no. The runner reports a fixed error code and the failed step id.
 
+- **AI decides what is a secret before a result leaves the machine (Guardrails, 18):** no. Redaction must be
+  deterministic, run offline on the person's machine and be testable token by token; a model there would also need
+  an AI client on the runner ([local-runner.md](local-runner.md) P2.1).
+- **AI extracts LinkedIn fields when a selector misses:** no. A missed field is `null` or `plan_failed` with the
+  step; fixing it is a new draft version (by hand now, by repair in Phase 4), never a model guessing on the run path.
+
 A test in Phase 1 asserts the rule: importing `scraper0.agent` does not import `scraper0.core.llm` or
-`scraper0.services.ai`, and a local job's result has no AI calls.
+`scraper0.services.ai`, and a local job's result has no AI calls. Phase 2 tightens it ([local-runner.md](local-runner.md)
+P2.8, P2.13): the agent's import set also excludes `scraper0.services`, `core.llm_extract`, `core.crawler`,
+`core.captcha`, `curl_cffi` and `bs4`; a plan with an AI step cannot be locked as local, is refused by the runner
+(`invalid_plan`) and by `complete` (`stats.ai_calls` must be 0).
 
 ## Phase 4 composition: repairing a local plan
 

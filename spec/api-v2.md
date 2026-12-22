@@ -183,17 +183,28 @@ POST /v2/sites/example-com/actions/render_page/read
   lookup action with `run_on: "local"` and a draft version 1, which is locked like any version. Its input is
   `{"url"}`, a page on that site; its output is the rendered page and the xhr/fetch calls it made (`RenderWire`).
   `Action.implementation` is then `"render"`. Learn, repair, refresh and schedules do not apply (422).
-- Local plan actions (LinkedIn reads), local writes and the per-site `run_on` setting are later phases
-  ([roadmap.md](roadmap.md)).
+- **Local plan actions** (Phase 2): a lookup action plan with `run_on: "local"` (LinkedIn's `read_profile`,
+  `read_company`, `search_people`, shipped as drafts on `linkedin-com`) is called like any lookup plus `run_as`; its
+  `output` is the plan's output, and `calls` is added only when the plan declares captured calls. It may answer 503
+  `runner_needs_login` (the person's runner is not signed in to the site) and 429 `runner_rate_limited` (pacing,
+  with `retry_after_s`, `limit` and a `Retry-After` header; no job).
+- **Settings** (Phase 2, tenant admin): `PATCH /v2/sites/{site_id}` `{"run_on"?, "pacing"?: {"min_interval_s",
+  "daily_cap"}}` → `Site`, and `PATCH /v2/sites/{site_id}/actions/{name}` `{"run_on"}` → `Action`. `Site` gains
+  `run_on`, `has_sign_in` and `pacing`; `SiteSummary` gains `run_on`. A render action is refused on a site that
+  has a sign-in. Rules: [local-runner.md](local-runner.md) P2.3 and P2.5.
+- **`base_url`** on `POST /v2/sites` is strict (Phase 2): two addresses pasted together, an empty port or a host
+  without a real top-level name are 422 `invalid_input` ([local-runner.md](local-runner.md) P2.9).
+- Local writes are Phase 3 ([roadmap.md](roadmap.md)).
 
 ## Errors (v2 codes)
 
 `site_not_onboarded`, `action_not_available`, `action_exists`, `invalid_input`, `action_failed`, `outcome_unknown`,
-`forbidden`, `unauthenticated`. Local actions add `runner_not_found` (404) and `runner_offline`, `runner_busy`,
-`runner_lost` (503). A local `action_failed` (422) carries a `reason`: a runner code (`url_blocked`,
-`off_site_redirect`, `render_failed`, `job_timeout`, `browser_unavailable`, `result_too_large`, `unsupported_job`,
-`invalid_result`, `cancelled`) with a `job_id`, or `invalid_render_options` with no job (the locked version's
-render options are invalid). The `reason` is the job's `error_code`, unchanged. Two a caller may want to tell
+`forbidden`, `unauthenticated`. Local actions add `runner_not_found` (404), `runner_offline`, `runner_busy`,
+`runner_lost`, `runner_needs_login` (503) and `runner_rate_limited` (429, no job). A local `action_failed` (422)
+carries a `reason`: a runner code (`url_blocked`, `off_site_redirect`, `render_failed`, `job_timeout`,
+`browser_unavailable`, `result_too_large`, `unsupported_job`, `invalid_result`, `cancelled`, and for plans
+`plan_failed`, `invalid_plan`) with a `job_id`, or one of `invalid_render_options`, `plan_not_local`,
+`signed_in_site` with no job (refused before queueing). The `reason` is the job's `error_code`, unchanged. Two a caller may want to tell
 apart: `url_blocked` (the runner refused the URL, or the page went to an address that is not public) and
 `off_site_redirect` (the page ended on another host or port than the one asked for; the message names both, and
 nothing of the page is returned). The table, and what each failure carries, is in

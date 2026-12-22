@@ -101,16 +101,22 @@ person's machine. Full contract: [local-runner.md](local-runner.md); phases: [ro
   between requests and no request holds a DB connection while it waits.
 - **Isolation.** A runner belongs to one tenant and one person; its token (`s0r_…`, stored hashed) can only claim
   jobs addressed to that person in that tenant.
-- **The session stays local.** Cookies and credentials live in the runner's Chrome profile and are never sent;
-  credential headers are dropped from captured calls on the runner. Captured bodies and page HTML are not filtered
-  yet: that is decided before signed-in sites (Phase 2 entry gate in [roadmap.md](roadmap.md)).
+- **The session stays local.** Cookies and credentials live in the runner's Chrome profile and are never sent.
+  From Phase 2 the runner strips login tokens and private session data from everything it sends and logs
+  (`core/redact.py`, applied on the machine), a local plan returns only its extract output, and render actions are
+  refused on signed-in sites ([local-runner.md](local-runner.md) P2.1).
+- **Pacing.** The server limits local jobs per person and site (LinkedIn: one per 20 s, 80 a day), with a
+  `runner_pacing` counter changed by one conditional `UPDATE` (`services/pacing.py`).
 - **No AI on the run path.** The agent has no AI client. Repair of a broken local plan uses AI on the server and
   ends in a draft an admin locks.
-- **Fail fast.** `runner_not_found`, `runner_offline`, `runner_busy`, `runner_lost` (later `runner_needs_login`)
-  come back as codes; nothing waits for a machine beyond a 20 s claim window, except scheduled refreshes (Phase 4).
-- **Code:** `services/runners.py` (registry, pairing, claim, deadlines), `api/routes_runner.py`
-  (`/v1/runners`, `/v1/runner/*`), `agent/` (the CLI agent), `core/render.py` `render_in_context` (one render
-  implementation for cloud and local).
+- **Fail fast.** `runner_not_found`, `runner_offline`, `runner_busy`, `runner_lost`, `runner_needs_login` and
+  `runner_rate_limited` come back as codes; nothing waits for a machine beyond a 20 s claim window, except scheduled
+  refreshes (Phase 4).
+- **Code:** `services/runners.py` (registry, pairing, claim, deadlines, sign-in state), `services/pacing.py`,
+  `api/routes_runner.py` (`/v1/runners`, `/v1/runner/*`), `agent/` (the CLI agent), `core/render.py`
+  `render_in_context` (one render implementation for cloud and local), `core/action_plans.py`
+  `ActionRunner.run_in_context` (one plan runner for cloud and local), `core/redact.py`, `core/urls.py` (the
+  same-site rule and the SSRF predicate, standard library only, shared by the server and the agent).
 
 ## Constraints and why
 

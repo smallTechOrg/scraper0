@@ -26,7 +26,10 @@ scraper0 is already built and is described by the other files in `spec/`.
 - [ ] No cookie, password or credential header from the runner's profile reaches scraper0 (tested on the wire format).
 - [ ] Existing `/v2` calls, without `run_as`, behave exactly as before (the existing suite stays green).
 - [ ] (Phase 2) A LinkedIn profile, company or search read returns structured output; a logged-out profile answers
-      `runner_needs_login` and shows in `/app/runners`.
+      `runner_needs_login` and shows in `/app/runners`; a second read within 20 s answers 429
+      `runner_rate_limited` with no job; no token value planted in the test site appears in anything the runner
+      sends or logs (tested), and a real LinkedIn job's stored result has no `ajax:`, `li_at`, `JSESSIONID` or
+      `csrf` text.
 - [ ] (Phase 3) A post to LinkedIn or X runs only from an admin-locked write version; a failure names the step and
       carries a screenshot; nothing is ever submitted twice for one idempotency key.
 - [ ] (Phase 4) A failed local action can be repaired into a new draft version, which an admin locks.
@@ -312,25 +315,26 @@ Do not test against LinkedIn or X in this phase. Labelled stubs, not bugs: the *
 **Goal.** sales0 reads a LinkedIn profile, a company page and a search result list through `/v2`, as a named
 person, from that person's signed-in Chrome profile; a logged-out profile is visible and reported, never guessed.
 
-**Entry gate (decide before any slice touches LinkedIn).**
-- **What captured calls may leave the machine.** In Phase 1 the runner filters headers only: request bodies, URLs,
-  response bodies and the page HTML are returned as the page produced them
-  ([local-runner.md](local-runner.md) A30). A signed-in LinkedIn page carries CSRF and session tokens and other
-  people's private data in exactly those places, which conflicts with the rule that cookies and credentials never
-  leave the machine. Decide and specify the redaction or allow-list first: for example, a plan action returns only
-  its `extract` output and no captured calls, and a render action is refused on a site that has a sign-in.
-- **Revoke a member's runners when they are removed from a tenant** (A31; touches `api/routes_tenant.py`).
-- **Whether the WebSocket guard can stay as it is.** The runner guards WebSockets with Playwright's
-  `route_web_socket`, which replaces `window.WebSocket` with Playwright's mock in job tabs and popups
-  ([local-runner.md](local-runner.md) "SSRF", A25). A site can detect that. Evaluate it against LinkedIn before
-  any plan runs there: keep it, or guard the handshake another way (for example at the CDP level).
-- Optional accuracy fix: tell `runner_busy` from "stopped a moment ago" with `runners.is_busy()` (A33).
+**Entry gate: decided.** Every item the Phase 1 gate left open is now settled in
+[local-runner.md](local-runner.md) "Phase 2":
+- **What leaves the machine:** strip on the machine (the user's decision, A30). The runner redacts tokens and
+  private session data from everything it sends and logs; a plan returns only its extract output and declared
+  calls; a render action is refused on a site with a sign-in (P2.1, A38 to A40). LinkedIn plans cannot run without
+  it: the only agent that can run a plan job is slice D's, whose client redacts every job call it sends (an older
+  agent fails plan jobs as `unsupported_job`, A53); the plans are seeded as drafts that nobody can call until they
+  are locked; and the gate's redaction tests (R, D, L, E) must pass before the human gate.
+- **Revoke a member's runners on removal:** built (slice A, A49).
+- **WebSocket guard:** kept, with the risk recorded and watched at the human gate (P2.12, A47).
+- **`runner_busy` accuracy:** fixed (slice A, A50).
+- **Bug from the Phase 1 gate:** "Set up a test action" accepted `https://example.comhttps://example.com`; the
+  onboarding path is made strict (P2.9, A48, slice B).
 
-**Capabilities (5).**
+**Capabilities (5), plus redaction and two fixes.**
 1. **Local action plans.** A lookup action plan (`core/action_plans.py`, unchanged schema where possible) with
    `run_on: local` is sent to the runner as `type: "plan"` and run there by the same generic plan runner against
-   the persistent profile, with zero AI. A plan with a `captcha` step cannot be local (422 at lock).
-2. **Per-site setting.** `sites.run_on` (the default for a site's actions) and `PATCH /v2/sites/{site_id}` /
+   the persistent profile, with zero AI. A plan with an AI or `captcha` step, `auth` fields or an `upload` step
+   cannot be local (422 at lock and at `PATCH`).
+2. **Per-site setting.** `sites.run_on` (the default for a site's new actions) and `PATCH /v2/sites/{site_id}` /
    `PATCH /v2/sites/{site_id}/actions/{name}` `{"run_on"}` (tenant admin), plus a `local` badge on the Sites pages.
 3. **Needs-login detection.** A `session` step whose `logged_in` check fails on the runner reports
    `runner_needs_login` (503) instead of logging in; `runners.sessions[site_id] = {"state", "checked_at"}`;
@@ -338,25 +342,294 @@ person, from that person's signed-in Chrome profile; a logged-out profile is vis
    site's sign-in page in the profile window and waits until the check passes.
 4. **Shipped LinkedIn read plans**, seeded as drafts like SmartOne BLR's (`site_plans/linkedin-com/`):
    `read_profile`, `read_company`, `search_people`, each with an input schema, an output schema and `expect` steps.
-5. **Pacing per account.** A per-site minimum interval between jobs on one runner and a daily cap, enforced on the
-   server at submit (`runner_rate_limited`, 429) so that a caller cannot burn a person's account.
+5. **Pacing per account.** A per-site minimum interval between jobs of one person and a daily cap (LinkedIn: 20 s
+   and 80 a day, which admins can only tighten), enforced on the server at submit (`runner_rate_limited`, 429, no
+   job) so that a caller cannot burn a person's account.
 
-**Slices (outline).** plan-transport (server: payload, result, lock rules) · agent plan runner (agent: run
-`action_plans` in the persistent context, needs-login, `agent login`) · site setting + pacing (server + migration
-`0006`) · LinkedIn plans + fixtures (data + a fake LinkedIn-like site in `tests/`) · UI (sign-in badges, `local`
-badge, pacing display).
+Also in this phase: **redaction** on the machine (P2.1), **base URL strictness** (P2.9), **revoke on member
+removal** and **accurate `runner_busy`** (P2.7), and a **lazy `scraper0.core`** so the agent's import set is what it
+runs (P2.8). The contract for all of it is [local-runner.md](local-runner.md) "Phase 2" (P2.1 to P2.13; A38 to A54).
 
-**Gate.** The Phase 1 gate, plus `uv run pytest -q -m browser tests/test_local_plans_browser.py` (the three plans
-against the fake site in real Chromium), plus a human-run check against the real site with the tester's own
-account: one profile, one company, one search, and one deliberate logged-out run.
+**Slices.** R, C, A, B, D, L and U start together: each builds against the interfaces written in
+[local-runner.md](local-runner.md) (and below for A), so none waits for another to land before writing code. What
+does wait is running some tests: B's tests need A, C and R landed; D's need R and C; L's browser tests need C and D
+(and A and B for the journey through the app). E starts when all of R, C, A, B, D and L have landed.
 
-**How the user tests it.** Lock the three LinkedIn drafts; run `scraper0 agent login linkedin-com` and sign in;
-call each read from the dashboard and by curl; sign out in the profile window and see `runner_needs_login` and the
-badge.
+| Slice | Owns (only these files) | Depends on |
+|---|---|---|
+| **R. redaction + core hygiene** | `src/scraper0/core/redact.py` (new), `src/scraper0/core/urls.py` (new), `src/scraper0/core/__init__.py`, `src/scraper0/core/fetch.py`, `src/scraper0/core/render.py`, `tests/test_redact.py` (new), `tests/test_core_imports.py` (new) | none |
+| **C. plan runtime** | `src/scraper0/core/action_plans.py`, `tests/test_action_plans_local.py` (new) | none |
+| **A. runner server** | `src/scraper0/db/models.py`, `migrations/versions/0006_local_plans.py` (new), `src/scraper0/services/pacing.py` (new), `src/scraper0/services/runners.py`, `src/scraper0/api/routes_runner.py`, `src/scraper0/api/routes_tenant.py`, `tests/test_runner_plans.py` (new), `tests/test_pacing.py` (new) | contracts of C (`sign_in_descriptor`) and R (`redact.GENERIC`); reads B's `sites.PLAN_ACTIONS` (5-tuples, below) |
+| **B. v2 sites, settings and calls** | `src/scraper0/services/sites.py`, `src/scraper0/services/site_calls.py`, `src/scraper0/services/site_runs.py`, `src/scraper0/services/recipe_export.py`, `src/scraper0/api/routes_v2.py`, `tests/test_local_plans.py` (new), `tests/test_base_url.py` (new) | A (columns, `pacing`, `runners` functions below), C (`local_problem`, `cloud_problem`, `has_session`, `static_goto_urls`, `check_inputs` with `normalize`), R (`core.urls`) |
+| **D. agent** | `src/scraper0/agent/browser.py`, `src/scraper0/agent/loop.py`, `src/scraper0/agent/client.py`, `src/scraper0/agent/wire.py`, `src/scraper0/agent/cli.py`, `src/scraper0/agent/plans.py` (new), `README.md`, `tests/runner_fake.py`, `tests/test_agent.py`, `tests/test_agent_plans.py` (new), `tests/test_agent_redaction.py` (new) | R (`core.redact`, `core.urls`), C (`ActionRunner.run_in_context`, `LocalStop`, `check_condition`, `local_problem`) |
+| **L. LinkedIn plans + fixture** | `src/scraper0/site_plans/linkedin-com/read_profile.json` (new), `src/scraper0/site_plans/linkedin-com/read_company.json` (new), `src/scraper0/site_plans/linkedin-com/search_people.json` (new), `tests/fake_linkedin.py` (new), `tests/test_linkedin_plans.py` (new), `tests/test_local_plans_browser.py` (new, `browser` marker) | C (plan language); D (`LocalBrowser.run_plan`, `sign_in`) and A, B for its browser tests |
+| **U. dashboard** | `frontend/lib/api.ts`, `frontend/app/app/runners/page.tsx`, `frontend/app/app/sites/page.tsx`, `frontend/app/app/sites/[site_id]/page.tsx`, `frontend/app/app/sites/[site_id]/action-panel.tsx`, `frontend/components/sites.tsx` | the `/v2` and `/v1/runners` shapes in [local-runner.md](local-runner.md) only |
+| **E. end-to-end + smoke** | `tests/test_local_plans_e2e.py` (new), `tests/smoke_local_plans.py` (new) | R, C, A, B, D, L |
 
-> **Assumed:** Pacing defaults for LinkedIn are 20 s between jobs and 80 reads per person per day; both are per-site settings an admin can lower.
+No file appears in two slices. `spec/` and `NOTES.md` belong to the spec-writer. No slice adds a dependency:
+`pyproject.toml`, `uv.lock`, `frontend/package.json`, `tests/conftest.py`, `src/scraper0/cli.py`,
+`src/scraper0/config.py` and `src/scraper0/site_plans/__init__.py` are not touched (Playwright, httpx, bs4 and
+structlog are already there; the `agent` sub-command is already routed to `agent/cli.py`). The Phase 1 test files
+not listed here (`tests/test_runners.py`, `tests/test_local_calls.py`, `tests/test_local_runner_e2e.py`,
+`tests/smoke_local_runner.py`, `tests/test_action_plans.py`) are not edited and must keep passing.
 
-> **Assumed:** LinkedIn read plans are written by hand from the live pages (like the SmartOne plans), not learned.
+**Slice R: what it builds.** P2.1's `core/redact.py`, exactly the interface and rules there. `core/urls.py`:
+`is_public_url` moved from `core/fetch.py` unchanged, and `MAX_URL_CHARS`, `DEFAULT_PORTS`, `encodable`,
+`bare_host`, `strict_url`, `same_site_url` copied unchanged from `services/sites.py` (B deletes its copies and
+imports these). `core/fetch.py` imports `is_public_url` from `core.urls` (the name stays importable from
+`core.fetch`); `core/render.py` imports it from `core.urls` and nothing else changes there. `core/__init__.py`
+becomes lazy (PEP 562 `__getattr__` over the same `__all__`). Tests: `tests/test_redact.py`: `is_secret_name`
+(true for `csrfToken`, `JSESSIONID`, `li_at`, `x-csrf-token`, `loginCsrfParam`, `access_token`, `apiKey`,
+`__Secure-next-auth.session-token`, `sessionid`; false for `author`, `authorName`, `headline`, `keywords`, `origin`,
+`trk`, `page`); each of rules 2 to 8 with LinkedIn-shaped samples (a cookie string with `li_at` and
+`JSESSIONID="ajax:…"`, a `<code>` blob with `&quot;csrfToken&quot;:&quot;ajax:…&quot;`, a hidden
+`loginCsrfParam` input, `<meta name="csrf-token">`, an inline `csrfToken = "…"` script, a URL with `csrfToken`
+and `access_token` in query and fragment plus `keywords` kept, a JSON body with nested secret keys, a form body,
+`Bearer`, a JWT, userinfo); exact values (also URL-encoded; shorter than 8 ignored); idempotence; a realistic
+profile output and a 1 MB HTML page without secrets come out byte-identical; a failing input becomes `[redacted]`.
+`tests/test_core_imports.py`: in a fresh subprocess, importing `scraper0.core.urls`, `scraper0.core.redact`,
+`scraper0.core.render` and `scraper0.core.action_plans` loads none of `scraper0.core.crawler`,
+`scraper0.core.llm_extract`, `curl_cffi`, `bs4`; `from scraper0.core import Crawler, Store, BUILTIN_SPECS` still
+works; `scraper0.core.fetch.is_public_url is scraper0.core.urls.is_public_url`.
+
+**Slice C: what it builds.** P2.2's plan language additions, `LocalStop`, `local_problem`, `cloud_problem`,
+`has_session`, `sign_in_descriptor`, `static_goto_urls`, `check_condition`, `ActionRunner(site=, login=, on_goto=,
+after_goto=)`, `run_in_context` (with `capture`, `final_url`, `calls`) and `run_action_plan(…, site=None)`. Tests:
+`tests/test_action_plans_local.py`, offline part: each addition validates and each malformed form is a
+`PlanError`; both SmartOne BLR plans still validate unchanged; `local_problem` and `cloud_problem` for every case of
+P2.2; `normalize` (idempotent; a pattern without a `value` group, or with `pattern` beside it, refused); `encode`;
+`static_goto_urls`; `sign_in_descriptor`. `browser`-marked part (real headless Chromium,
+`launch_persistent_context` on a temporary profile, small pages served by `http.server` on 127.0.0.1, an allow-all
+predicate): `run_in_context` opens one tab and closes it and leaves the context open; `login="report"` raises
+`LocalStop("runner_needs_login")` from the session step without running its `login` steps; an `on_goto` that raises
+`LocalStop` reaches the caller unchanged; `each` with `css` alternatives and `url: true`; `capture` keeps only the
+matching same-site calls; `check_condition` on a page. `tests/test_action_plans.py` passes unchanged.
+
+**Slice A: what it builds.** P2.4 (the `sessions` writes and the two runner endpoints), P2.5 (`services/pacing.py`),
+P2.6 (models and migration), P2.7 (revoke on removal, accurate `runner_busy`), the plan `RunnerJob` (`_runner_job`
+loads the version's plan), `_result_problem` for `type: plan`, the stored result shape, and the server redaction pass
+on `fail` and on plan `complete`. Interface for B:
+
+```python
+# src/scraper0/services/runners.py (additions)
+LOCAL_PLAN_TIMEOUT_S = 90
+def revoke_member_runners(s, tenant_id: str, user_id: str) -> int
+def sign_in_for_site(site_id: str) -> dict          # SignIn; SiteError 404 site_not_onboarded | sign_in_unknown
+def set_session(s, r: Runner, site_id: str, state: str) -> dict      # → the runner's sessions
+# src/scraper0/services/pacing.py: Limits, BUILTIN, DEFAULT, MAX_INTERVAL_S, builtin, effective, check_setting,
+# reserve, exactly as in local-runner.md P2.5
+# src/scraper0/db/models.py: Site.run_on, Site.pace_min_interval_s, Site.pace_daily_cap; RunnerPacing
+# B's contract that A reads: sites.PLAN_ACTIONS entries are (base_url, action, entity, file, run_on)
+```
+
+Tests: `tests/test_runner_plans.py`: a claimed plan job is a `RunnerJob` with `type: plan`, the version's plan,
+`site.base_url` and `deadline_s` 135, and `plan: null` when the version is gone; a valid `PlanWire` is stored as
+`{"data", "plan_run", "runner"}` and sets `sessions[site] = ok`; `invalid_result` for an `html` key, `ai_calls: 1`,
+21 calls, `session: "maybe"`, `output` not an object; `fail` with `runner_needs_login` sets `logged_out`; a token
+in a failure's message and evidence is stored redacted; `GET …/sign-in` from a locked local plan, from the shipped
+plan when none is locked, 404 `site_not_onboarded` and `sign_in_unknown`, a descriptor with an off-site URL skipped;
+(the tests write their own small plans and monkeypatch `sites.PLAN_ACTIONS` and `site_plans.load` for the shipped
+case, so they do not wait for slices B and L); `POST …/sessions` (ok, 422 for a bad state, 404s, another runner's
+sessions untouched); removing a member revokes
+their runner (claim 401 `runner_revoked`, a running job `runner_lost`, the list no longer shows it, re-adding does
+not restore it); an unclaimed job past its deadline is `runner_offline` for an online runner with nothing running
+and `runner_busy` for one with a running job. `tests/test_pacing.py`: interval, daily cap, the Asia/Kolkata day
+rollover, `retry_after_s` and `limit` values, one person counted across two tenants, `check_setting` (looser or
+out-of-range values, booleans and unknown keys refused; `null` resets); concurrency: two threads behind a barrier
+with a 20 s interval → exactly one reserved; ten threads with interval 0 and cap 3 → exactly three (the suite's
+Postgres pass runs the same tests on Postgres).
+
+**Slice B: what it builds.** P2.2 "Calling a local plan" (`site_calls._read_local` for plans, the check order, the
+`calls` field, `Retry-After`), P2.3 (both `PATCH` endpoints, the create, lock and import rules, `Site.run_on`,
+`has_sign_in`, `pacing`, the contract's `run_as`), the `signed_in_site` refusals (A39), P2.7 seeding (5-tuple
+`PLAN_ACTIONS` with the three LinkedIn plans, `local`), P2.9 (`parse_base_url`), `services/sites.py` taking the URL
+helpers from `core.urls` (its old names stay importable), and `site_runs.run_action` passing
+`site={"base_url"}`. Tests: `tests/test_local_plans.py` (plays the runner over HTTP from a thread, as
+`tests/test_local_calls.py` does): the seeded LinkedIn drafts are `local` on a `local` site; the `PATCH` table of
+P2.3 row by row, including 403 for a viewer and an API key and 422 for an unknown key; lock refusals (a captcha plan
+on a local action, a sign-in-only plan on a cloud one); create defaults from the site; a local plan read: the
+queued input is normalised (a full profile URL becomes the handle), 200 with the output, `calls` when kept, `auth`
+refused, a static goto off the site 422 with no job, `plan_not_local` for a stale lock, `runner_needs_login` 503
+with `job_id` and the badge in `GET /v1/runners`, `plan_failed` 422 with `reason`; a second read within 20 s →
+429 with `retry_after_s`, `limit` and `Retry-After`; a render action on `linkedin-com` refused at create and at
+call (`signed_in_site`, no job); contract curl with `run_as`; recipe export/import keeps `run_on`; an existing cloud
+lookup and list read are unchanged. `tests/test_base_url.py`: every accepted and refused example of P2.9 through
+`POST /v2/sites` (422 and no new row for each refused one); seeding twice is idempotent; a seed URL with `//` in its
+path is still accepted by `create_action`.
+
+**Slice D: what it builds.** P2.1's application points in the agent, P2.2 "On the runner", P2.4's `agent login`,
+and P2.8. `README.md` gains `agent login`, the update note (A53) and a "What leaves your machine" paragraph.
+`tests/runner_fake.py` gains plan jobs, the two new endpoints and a log of every raw request body. Tests:
+`tests/test_agent_plans.py` (offline, a fake browser): a plan job completes with a `PlanWire`; `invalid_plan` with no
+browser call for a captcha plan, a bad `base_url`, input that fails `check_inputs` and `plan: null`; a
+`RenderError` with a step reports that step; `runner_needs_login` prints the hint; `agent login` exits 0 (already
+signed in, and signed in later), 4 (timeout), 1 (off-site descriptor, 404), 2 (401), 3 (browser unavailable), and
+reports `ok` only on success. `tests/test_agent_redaction.py`: with token values planted in a render's HTML,
+request URL, request body, response body, a non-cookie response header and the final URL; in a plan's output and
+final URL with the same value returned by `cookie_secrets`; in a `RenderError` message and evidence URL; and in the
+job URL: none of them appears in any raw body `runner_fake` received or in captured stderr, and `[redacted]` does.
+`tests/test_agent.py`: the import-set test now forbids `scraper0.services`, `scraper0.core.llm_extract`,
+`scraper0.core.crawler`, `scraper0.core.captcha`, `curl_cffi` and `bs4` as well (P2.8); every Phase 1 test passes.
+
+**Slice L: what it builds.** P2.10's three plans and the fixture site. `tests/fake_linkedin.py` is a stdlib
+`http.server` on 127.0.0.1 (a free port; also runnable as `python tests/fake_linkedin.py [--port N] [--autologin]`,
+printing its base URL), written from scratch, never downloaded:
+- sign-in: `GET /login` (a `form.login__form` with `input#username`, `input#password` and a hidden
+  `loginCsrfParam`); its submit sets `li_at=AQEDA<40 random characters>` and `JSESSIONID="ajax:<19 digits>"` and
+  redirects to `/feed/`; with `autologin` the page submits itself after 300 ms. Signed out, every other page
+  redirects to `/authwall?sessionRedirect=…`, which shows the sign-in form. `expire_sessions()` (also
+  `POST /__control/expire`) forgets every session; `challenge = True` (also `POST /__control/challenge`) sends
+  every signed-in page to `/checkpoint/challenge/`.
+- every signed-in page has `<header id="global-nav">` with `img.global-nav__me-photo`, a `<meta name="csrf-token">`
+  holding the JSESSIONID value, a hidden `<code>` blob `{&quot;JSESSIONID&quot;:…,&quot;csrfToken&quot;:…}`, and a
+  script that fetches `/voyager/api/me?csrfToken=<value>` with a `csrf-token` header; the token values are exposed
+  as attributes for the tests.
+- `/in/williamhgates/`: Bill Gates; headline "Chair, Gates Foundation and Founder, Breakthrough Energy"; location
+  "Seattle, Washington, United States"; "39,000,000 followers"; "500+ connections"; an About and an Experience
+  section in the DOM of P2.10. Any other handle: a 404 page "This page doesn't exist" (still signed in).
+  `/in/redirect-away/`: a 302 to another host.
+- `/company/microsoft/about/`: Microsoft; a tagline; Overview, Website `https://news.microsoft.com/`, Industry
+  "Software Development", Company size "10,001+ employees", Headquarters "Redmond, Washington", Founded 1975,
+  Specialties; followers.
+- `/search/results/people/?keywords=…`: three results (with `?miniProfileUrn=…` on each profile link) when the
+  keywords contain "product manager", "No results found" otherwise; the keywords are echoed in the search box.
+
+Tests: `tests/test_linkedin_plans.py` (offline): each plan validates, passes `local_problem`, fails
+`cloud_problem`, has the sign-in descriptor of P2.10 and the input/output schemas of P2.10; `normalize` maps
+`https://www.linkedin.com/in/williamhgates/`, `https://linkedin.com/in/williamhgates`,
+`http://in.linkedin.com/in/williamhgates/?trk=x` and `williamhgates` to `williamhgates` (and the company forms to
+`microsoft`), and refuses `https://evil.org/in/x`, `../x`, `a/b`, `https://www.linkedin.com/company/x` for a
+profile; `search_people`'s goto URL encodes `a&b #c` as `a%26b%20%23c`; `static_goto_urls` stay on the site for
+`https://www.linkedin.com` and for a fixture base. `tests/test_local_plans_browser.py` (`browser` marker, headless
+Chromium, `LocalBrowser` on a temporary profile with `allow_hosts` = the fixture): `sign_in` with autologin returns
+true and the session persists in the profile; the three plans return exactly the fixture's values (search: three
+results whose `profile_url` has no query; `a&b` echoed intact; other keywords → `results: []`); an unknown handle →
+`plan_failed` with the plan's message; expired sessions and the challenge page → `runner_needs_login` at step
+`session`; `/in/redirect-away/` → `off_site_redirect`; a plan whose goto leaves the site → `url_blocked`; none of
+the fixture's token values appears in any `PlanWire` or failure report; and the full journey through the app
+(`TestClient`, the real agent loop with `AgentClient(http=…)` and `LocalBrowser`): the three plans created from the
+shipped JSON on a fixture-based site, locked, read through `/v2` with their outputs, the jobs with no `ai` block and
+`stats.ai_calls` 0, `sessions` `ok`, then expired → 503 `runner_needs_login` and `logged_out`, and no token value
+in any stored job.
+
+**Slice U: what it builds.** P2.11. `lib/api.ts`: `run_on`, `has_sign_in` and `pacing` on `Site`, `run_on` on
+`SiteSummary`, `sitesApi.patchSite` and `sitesApi.patchAction`, `Runner.sessions` as
+`Record<string, {state: "ok" | "logged_out"; checked_at: string}>`, `calls?` on the lookup response, and friendly
+messages for `runner_needs_login`, `runner_rate_limited` (with `retry_after_s`) and the reasons `plan_failed`,
+`invalid_plan`, `plan_not_local`, `signed_in_site`. `components/sites.tsx` gains a `RunOnBadge`. No dependency is
+added; the gate is lint, type-check and build (A19).
+
+**Slice E: what it builds.**
+- `tests/test_local_plans_e2e.py` (offline: `TestClient`, the real agent loop, a fake browser whose `run_plan`
+  returns canned runs with a planted token also returned by `cookie_secrets`): sign in through the fake Zer0, lock
+  the seeded `read_profile`, pair, read → 200 with the token redacted, no `ai` block, `stats.ai_calls` 0; a second
+  read at once → 429 with `Retry-After`; with the pacing clock moved past the interval → 200; a needs-login run →
+  503 and `logged_out` in `/v1/runners`; `report_session("ok")` → `ok`; removing the member → the runner is revoked.
+- `tests/smoke_local_plans.py` (a plain script, like `tests/smoke_local_runner.py`): a temporary SQLite database;
+  `scraper0 migrate`, `create-tenant`, `create-api-key`, `create-runner-pairing`; `tests/fake_linkedin.py
+  --autologin` as a child process; a site at the fixture's base URL with the three plans created from the shipped
+  JSON files (`run_on: local`), locked, and pacing set to a 3 s interval through the service functions;
+  `scraper0 serve` on a free port; `scraper0 agent pair`, then `scraper0 agent login <site_id> --headless --browser
+  chromium --allow-host 127.0.0.1:<fixture port>` (must exit 0), then `scraper0 agent run --headless --browser
+  chromium --long-poll --allow-host …` in the background, all with a temporary `--home`. Over HTTP with the API key:
+  `read_profile` → `output.name == "Bill Gates"`; `read_company` at once → 429 `runner_rate_limited` with a
+  `Retry-After` header; after the wait → `output.industry == "Software Development"`; after the wait
+  `search_people` → three results; `POST /__control/expire` on the fixture, then `read_profile` → 503
+  `runner_needs_login`; the server log has a `runner_job_done` line per job; `GET /v1/jobs/{id}` of every job contains
+  none of the fixture's token values. Prints `SMOKE OK` and exits 0, or exits 1 naming the step; always stops its
+  child processes.
+
+**Gate (all must pass, run from the repo root).** Phase 2 has no AI on any path, so no LLM key is needed.
+
+```bash
+# 1. migrations on a fresh database, both directions, and no drift
+GATE_DIR="$(mktemp -d)"
+DB="sqlite:///$GATE_DIR/gate.db"
+SCRAPER0_ENV=test SCRAPER0_DATABASE_URL="$DB" uv run alembic upgrade head
+SCRAPER0_ENV=test SCRAPER0_DATABASE_URL="$DB" uv run alembic check
+SCRAPER0_ENV=test SCRAPER0_DATABASE_URL="$DB" uv run alembic downgrade 0005
+SCRAPER0_ENV=test SCRAPER0_DATABASE_URL="$DB" uv run alembic upgrade head
+
+# 2. lint and the offline suite: no new failures (the three known ones deselected, so this must exit 0)
+uv run ruff check src tests
+uv run pytest -q \
+  --deselect tests/test_api.py::test_api_keys_and_isolation \
+  --deselect tests/test_api.py::test_refresh_items_and_change_feed \
+  --deselect tests/test_api.py::test_ai_unavailable_is_reported_not_silent
+uv run pytest -q tests/test_redact.py tests/test_agent_redaction.py tests/test_core_imports.py   # named: must pass
+
+# 3. real Chromium: the new browser tests, then every browser test (Phase 1's included)
+uv run playwright install chromium
+uv run pytest -q -m browser tests/test_local_plans_browser.py tests/test_action_plans_local.py
+uv run pytest -q -m browser
+
+# 4. live servers, documented commands, content asserted
+uv run python tests/smoke_local_runner.py          # must print SMOKE OK
+uv run python tests/smoke_local_plans.py           # must print SMOKE OK
+
+# 5. frontend
+cd frontend && npm ci && npm run lint && npx tsc --noEmit && npm run build
+```
+
+Postgres, required whenever one can be started (either method of the Phase 1 gate; if neither is possible the
+gate report says so): the Phase 1 Postgres commands, plus on `scraper0_mig` after `upgrade head` and `check`:
+
+```bash
+SCRAPER0_ENV=test SCRAPER0_DATABASE_URL=postgresql+psycopg://scraper0:pw@127.0.0.1:55432/scraper0_mig \
+  uv run alembic downgrade 0005
+SCRAPER0_ENV=test SCRAPER0_DATABASE_URL=postgresql+psycopg://scraper0:pw@127.0.0.1:55432/scraper0_mig \
+  uv run alembic upgrade head
+```
+
+(the suite's Postgres pass runs `tests/test_pacing.py`'s concurrency tests on Postgres). No infrastructure
+changes: no new cloud resource, nothing under `deploy/` or `.github/workflows/`; `0006` runs at start-up as every
+migration does.
+
+**How the user tests it.** The root session keeps the dev servers running: the API on `http://127.0.0.1:5001`
+(restarted after the build, so migration `0006` and the LinkedIn seeds run) and the dashboard on
+`http://localhost:3000`. Use your existing pairing (`~/.scraper0/agent/`); no new pairing is needed. Do not use
+Ctrl-C on anything but the agent.
+
+1. **Sign in to LinkedIn once, in the runner's own Chrome profile.** If `uv run scraper0 agent run` is running,
+   stop it (Ctrl-C). Run `uv run scraper0 agent login linkedin-com`. A Chrome window opens on LinkedIn's sign-in
+   page; sign in as you normally do (two-step check included). The terminal prints "signed in: this runner will
+   read linkedin-com as you" and exits. In **Local runners** your runner's row shows **linkedin-com: signed in**.
+   (Running it again prints "already signed in".)
+2. Start the runner again: `uv run scraper0 agent run`.
+3. **Lock the drafts.** Open **Sites** → `linkedin-com`. The site and its three actions (`read_profile`,
+   `read_company`, `search_people`) carry a **local** badge. Open each action and lock version 1.
+4. **Read from the dashboard.** In **Local runners** → **Test your runner**, pick `read_profile`, enter
+   `https://www.linkedin.com/in/williamhgates/`, run it. The runner's window opens the profile in a tab and closes
+   it; the card shows the output: `name` "Bill Gates", a headline, a location. Wait 20 s, then `read_company` with
+   `https://www.linkedin.com/company/microsoft/`: `name` "Microsoft", `industry`, `headquarters`. Wait 20 s, then
+   `search_people` with `product manager bangalore`: a list of people with names, headlines and `profile_url`s.
+5. **Pacing.** Run any read twice within 20 s: the second answers **runner_rate_limited**, "try again in N s", and no
+   job is created.
+6. **By curl** (an API key from **API keys**):
+   ```bash
+   curl -sS -i -X POST "http://127.0.0.1:5001/v2/sites/linkedin-com/actions/read_profile/read" \
+     -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+     -d '{"input": {"profile": "williamhgates"}, "run_as": "<your sign-in email>"}'
+   ```
+   Expected: 200 with `data.output.name` "Bill Gates". Run it again at once: 429 `runner_rate_limited` with a
+   `Retry-After` header.
+7. **Nothing secret left the machine.** Take the `job_id` of step 6 and run
+   `curl -sS "http://127.0.0.1:5001/v1/jobs/<job_id>" -H "X-API-Key: $KEY" | grep -Ei 'ajax:|li_at|jsessionid|csrf'`.
+   Expected: no output. The job's result holds only `data` (the output), `plan_run` and `runner`: no HTML.
+8. **Signed out.** In the runner's Chrome window open linkedin.com and sign out (Me → Sign Out). Read a profile
+   again: it fails with **runner_needs_login** (503) and the message tells you to run
+   `uv run scraper0 agent login linkedin-com`; the badge in **Local runners** turns to **linkedin-com: signed
+   out**. Stop the runner, run `agent login` again, start the runner, and reads work again.
+9. **Base URL bug.** As an admin, in **Set up a test action**, enter `https://example.comhttps://example.com`:
+   refused with "base_url must be one address; it looks like two were pasted together", and no site is created.
+   `https://example.com:` is refused too; `https://example.com` still works.
+10. **Watch for** (A47, A52): a LinkedIn security check that a normal Chrome window does not get, or a read that
+    returns `null` where the page clearly shows a value. Either is a finding for the next draft version (an edited
+    plan in `src/scraper0/site_plans/linkedin-com/` becomes a new draft on the next server start), not a reason
+    to stop.
+
+Labelled stubs, not bugs: the **Queue while offline** switch and the **Failures and repair** card ("Coming soon").
+Revoking a removed member's runner (A49) needs a second member and is covered by the automated tests.
 
 ---
 
@@ -373,7 +646,8 @@ version, with the existing idempotency and outcome rules, and every failure expl
    optional image by URL downloaded on the runner through the SSRF guard), each with a `verify` lookup that finds
    the new post.
 3. **Error evidence.** A failed step reports its id, the reason, the page text the plan runner already quotes, a
-   screenshot and a DOM excerpt (secrets scrubbed, capped), stored with the job and shown on the job page.
+   screenshot and a DOM excerpt (redacted on the machine by `core/redact.py`, [local-runner.md](local-runner.md)
+   P2.1; capped), stored with the job and shown on the job page.
 4. **Write-lock safeguards.** Locking a local write version shows what it will post as whom, and a dry run that
    stops before the commit step can be run on the admin's own runner from the dashboard.
 
@@ -425,14 +699,16 @@ push transport (websocket or Pub/Sub) if polling latency ever matters; a package
   page can redirect a sub-request or the navigation to a non-public address. The local runner closes this with CDP
   `Fetch` interception ([local-runner.md](local-runner.md) "SSRF"); the cloud path needs the same, as its own
   change with its own tests.
-- **Revoke a member's runners on removal** (Phase 2 entry gate above; until then the token is refused but the row
-  stays, A31).
 - **DNS rebinding on the runner** (the guard resolves once per host per job, Chrome resolves again): needs the
   browser pinned to the resolved address.
 - **A shared pair rate limit** (today in memory per instance and keyed on a client-supplied header, A32).
-- **Make `scraper0/core/__init__.py` lazy.** Importing any `scraper0.core.*` module runs that `__init__`, which
-  eagerly imports the crawler, so the agent loads `crawler`, `llm_extract` (a prompt builder: no AI client, no
-  key), `bs4` and `curl_cffi` although it uses none of them. No AI client is imported or called on the runner
-  today; a lazy `__init__` would make the agent's import set match what it runs.
 - **A redirect hop of a popup's first navigation** can pass before the CDP guard is attached to the popup
   ([local-runner.md](local-runner.md) "SSRF", accepted limits).
+- Done in Phase 2 and no longer deferred: revoking a removed member's runners (A49) and a lazy
+  `scraper0/core/__init__.py` (A51).
+
+**Deferred follow-ups recorded by the Phase 2 spec:**
+- **A CDP-level WebSocket guard**, only if the human gate shows that Playwright's WebSocket mock draws a security
+  check on LinkedIn (A47).
+- **Junk sites created before P2.9** (the `example.comhttps` row from the Phase 1 test) stay in the database; there
+  is no delete-site endpoint, and adding one is not part of this capability.

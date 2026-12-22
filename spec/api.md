@@ -147,6 +147,8 @@ POST   /v1/runner/claim                   {wait_s?, agent_version, protocol} →
 POST   /v1/runner/jobs/{id}/progress      {message?, data?} → {"data": {"cancel": bool}}
 POST   /v1/runner/jobs/{id}/complete      {result, duration_ms} → {"data": {"status": "succeeded"}} | 413 payload_too_large (over 10 MB)
 POST   /v1/runner/jobs/{id}/fail          {error: {code, message, step?, evidence?}, duration_ms} → {"data": {"status"}}
+GET    /v1/runner/sites/{site_id}/sign-in → {"data": SignIn} | 404 site_not_onboarded | sign_in_unknown   (Phase 2: `agent login`)
+POST   /v1/runner/sessions/{site_id}      {state: "ok"|"logged_out"} → {"data": {"sessions"}}            (Phase 2)
 ```
 
 `/v1/runner/*` uses the runner token (`Authorization: Bearer s0r_…`), never the session cookie or an API key.

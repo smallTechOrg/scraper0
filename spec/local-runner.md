@@ -7,8 +7,9 @@ results. Callers (sales0, content0, hashtaglocal) keep calling `/v2/sites/…` (
 to the machine.
 
 Phases and build slices: [roadmap.md](roadmap.md). AI use (none on the run path): [agent.md](agent.md).
-This file is the contract for **Phase 1** (transport + local render) and the design the later phases extend. Every
-choice the intake did not make is listed once under [Assumptions](#assumptions) and referred to as (A1), (A2) ….
+This file is the contract for **Phase 1** (transport + local render), **Phase 2** ([below](#phase-2-local-plans-sign-in-state-pacing-and-redaction):
+local plans, sign-in state, pacing, redaction) and the design the later phases extend. Every choice the intake did
+not make is listed once under [Assumptions](#assumptions) and referred to as (A1), (A2) ….
 
 ## The rules
 
@@ -20,13 +21,15 @@ choice the intake did not make is listed once under [Assumptions](#assumptions) 
 3. **The session never leaves the machine.** The runner owns a dedicated Chrome profile. Cookies, passwords and
    storage state are never sent to scraper0. Credential headers of captured calls are dropped on the runner
    (`core/render.py` `clean_headers`), and `Set-Cookie` and credential-looking headers are dropped from captured
-   response headers. Bodies, URLs and page HTML are not filtered: see the open decision (A30).
+   response headers. From Phase 2 the runner also **strips login tokens and private session data from everything
+   it sends** (results, failure reports, progress messages) and from its own log lines, before they leave the
+   machine: [What leaves the machine](#p21-what-leaves-the-machine-redaction) (A30, decided; A38).
 4. **Runner-initiated transport.** The runner calls scraper0 over HTTPS; scraper0 never calls the runner. Nothing
    runs on Cloud Run between requests, and no request holds a DB connection while it waits.
 5. **One tenant, one person.** A runner token is scoped to one tenant and the person who paired it. A caller names
    the person (`run_as`), and only that person's runner can claim the job.
-6. **Fail fast.** No runner, runner offline, runner busy or (Phase 2) logged out → a machine-readable error at once.
-   Nothing queues past the claim window except what [Queuing](#queuing) names.
+6. **Fail fast.** No runner, runner offline, runner busy, (Phase 2) logged out or paced → a machine-readable error
+   at once. Nothing queues past the claim window except what [Queuing](#queuing) names.
 
 ## Concepts added
 
@@ -97,7 +100,7 @@ New table `runners`:
 | `token_prefix` | String(16), nullable | first 10 characters, shown in the UI |
 | `platform` | String(64), default `""` | e.g. `macOS-15.5-arm64`, sent by the agent |
 | `agent_version` | String(32), default `""` | |
-| `sessions` | JSON, default `{}` | Phase 2: per-site sign-in state. Always `{}` in Phase 1. |
+| `sessions` | JSON, default `{}` | Phase 2: per-site sign-in state ([Sign-in state](#p24-sign-in-state)). Always `{}` in Phase 1. |
 | `created_at` | TS | |
 | `paired_at`, `last_seen_at`, `revoked_at` | TS, nullable | |
 
@@ -121,7 +124,8 @@ Index `ix_jobs_runner_queue` on (`runner_user_id`, `status`).
 New column on `site_actions`: `run_on` String(8) NOT NULL, default and server default `cloud` (`cloud` | `local`).
 
 `site_actions.implementation` gains the value `render` (the column already fits it). No change to `action_versions`,
-`write_records`, `items` or `sites` in Phase 1.
+`write_records`, `items` or `sites` in Phase 1. Phase 2's migration `0006` is under
+[Migration 0006](#p26-migration-0006_local_plans-revises-0005).
 
 The migration uses `op.batch_alter_table` for the added columns (SQLite), has a working `downgrade`, and
 `uv run alembic check` reports no drift against `db/models.py`.
@@ -148,7 +152,9 @@ POST /v2/sites/{site_id}/actions  (tenant admin)
   implementation checks. Refresh follows the usual order: a render action with no locked version answers 404
   `action_not_available`, a locked one 422 (A28).
 - `"run_on": "local"` on a create without `"implementation": "render"` answers 422 `invalid_input`: in Phase 1
-  only a render action can be local (A8, A28).
+  only a render action can be local (A8, A28). Phase 2 replaces this rule with
+  [run_on per site and per action](#p23-run_on-per-site-and-per-action), and refuses a new render action on a site
+  that has a sign-in (A39).
 - Recipe export/import (`services/recipe_export.py`) carries it as
   `{"implementation": "render", "render": {…}}` and restores `run_on: "local"`. Import validates `render` strictly
   (`sites.render_options`: `timeout_s` a number from 1 to 300, `block_resources` a boolean; anything else is 422
@@ -225,7 +231,8 @@ sending only the rebuilt form, leaves one reading.
 
 `sites.parse_base_url` (onboarding) follows the same text rules (A35): a `base_url` over 8192 characters, with a
 lone surrogate or with a port that is not a valid number is 422 `invalid_input`, and the site id drops a leading
-`www.` by the same rule (`https://www.com` → `www-com`, not `com`).
+`www.` by the same rule (`https://www.com` → `www-com`, not `com`). Phase 2 makes it stricter (a pasted URL glued
+to another one is refused): [Base URL strictness](#p29-base-url-strictness-bug-fix) (A48).
 
 ```
 RenderWire = {
@@ -247,8 +254,10 @@ exceeds 8 MB, the largest bodies are set to `null` until it fits. The server ref
 (413 `payload_too_large`); the agent then fails the job as `result_too_large`.
 
 What `to_wire` filters, whatever the browser layer handed over: request headers through `clean_headers` (a second
-time), response headers through `clean_headers` plus every `Set-Cookie`, and `raw_secret_values`. It does **not**
-filter request bodies, URLs, response bodies or the page HTML (A30).
+time), response headers through `clean_headers` plus every `Set-Cookie`, and `raw_secret_values`. In Phase 1 it did
+not filter request bodies, URLs, response bodies or the page HTML. From Phase 2 `to_wire(r, redactor)` also passes
+every URL, body, header value and the HTML through the job's `Redactor`
+([What leaves the machine](#p21-what-leaves-the-machine-redaction), A38).
 
 ### Failure reasons
 
@@ -260,9 +269,9 @@ Every failed local job has `jobs.error_code` and a human `jobs.error`; `GET /v1/
 |---|---|---|---|
 | `runner_not_found` | server, before queueing | `run_as` is not a member with a paired, unrevoked runner in this tenant | 404, no job |
 | `runner_offline` | server | not seen within the online window at submit (no job); or queued and unclaimed at the deadline while offline | 503 |
-| `runner_busy` | server | unclaimed at the deadline while the runner still counts as online: it is running another job, or it was stopped less than the online window ago (A33) | 503 |
+| `runner_busy` | server | unclaimed at the deadline while the runner has a job in status `running` (Phase 2, A50; in Phase 1 also a runner stopped less than the online window ago, A33). An unclaimed job of a runner that is not running anything is `runner_offline` | 503 |
 | `runner_lost` | server | claimed, then no heartbeat for `runner_lost_s` | 503 |
-| `runner_needs_login` | runner (Phase 2) | the site's session in the profile is logged out | 503 |
+| `runner_needs_login` | runner (Phase 2) | a plan's `session` check failed in the profile: the person is not signed in to the site | 503 |
 | `url_blocked` | runner | the job URL failed the agent's own syntax check (before any DNS lookup or browser work) or the SSRF guard (before a tab is opened), or the page redirected to, or ended on, an address that is not public | 422 `action_failed`, `reason: "url_blocked"` |
 | `off_site_redirect` | runner | the top-level navigation ended on another host or port than the job URL's; no HTML is returned | 422 `action_failed`, `reason: "off_site_redirect"` |
 | `render_failed` | runner | navigation failed (DNS, TLS, `chrome-error://`), the page or the window closed, or the agent was stopped while the job ran | 422 |
@@ -275,7 +284,9 @@ Every failed local job has `jobs.error_code` and a human `jobs.error`; `GET /v1/
 | `invalid_render_options` | server, before queueing | the locked version's snapshot has invalid render options. Not a job `error_code`: it is only the `reason` of the 422 | 422 `action_failed`, `reason`, no job |
 
 Every runner code in the table other than the `runner_*` ones reaches the caller the same way
-(`site_calls`): 422 `action_failed` with `reason` = the job's `error_code` and the `job_id`.
+(`site_calls`): 422 `action_failed` with `reason` = the job's `error_code` and the `job_id`. Phase 2 adds the plan
+codes (`plan_failed`, `invalid_plan`) and the server refusals `runner_rate_limited` (429), `plan_not_local` and
+`signed_in_site`: [Failures of a local plan](#failures-of-a-local-plan).
 
 What a runner failure carries in Phase 1 (A17):
 
@@ -417,9 +428,10 @@ Runner = {id, name, account: {user_id, email, name}, mine: bool,
   that tenant. A key cannot create a pairing or revoke.
 - **Platform admins** (A13): a platform admin acting in a tenant through `X-Tenant` can pair their own runner
   there, and it keeps working without a membership row.
-- **Removed members** (A31): a runner's token stops working when its person leaves the tenant (401
-  `runner_revoked`), but the row is not revoked: it stays listed as `offline`, and the old token works again if
-  the person is re-added. Revoking a member's runners on removal is deferred to Phase 2.
+- **Removed members** (A31, A49): a runner's token stops working when its person leaves the tenant (401
+  `runner_revoked`). From Phase 2, `DELETE /v1/members/{user_id}` also **revokes** every unrevoked runner of that
+  person in that tenant in the same transaction (`runners.revoke_member_runners`), failing a job it was running as
+  `runner_lost`, so the row leaves the list and a re-added member must pair again.
 - Operators and the smoke test can create a pairing without the dashboard (sign-in needs Zer0):
   `scraper0 create-runner-pairing <tenant_slug> <email> [--name NAME]` prints the code; it adds the person as a
   `member` only when they have no membership in that tenant (A18).
@@ -436,6 +448,7 @@ scraper0 agent run [--browser auto|chrome|chromium] [--headless] [--allow-host H
 scraper0 agent status
 scraper0 agent unpair
 scraper0 agent demo-page [--port 8765]
+scraper0 agent login <site_id> [--timeout 600] […]          (Phase 2: P2.4)
 (every agent command also takes --home DIR)
 ```
 
@@ -582,8 +595,8 @@ VPN-only hosts are reachable from there. The guard therefore moves to the runner
      Playwright's `route_web_socket` (the locked Playwright, 1.65, has it; the guard is skipped on a Playwright
      without it): a socket to an address the guard allows is connected to its server, any other is closed with
      code 1008 and never sent. Trade-off: this replaces `window.WebSocket` in those tabs with Playwright's mock,
-     which a site can detect. Harmless in Phase 1; to be evaluated before LinkedIn
-     ([roadmap.md](roadmap.md), Phase 2 entry gate).
+     which a site can detect. Decided for Phase 2 (A47): kept as it is, for plan jobs and the sign-in tab too
+     ([WebSocket guard](#p212-websocket-guard-decided)).
   4. **Where the page ends.** A top-level navigation whose final URL is on another host or port than the job
      URL's fails the job with `off_site_redirect`, and no HTML is returned. The comparison follows the same-site
      rule: hosts are compared lower-cased and in their ASCII (IDNA) form, one leading `www.` may differ, and an
@@ -639,7 +652,8 @@ Real in Phase 1:
   "Set up a test action for another site" (the human test adds the `127.0.0.1` demo site this way).
 
 Labelled, non-functional stubs (each carries a "Coming soon" badge and is disabled):
-- a **Site sign-ins** column: "Sign-in status per site (LinkedIn, X) will show here";
+- a **Site sign-ins** column: "Sign-in status per site (LinkedIn, X) will show here" (real from Phase 2:
+  [Dashboard](#p211-dashboard));
 - a **Queue while offline** switch on the page header: "Scheduled refreshes will be able to wait for a runner";
 - a **Failures and repair** card: "Failed runs with the step, the reason and a screenshot, and one-click repair".
 
@@ -655,13 +669,618 @@ Phase 4 adds queuing for exactly one case (A7): a `site_refresh` of a local **li
 action keep answering from the stored items meanwhile. Interactive reads, lookups and every write never queue: a
 write that runs hours after it was asked for is a different action from the one the caller meant.
 
+## Phase 2: local plans, sign-in state, pacing and redaction
+
+Phase 2 makes the runner read signed-in sites: a locked **lookup action plan** (`core/action_plans.py`) marked
+`run_on: local` runs on the named person's runner, in the dedicated profile where they signed in, with zero AI.
+The first such plans are LinkedIn's `read_profile`, `read_company` and `search_people`, shipped as drafts. Around
+them: the runner strips tokens from everything it sends, reports a logged-out profile instead of logging in, and
+the server paces how fast a caller can use a person's account. Everything in Phase 1 stays as written above unless
+this section changes it. Build slices and the gate: [roadmap.md](roadmap.md) "Phase 2".
+
+### P2.1 What leaves the machine (redaction)
+
+**Decision (the user, at the Phase 1 gate; replaces the open A30): strip on the machine.** Before the runner sends
+anything to scraper0 (a result, a failure report, a progress message) it removes login tokens and private session
+data from it, and it writes the same redacted form to its own log lines. The server never receives the raw form, so
+it cannot leak it. What a job may return is also cut down at the source (A39):
+
+| Job | What it returns |
+|---|---|
+| `plan` (Phase 2) | The plan's `output` (its extract steps mapped by `output`), whether the session check passed, the redacted final URL, and only the network calls the plan declares under `capture` (default: none). Never HTML, screenshots, cookies, captured headers or request bodies. |
+| `render` (Phase 1) | `RenderWire` as before, every part of it redacted. **Refused on a site that has a sign-in** (any version of any of the site's plan actions has a `session` step): 422 `action_failed`, `reason: "signed_in_site"`, no job; creating a render action on such a site is 422 `invalid_input`. Rendering the signed-in pages of LinkedIn would return the whole page and its calls, which is what this decision rules out. |
+
+**The module.** `src/scraper0/core/redact.py`, standard library only, imports nothing from scraper0 (the agent and
+the server both use it):
+
+```python
+MARK = "[redacted]"
+MIN_SECRET_CHARS = 8                 # exact values shorter than this are not searched for (too many false hits)
+
+def is_secret_name(name: str) -> bool
+class Redactor:
+    def __init__(self, secrets: Iterable[str] = ()): ...   # exact values to remove anywhere (cookie values, raw_secret_values)
+    def text(self, s: str | None) -> str | None             # free text: exact values, value shapes, name=value pairs, URLs inside it
+    def url(self, u: str | None) -> str | None              # userinfo dropped; query/fragment params by name; then text()
+    def html(self, h: str | None) -> str | None             # hidden inputs and meta tags; then text() (covers inline JSON and <code> blobs)
+    def body(self, s: str | None, content_type: str = "") -> str | None   # JSON → value(); form-urlencoded → by name; else text()
+    def headers(self, h: dict) -> dict                      # secret names dropped; other values through text()
+    def value(self, v):                                     # JSON-like data, recursively: secret keys → MARK; strings → text()/url()
+GENERIC = Redactor()                                        # no exact values: the second pass at the client's door, and the logs
+```
+
+**Rules.** Every replacement writes `[redacted]` in place of the value and keeps the name, so a reader sees that
+something was removed and where.
+
+1. **Secret names** (`is_secret_name`, case-insensitive; a leading `__Secure-` or `__Host-` is ignored):
+   - the exact names `cookie`, `set-cookie`, `authorization`, `proxy-authorization`, `li_at`, `li_rm`, `li_a`,
+     `liap`, `bcookie`, `bscookie`, `lidc`, `jsessionid`, `phpsessid`, `asp.net_sessionid`, `connect.sid`, `sid`,
+     `ssid`, `hsid`, `apisid`, `sapisid`, `sessid`, `sidstring`, `_csrf`, `authenticity_token`;
+   - any name whose letters and digits, joined and lower-cased, contain `csrf`, `xsrf`, `token`, `secret`,
+     `password`, `passwd`, `sessionid`, `apikey`, `accesskey`, `privatekey`, `authorization`, `authenticity`,
+     `jsessionid` or `cookie` (so `csrfToken`, `loginCsrfParam`, `x-csrf-token`, `access_token`, `apiKey`);
+   - any name that, split into words at `-`, `_`, `.`, spaces and lower→upper case changes, has a word equal to
+     `auth`, `session`, `sid`, `pwd`, `otp`, `bearer`, `signature` or `sig` (so `auth_code`, `sessionCount`; not
+     `author`, `authorName`, `headline`, `keywords`, `origin`, `trk`).
+2. **Value shapes**, anywhere in a string: `Bearer <token>` and `Basic <base64>` (the scheme is kept); a JWT
+   (`eyJ…`.`…`.`…`); LinkedIn's `JSESSIONID`/CSRF value shape `ajax:` followed by 6 or more digits; LinkedIn's
+   `li_at` value shape `AQE` followed by 30 or more of `[A-Za-z0-9_-]` (A40).
+3. **Name-value pairs in text**: `name=value` (cookie strings, inline scripts: `csrfToken = "…"`), and JSON-style
+   `"name": "value"` with the quotes written as `"`, `\"` or `&quot;` (inline JSON and LinkedIn's `<code>` data
+   blobs), where `name` is a secret name: the value is replaced. A bare `Name: value` in prose is not touched.
+4. **Exact values**: every string in `secrets` of at least `MIN_SECRET_CHARS` characters, wherever it appears,
+   also in its URL-encoded form. For a job the agent passes the render's `raw_secret_values` and the profile's
+   session cookie values for the job's site (`LocalBrowser.cookie_secrets`: cookies whose name is a secret name,
+   or whose value is at least 16 characters with no whitespace and at least one letter and one digit; quoted
+   values are added with and without their quotes). These values are read on the machine and never sent, logged
+   or stored.
+5. **URLs** (`url()`, and every `http(s)://…` run inside free text): userinfo is removed; each query and fragment
+   parameter with a secret name gets `[redacted]` as its value; then rules 2–4 apply to the rest. Evidence URLs,
+   progress messages, final URLs and captured call URLs all go through this.
+6. **HTML** (`html()`): in every `<input>` tag of `type="hidden"`, the `value` is replaced when its `name` or `id`
+   is a secret name, or when the value matches rule 2, or when it is a token-like run of 16 or more
+   `[A-Za-z0-9+/=_:.-]` characters; in every `<meta>` tag whose `name`, `property` or `http-equiv` is a secret
+   name (`csrf-token`, `_csrf`), the `content` is replaced; then `text()` runs on the whole document.
+7. **Structured data** (`value()`, used for bodies that parse as JSON, plan output, evidence): a key that is a
+   secret name gets `[redacted]` whatever its value (object, list or scalar); other strings go through `url()` when
+   they start with `http://` or `https://`, else `text()`.
+8. **Headers** (`headers()`): a header with a secret name is dropped (as `clean_headers` does); other values go
+   through `text()`.
+
+`Redactor` never raises: a string it fails to process becomes `[redacted]` (fail closed). It is idempotent
+(`r.text(r.text(x)) == r.text(x)`) and leaves text with no secret in it byte for byte unchanged. Plain profile
+content (names, headlines, locations, company facts) passes through untouched (tested).
+
+**Where it is applied.** The agent has two doors to the outside: the `AgentClient` calls and stderr (it writes no
+file outside its home, and `agent login` sends only a site id and a state).
+
+| What | Where | Redactor |
+|---|---|---|
+| `RenderWire`: `html`, `final_url`, every captured call's `url`, `body`, `response`, `headers`, `response_headers` | `agent.wire.to_wire(r, redactor)` | the job's (rule 4 with the render's `raw_secret_values` and the site's cookie secrets) |
+| `PlanWire`: `output`, `final_url`, `calls[].url`, `calls[].response` | `agent.plans.to_plan_wire(run, redactor)` | the job's |
+| `fail`: `message` and `evidence` | `agent.loop`, before `client.fail` | the job's |
+| `progress`: `message` and `data` | `agent.loop` and the plan's progress callback | the job's |
+| every body `AgentClient.progress`, `.complete` and `.fail` send | inside `AgentClient` (the door) | `GENERIC`, a second pass whatever the caller did |
+| every stderr line (`agent_claimed url=…`, `agent_job_done`, hints) | `agent.loop.emit` and `agent.cli` messages | `GENERIC` |
+
+The server makes a third, cheap pass (defence in depth, small fields only): `runners.fail` runs `GENERIC.text` on
+the message and `GENERIC.value` on the evidence, and `runners.complete` of a plan job runs `GENERIC.value` on
+`output` and `calls`. Render HTML is not re-scanned on the server.
+
+### P2.2 Local action plans
+
+**Which plans can run locally** (A41; `core.action_plans.local_problem(plan) -> str | None`, the reason, or None):
+- `mode` is `lookup` (writes are Phase 3);
+- no step uses AI and no `captcha` step (`uses_ai(plan)` is false): zero tokens on the runner, and a captcha in a
+  person's own session is a reason to stop, not to solve;
+- no `auth` fields: credentials are never sent to a runner (A28); the profile is the credential;
+- no `upload` step (a file download on the person's machine is not needed by reads);
+- a `session` step, if any, has a `logged_in` condition. Its `login` steps, if any, are never run on a runner.
+
+The reverse rule, `core.action_plans.cloud_problem(plan) -> str | None`: a plan whose `session` step has a
+`sign_in` descriptor and no `login` steps can sign in only on a person's machine, so it cannot run on the cloud.
+
+**Plan language additions** (`core/action_plans.py`; existing plans validate and behave exactly as before, A42):
+
+| Addition | Meaning |
+|---|---|
+| `{site.base_url}` in any template | The site's `base_url` (no trailing slash). `ActionRunner(…, site={"base_url": …})`; the cloud runner (`services/site_runs.run_action`) passes it too. Shipped plans build every URL from it, so the same plan runs against the real site and the test fixture. |
+| input `"normalize": {"pattern": "<regex>"}` | The trimmed value must fully match the regex, which must contain a named group `value`; the input becomes that group's text. It replaces `pattern` (both on one input is a PlanError). Normalising its own result must give the same result (the agent runs `check_inputs` again on the queued input). |
+| goto `"encode": true` | Every value substituted into this step's `url` from `input.*`, `vars.*` or `output.*` is percent-encoded with `urllib.parse.quote(str(value), safe="")`; `site.*` and literal text are not. |
+| session `"sign_in": {"url", "check_url"}` | Where a person signs in by hand, and a page where `logged_in` can be checked. Templates may use only `{site.base_url}`. With `sign_in`, `login` may be omitted. |
+| extract `"each": "<css>"`, `"max": n` | The step reads one record per element matching `each` inside its target (at most `max`, default 25, at most 100): `vars[into]` is a list of objects. A row missing a `required` field is dropped, not a failure. |
+| extract field `"css": ["a", "b", …]` | Ordered alternatives: the first selector that matches wins. |
+| extract field `"url": true` | The value (usually `attr: "href"`) is resolved against the page URL and its query and fragment are dropped. |
+| output `"type": "list"` | The value is passed through as a list (schema: an array of objects). |
+| plan `"capture": [{"url": "<glob>", "method"?: "GET", "max"?: 5}]` | Local runs only: responses to matching same-site requests (by the same-site rule against `site.base_url`) are kept as `PlanCall`s, at most 20 in all, bodies over 500 KB as `null`. The cloud runner ignores it. At most 10 entries. |
+| `LocalStop(code, message, step=None, evidence=None)` | A `PlanError` that stops a local run with a runner error code. `_one` re-raises it unchanged (never re-worded or wrapped). |
+
+New functions and runner modes:
+
+```python
+# scraper0/core/action_plans.py
+class LocalStop(PlanError): ...          # .code, .message, .step, .evidence
+def local_problem(plan: dict) -> str | None
+def cloud_problem(plan: dict) -> str | None
+def has_session(plan: dict) -> bool
+def sign_in_descriptor(plan: dict, base_url: str) -> dict | None
+    # → {"sign_in_url", "check_url", "logged_in"} rendered with site.base_url, or None (no session, or no sign_in)
+def static_goto_urls(plan: dict, input: dict, site: dict) -> list[str]
+    # the goto URLs whose templates use only site.*, input.* and today, rendered (encode applied); for the server's check
+def check_condition(page, cond: dict, site: dict | None = None, timeout_ms: int = 0) -> bool
+    # a plan condition evaluated on any page (agent login)
+
+class ActionRunner:
+    def __init__(self, plan, input=None, auth=None, *, ..., site: dict | None = None, login: str = "run",
+                 on_goto: Callable[[str, str], None] | None = None,       # (step id, url) before a goto; may raise LocalStop
+                 after_goto: Callable[[str, str, str], None] | None = None): ...   # (step id, url, page.url) after it
+    def run_in_context(self, context, allowed: Callable[[str], bool]) -> dict
+        # a local run: ONE new tab of an existing (persistent) context; no storage state, no state store, no new
+        # context; the tab is routed with the plan's `block` globs and `allowed`; the tab is closed at the end, the
+        # context is not. Sets .final_url and .calls (the captured PlanCalls).
+    final_url: str | None
+    calls: list[dict]
+```
+
+With `login="report"` (every local run) a `session` step whose `logged_in` condition is false raises
+`LocalStop("runner_needs_login", …, step=<session step id>)` and never runs `login` steps. With `login="run"` (the
+cloud, unchanged) a `session` step that has no `login` steps and whose check fails raises a `PlanError`: "this plan
+signs in only on a person's local runner".
+
+**Calling a local plan** (`/v2`, the same endpoint as every lookup):
+
+```
+POST /v2/sites/linkedin-com/actions/read_profile/read
+{"input": {"profile": "https://www.linkedin.com/in/williamhgates/"}, "run_as": "asha@smalltech.in", "timeout_s": 60}
+→ 200 {"data": {"site_id", "action", "version", "output": {…the plan's output…}, "job_id", "run_as",
+                "calls"?: [PlanCall]}}                // "calls" only when the plan declares capture and some were kept
+→ 202 {"data": {"job_id"}}
+→ 404 runner_not_found | 503 runner_offline | runner_busy | runner_lost | runner_needs_login
+→ 429 {"error": {"code": "runner_rate_limited", "message", "retry_after_s": 14, "limit": "interval" | "daily"}}
+      + header Retry-After: 14                         // no job
+→ 422 action_failed (reason: a runner code, with job_id; or plan_not_local, with no job) | 422 invalid_input
+```
+
+The server's checks, in this order, before anything is queued (`site_calls._read_local`):
+1. `timeout_s`, `input` an object, `auth` refused, `run_as` a string (as Phase 1).
+2. For a plan: the locked plan passes `local_problem` (else 422 `action_failed`, `reason: "plan_not_local"`, no
+   job: a version locked before the rule existed); `check_inputs(plan, input, None)` (else 422 `invalid_input`);
+   every URL of `static_goto_urls` is a page of the site by `same_site_url` (else 422 `invalid_input`: "the input
+   makes the plan open a page outside {base_url}"). For a render action: `signed_in_site` refusal, then the URL and
+   options as in Phase 1.
+3. `run_as` → a paired, online runner (404 `runner_not_found` | 503 `runner_offline`).
+4. Pacing: `pacing.reserve` ([Pacing](#p25-pacing)) → 429 `runner_rate_limited`.
+5. Queue and wait (as Phase 1).
+
+There is **no fail-fast on a known logged-out session** (A44): `runners.sessions` can be stale (the person may have
+signed in in the runner's window since), so the job is queued and the runner's own check decides.
+
+**Job input and RunnerJob.** The queued `site_lookup` job's input is
+`{"site_id", "action", "version", "data": <the normalised input>, "run_as", "local": {"type": "plan",
+"options": {"timeout_s": 90}, "base_url": "<the site's base_url>"}}`. The plan is not copied into the job: the claim
+loads it from the locked version (`action_versions` by site, action and version). The runner gets:
+
+```
+RunnerJob (plan) = {"id", "kind": "site_lookup", "type": "plan", "site_id", "action", "version",
+                    "input": {…normalised input…}, "plan": {…the version's plan…} | null,
+                    "site": {"base_url": "https://www.linkedin.com"},
+                    "options": {"timeout_s": 90}, "deadline_s": 135}
+```
+
+`deadline_s = options.timeout_s + 45` as for renders (90 s for every plan job in Phase 2, A54). `plan` is `null` only if the version vanished between queue
+and claim; the agent then fails `invalid_plan`. No credential is ever in a RunnerJob.
+
+**On the runner** (`agent.loop` → `LocalBrowser.run_plan`):
+1. `agent.plans.check_plan_job(job)`: `plan` validates (`action_plans.validate`) and passes `local_problem`;
+   `site.base_url` passes `strict_url`; `input` passes `check_inputs` → else `invalid_plan`, nothing opened.
+2. `ActionRunner(plan, input, None, ai=None, state=None, site={"base_url"}, login="report", on_goto, after_goto,
+   deadline_s=timeout_s).run_in_context(<the guarded persistent context>, browser.allowed)` on the browser thread.
+   - `on_goto`: the URL must pass `check_job_url`, be a page of the site by `core.urls.same_site_url(url,
+     base_url)`, and pass the SSRF guard → else `LocalStop("url_blocked", step=<id>, evidence={"url"})`.
+   - `after_goto`, and once more when the plan ends: the tab's URL must be on the site (`browser.on_site(base_url,
+     page.url)`) → else `LocalStop("off_site_redirect", evidence={"url", "final_url"})`; the plan's output is not
+     built.
+   - every request of the tab passes the Phase 1 guard (route, CDP `Fetch`, WebSocket route), and every tab that
+     appears during the run is closed at its end, as for renders.
+3. The result is built and redacted (`to_plan_wire`), and the output capped at 1 MB encoded (`result_too_large`).
+
+```
+PlanWire = {"output": {…},
+            "session": "ok" | null,          // "ok": the plan has a session step and its check passed; null: no session step
+            "final_url": str,                 // redacted
+            "calls": [PlanCall],              // [] unless the plan declares capture
+            "stats": {"outcomes", "alternatives", "targets", "retries", "failed_step": null, "ms", "ai_calls": 0}}
+PlanCall = {"method", "url", "status": int, "content_type", "response": str | null}     // redacted; no headers, no request body
+```
+
+**`complete` for `type: plan`** (`runners._result_problem`): the result is an object whose keys are a subset of
+`output`, `session`, `final_url`, `calls`, `stats` (anything else, `html` for instance, is `invalid_result`);
+`output` is an object; `session` is `"ok"` or `null`; `final_url` is a string; `calls` is a list of at most 20
+objects, each with a string `url` and an integer `status`; `stats` is an object whose `ai_calls`, when present, is
+0 ("a local plan must not call AI"). The job is stored as
+`result = {"data": output, "plan_run": {"session", "final_url", "calls", "stats"}, "runner": {…}}`, after the
+server's redaction pass. `/v2` returns `data` as `output`, and `plan_run.calls` as `calls` when it is not empty.
+
+#### Failures of a local plan
+
+Runner codes added for plan jobs (each reaches `/v2` like the Phase 1 codes: 422 `action_failed` with `reason`,
+except `runner_needs_login`, 503):
+
+| Code | `step` | `message` | `evidence` | `/v2` |
+|---|---|---|---|---|
+| `runner_needs_login` | the session step's id | "{site_id}: this runner's Chrome profile is not signed in. Sign in in the runner's window, or stop the runner and run: uv run scraper0 agent login {site_id}" | `{"url", "title"?}` (the page the check ran on, redacted) | 503 |
+| `plan_failed` | the failed step's id | the plan's own `message` for that step, else the runner's ("no element matched …", "LinkedIn shows no profile at that address"), redacted | `{"url", "title"?}` | 422 |
+| `url_blocked` | the goto step's id | "the plan tried to open {url}, which is not a page of {base_url}" or "… not a public address as seen from this machine" | `{"url"}` | 422 |
+| `off_site_redirect` | the goto step's id, or null when the plan ended there | as Phase 1 | `{"url", "final_url"}` | 422 |
+| `job_timeout` | the step that was running | "the plan did not finish within {n}s" | `{"url"}` | 422 |
+| `invalid_plan` | none | why the job's plan, input or base URL was refused | none | 422 |
+| `result_too_large` | none | the output size and the 1 MB limit | none | 422 |
+| `browser_unavailable`, `cancelled`, `unsupported_job` | as Phase 1 | | | 422 |
+
+Server refusals before queueing (not job `error_code`s): `runner_rate_limited` (429, `retry_after_s`, `limit`),
+`plan_not_local` (422 `action_failed` `reason`), `signed_in_site` (422 `action_failed` `reason`, render actions).
+The `title` is the page's `<title>`, at most 200 characters, redacted. No HTML, screenshot or captured call is ever
+in a failure (Phase 3 adds screenshots for writes).
+
+### P2.3 `run_on` per site and per action
+
+`sites.run_on` (`cloud` | `local`, default `cloud`) is the default for actions **created later** on that site; it
+does not change existing actions. `site_actions.run_on` decides where a call runs.
+
+```
+PATCH /v2/sites/{site_id}                  (tenant admin)
+      {"run_on"?: "cloud" | "local", "pacing"?: {"min_interval_s"?: int | null, "daily_cap"?: int | null}}
+      → 200 {"data": Site} | 404 site_not_onboarded | 422 invalid_input | 403 forbidden
+PATCH /v2/sites/{site_id}/actions/{name}   (tenant admin)
+      {"run_on": "cloud" | "local"}
+      → 200 {"data": Action} | 404 site_not_onboarded | 404 action_not_available | 422 invalid_input | 403 forbidden
+```
+
+An unknown key, a wrong type or an empty body is 422 `invalid_input`. Rules for an action's `run_on` (each refusal is
+422 `invalid_input` with the reason in the message):
+
+| Action | `local` | `cloud` |
+|---|---|---|
+| render | (always) | refused: "a render action runs only on a local runner" |
+| plan, mode `lookup` | allowed when the locked version's plan (if any) passes `local_problem` | allowed when the locked version's plan (if any) passes `cloud_problem` |
+| plan, mode `write` | refused (Phase 3) | (always) |
+| learned list, code | refused: "only lookup plans and render actions can run on a local runner" | (always) |
+
+- **Lock** (`POST …/versions/{n}/lock`) checks the version against the action's current `run_on`: a local action's
+  version must pass `local_problem`, a cloud action's must pass `cloud_problem`; else 422 `invalid_input` ("version
+  {n} cannot run on a local runner: it has a captcha step", "… can sign in only on a person's machine: set run_on
+  local first"). Drafts are stored whatever they hold; only locking is refused.
+- **Create** (`POST /v2/sites/{site_id}/actions` with a `plan`): `run_on` may be sent; when it is not, a lookup plan
+  gets `local` if the site's `run_on` is `local` and the plan passes `local_problem`, or if the plan fails
+  `cloud_problem`; else `cloud`. An explicit value that breaks the table above is 422. A learned list action with
+  `"run_on": "local"` is 422. Render actions as in Phase 1, plus the `signed_in_site` refusal (A39).
+- **Recipe export/import** carries `run_on` for plan actions too; import restores it under the same rules (422 when
+  it does not fit).
+- `Site` and `SiteSummary` gain `run_on`; `Site` also gains `has_sign_in` (bool: rule of A39) and
+  `pacing` = `{"min_interval_s", "daily_cap", "limits": {"min_interval_s", "daily_cap"}}` (the effective values and
+  the built-in limits). The contract of a local plan action has `"run_as": "<member email>"` in its curl body.
+- Like locking (A13), any tenant admin can change these settings of a shared site (A43).
+
+### P2.4 Sign-in state
+
+`runners.sessions` = `{site_id: {"state": "ok" | "logged_out", "checked_at": "<ISO-8601 UTC>"}}`, keyed by the
+server's `site_id` (never a name the runner sends). Written, under a row lock on the runner
+(`SELECT … FOR UPDATE`; the JSON is reassigned as a new dict), by:
+
+| Event | Writes |
+|---|---|
+| `complete` of a plan job whose result has `session: "ok"` | `{"state": "ok"}` for the job's site |
+| `fail` of a job with code `runner_needs_login` | `{"state": "logged_out"}` for the job's site |
+| `POST /v1/runner/sessions/{site_id}` from `agent login` | the state it sends |
+
+`Runner.sessions` in `GET /v1/runners` shows it; `/app/runners` shows it as badges.
+
+**Runner protocol additions** (runner token, as every `/v1/runner/` call; both mark the runner seen):
+
+```
+GET  /v1/runner/sites/{site_id}/sign-in
+     → 200 {"data": SignIn} | 404 site_not_onboarded | 404 sign_in_unknown
+POST /v1/runner/sessions/{site_id}        {"state": "ok" | "logged_out"}
+     → 200 {"data": {"sessions": {…the runner's sessions…}}} | 404 site_not_onboarded | 404 sign_in_unknown
+     | 422 invalid_input
+SignIn = {"site_id", "base_url", "sign_in_url", "check_url", "logged_in": <plan condition>,
+          "source": "locked" | "shipped", "action": "<action name>"}
+```
+
+`SignIn` comes from `action_plans.sign_in_descriptor` of, in order: the locked versions of the site's `local` plan
+actions (by action name), then the site's shipped plans (`site_plans/<site_id>/`, through `sites.PLAN_ACTIONS`), so
+`agent login linkedin-com` works before the drafts are locked (A45). Both URLs are checked on the server with
+`same_site_url` against the site's `base_url`; a descriptor that fails is skipped.
+
+**`scraper0 agent login <site_id>`** (new agent command):
+
+```
+scraper0 agent login <site_id> [--timeout 600] [--browser auto|chrome|chromium] [--allow-host HOST:PORT]…
+                               [--headless] [--home DIR]          # --headless: tests only (no one can sign in)
+```
+
+1. Loads the pairing (exit 1 as `run`), calls `GET /v1/runner/sites/{site_id}/sign-in` (401/426 → exit 2; 404 →
+   exit 1 "scraper0 knows no sign-in page for {site_id}").
+2. Checks both URLs on the machine: `check_job_url`, `same_site_url(url, base_url)` and the SSRF guard (with only
+   this command's own `--allow-host`) → exit 1 "the server sent a sign-in address that is not on {site_id}".
+   Nothing the server sends widens the guard.
+3. Starts the browser on the profile → exit 3 when it cannot (a profile in use by `agent run` says: "the runner's
+   Chrome profile is open in another process: stop `scraper0 agent run` first").
+4. `LocalBrowser.sign_in(descriptor, timeout_s, poll_s=2)`: opens a guarded tab at `check_url` and evaluates
+   `logged_in` (`check_condition`, up to 15 s). Already signed in → prints "already signed in to {site_id}",
+   reports `ok`, exit 0. Otherwise it navigates the tab to `sign_in_url`, brings the window to the front, prints
+   "Sign in to {site_id} in the Chrome window that opened (waiting up to {n} min)…", and every 2 s evaluates
+   `logged_in` (no wait) on every tab of the window whose URL is on the site. The person may go anywhere public in
+   that window (a two-step check, a single-sign-on page): every request passes the guard, and nothing of the tab
+   is sent.
+5. Signed in → `POST /v1/runner/sessions/{site_id} {"state": "ok"}`, prints "signed in: this runner will read
+   {site_id} as you", closes the browser, exit 0. Not signed in within `--timeout`, or every tab of the window was
+   closed → exit 4, nothing reported.
+
+Exit codes: 0 signed in; 1 not paired, insecure config, unknown site or a refused descriptor; 2 token rejected or
+server unreachable; 3 browser unavailable; 4 not signed in in time.
+
+### P2.5 Pacing
+
+A caller must not be able to burn a person's account. Pacing is per (**person**, site): the person is the runner's
+`users.id` (the same account in every tenant they belong to), the site is the job's `site_id`. It applies to every
+local job (render and plan) and is enforced on the server at submit, after the runner was resolved online and
+before the job is queued (A46).
+
+| Site | Minimum interval between jobs | Jobs per person per day |
+|---|---|---|
+| `linkedin-com` (built in) | 20 s, an admin may raise it up to 3600 s | 80, an admin may lower it to 1 |
+| any other site (default) | 0 s, up to 3600 s | 1000, down to 1 |
+
+The built-in values are limits, not just defaults: `PATCH /v2/sites/{site_id}` `{"pacing": {…}}` accepts only
+stricter values (a larger interval, a smaller cap; integers, not booleans), and `null` returns a field to the
+built-in value; anything looser or out of range is 422 `invalid_input` naming the limit. A "day" is the calendar
+day in Asia/Kolkata. A job counts when it is queued, whatever its outcome (a job that then fails `runner_offline`
+still counts): the page may already have been opened.
+
+**Where the counters live:** a new table `runner_pacing` (one row per person and site), changed by one conditional
+`UPDATE`, which is atomic on Postgres (row lock, the `WHERE` re-checked after a wait) and on SQLite (one writer):
+
+```python
+# scraper0/services/pacing.py
+@dataclass(frozen=True)
+class Limits:
+    min_interval_s: int
+    daily_cap: int
+BUILTIN: dict[str, Limits] = {"linkedin-com": Limits(20, 80)}
+DEFAULT = Limits(0, 1000)
+MAX_INTERVAL_S = 3600
+
+def builtin(site_id: str) -> Limits
+def effective(site) -> Limits                    # the site's own values (sites.pace_*), never looser than builtin()
+def check_setting(site_id: str, value) -> dict   # the PATCH body's "pacing" → column values; SiteError(422) when looser
+def reserve(user_id: str, site_id: str, limits: Limits, at: datetime | None = None) -> None
+    # SiteError(429, "runner_rate_limited", message, retry_after_s=n, limit="interval" | "daily")
+```
+
+`reserve`:
+1. In its own short session, insert the `(user_id, site_id)` row if it is missing (an `IntegrityError` from a
+   concurrent insert is ignored).
+2. One statement: `UPDATE runner_pacing SET last_job_at = :at, day = :today, day_count = CASE WHEN day = :today
+   THEN day_count + 1 ELSE 1 END WHERE user_id = :u AND site_id = :s AND (last_job_at IS NULL OR last_job_at <=
+   :at - min_interval) AND (day <> :today OR day_count < :cap)`. One row changed → allowed.
+3. No row changed → read the row and refuse: `limit: "interval"` with `retry_after_s = ceil(last_job_at +
+   min_interval − at)` (at least 1), or `limit: "daily"` with the seconds to the next midnight in Asia/Kolkata;
+   when both hold, `daily`. Logs `local_call_refused` with `code=runner_rate_limited`. The message names the site,
+   the limit and the wait: "linkedin-com allows one read every 20 s per person: try again in 14 s".
+
+`routes_v2` sets the `Retry-After` header from `retry_after_s` on a 429.
+
+### P2.6 Migration `0006_local_plans` (revises `0005`)
+
+New columns on `sites` (via `op.batch_alter_table`, SQLite):
+
+| Column | Type | Notes |
+|---|---|---|
+| `run_on` | String(8) NOT NULL, default and server default `cloud` | the default for new actions |
+| `pace_min_interval_s` | Integer, nullable | NULL = the built-in value |
+| `pace_daily_cap` | Integer, nullable | NULL = the built-in value |
+
+New table `runner_pacing`:
+
+| Column | Type | Notes |
+|---|---|---|
+| `user_id` | String(32) FK `users.id` ON DELETE CASCADE | primary key, part 1 |
+| `site_id` | String(255) FK `sites.site_id` ON DELETE CASCADE | primary key, part 2 |
+| `last_job_at` | TS, nullable | the last job queued |
+| `day` | String(10) NOT NULL, default `""` | the Asia/Kolkata date of `day_count`, `YYYY-MM-DD` |
+| `day_count` | Integer NOT NULL, default 0 | jobs queued on `day` |
+
+A working `downgrade` drops the table and the three columns. `uv run alembic check` reports no drift on SQLite and
+on Postgres, and `alembic downgrade 0005` followed by `alembic upgrade head` works on both (gate).
+
+### P2.7 Other server changes
+
+- **Revoke on removal** (A49): `routes_tenant.remove_member` calls `runners.revoke_member_runners(s, tenant_id,
+  user_id) -> int` in the same session after deleting the membership: every unrevoked runner of that person in that
+  tenant is revoked (`runners.revoke`: a running job fails `runner_lost`). The `runner_revoked` log carries
+  `reason=member_removed`.
+- **`runner_busy` is accurate** (A50): an unclaimed job past its deadline is `runner_busy` only when the runner has
+  a job in status `running` (`is_busy`); otherwise `runner_offline`, with the message "the local runner did not
+  pick up the job: it may have just been stopped. Start it with `scraper0 agent run`".
+- **Seeding**: `sites.PLAN_ACTIONS` gains a `run_on` element; the three LinkedIn plans are seeded as draft
+  version 1 of `local` actions on `https://www.linkedin.com` (site id `linkedin-com`, created with `run_on = local`
+  when the seed creates it). Seeding asserts that every shipped `local` plan passes `local_problem`. A changed
+  shipped plan becomes the action's next draft on the next start, as for SmartOne BLR.
+
+### P2.8 Agent changes
+
+```python
+# scraper0/agent/plans.py (new)
+@dataclass
+class PlanRun:
+    output: dict; session: str | None; final_url: str; calls: list[dict]; stats: dict
+def check_plan_job(job: dict) -> tuple[dict, dict, str]     # (plan, input, base_url); RenderError("invalid_plan")
+def to_plan_wire(run: PlanRun, redactor) -> dict             # PlanWire; RenderError("result_too_large") over 1 MB
+
+# scraper0/agent/browser.py (additions)
+class RenderError(Exception):            # gains .step (default None)
+class LocalBrowser:
+    def run_plan(self, plan: dict, input: dict, base_url: str, timeout_s: float = 90,
+                 progress: Callable[[str, dict], None] | None = None) -> PlanRun
+        # on the worker thread, in the persistent context, with the Phase 1 guards; past timeout_s + 15 the browser
+        # is treated as dead (job_timeout) as for renders. LocalStop → RenderError(code, …, step); a run stopped by
+        # its own deadline ("ran out of time") → RenderError("job_timeout", step=the step that was running); any
+        # other PlanError → RenderError("plan_failed", …, step=stats.failed_step)
+    def sign_in(self, descriptor: dict, timeout_s: float = 600, poll_s: float = 2.0,
+                on_wait: Callable[[], None] | None = None) -> bool
+    def cookie_secrets(self, url: str) -> list[str]            # rule 4 of P2.1; never sent or logged
+
+# scraper0/agent/wire.py
+def to_wire(r: RenderResult, redactor=None) -> dict          # redactor None → core.redact.GENERIC
+
+# scraper0/agent/client.py (additions; every job call body passes core.redact.GENERIC before it is sent)
+def sign_in_info(self, site_id: str) -> dict                 # GET /v1/runner/sites/{site_id}/sign-in → SignIn
+def report_session(self, site_id: str, state: str) -> dict   # POST /v1/runner/sessions/{site_id}
+```
+
+- `loop._handle` dispatches on `job["type"]`: `render` as Phase 1 (plus the redactor), `plan` as
+  [On the runner](#p22-local-action-plans), anything else `unsupported_job`. A failed plan job reports
+  `error.step` when the `RenderError` carries one. On `runner_needs_login` the agent prints the same hint as the
+  message. `run_once` accepts any browser with `render(…)` and `run_plan(…)`; `cookie_secrets` is optional (none
+  → no exact values).
+- `emit` passes every field through `GENERIC` (rule 5 covers the `url=` fields).
+- The protocol stays 1 (A53): a Phase 1 agent fails plan jobs as `unsupported_job` and does not redact; the
+  dashboard's "Add local runner" commands and `README.md` say to update the checkout.
+- **Imports** (A51): `scraper0/core/__init__.py` becomes lazy (PEP 562 `__getattr__`, the same public names);
+  `is_public_url`, `strict_url`, `same_site_url` and their helpers move to a new `core/urls.py` (standard library
+  only; `core/fetch.py` and `services/sites.py` import them from there and keep their old names, `core/render.py`
+  imports `is_public_url` from `core.urls`). Importing `scraper0.agent.cli`, `.loop`, `.browser`, `.plans`, `.wire`
+  and `.client` then loads none of `scraper0.db`, `scraper0.bootstrap`, `scraper0.services`, `scraper0.core.llm`,
+  `scraper0.core.llm_extract`, `scraper0.core.crawler`, `scraper0.core.captcha`, `curl_cffi` or `bs4` (bs4 is
+  imported only when a plan's extract step reads by `css`, at run time).
+
+### P2.9 Base URL strictness (bug fix)
+
+The Phase 1 gate found "Set up a test action" accepting `https://example.comhttps://example.com` and creating a site
+`example.comhttps`. `sites.parse_base_url(url, page=False)` is the shared onboarding path (`POST /v2/sites`, the
+seeds, recipe import, the runners page's test-action form) and now refuses, with 422 `invalid_input` and a message
+naming the problem, in this order (A48):
+
+1. not a string, blank, over 8192 characters or not valid text (as Phase 1);
+2. after trimming surrounding whitespace, anything `core.urls.strict_url` refuses: a backslash, whitespace or a
+   control character inside, userinfo (`user:pw@`), a scheme other than `http(s)`, no host, an IPv6 literal, a port
+   that is empty (`host:`), not digits or not 1–65535 → "base_url must be one http(s) address: {reason}";
+3. (base URLs only) a remainder after `scheme://host[:port]` that contains `//`, or the text `http:` or `https:`
+   (any case) anywhere after the leading scheme → "base_url must be one address; it looks like two were pasted
+   together ({the part from the second address})";
+4. a host that is not an IPv4 address in dotted-decimal form, not `localhost`, and not a name of at least two
+   labels whose last label is 2–63 letters or `xn--` followed by 1–59 of `[a-z0-9-]`, with no empty label →
+   "base_url must have a real host name (like example.com)".
+
+The site id, base URL and name are then built as before from the ASCII (IDNA) host, which is the same for every
+ASCII host. `site_id_of(url)` (the check of seed URLs, which are pages) calls `parse_base_url(url, page=True)`: rules
+1, 2 and 4 only, so a page URL may carry `//` or another address in its query.
+
+Must still pass (tested): `https://www.teameverest.ngo`, `https://mybharat.gov.in`, `https://www.ivolunteer.in`,
+`https://www.smartoneblr.com`, `https://www.linkedin.com` (the seeds); `https://example.com`,
+`https://www.example.com`, `https://www.com` (→ `www-com`), `https://foo-bar.com`, `http://127.0.0.1:8765/`,
+`http://127.0.0.1:<any port>` (test fixtures), `http://Sub.Example.co.uk:8080/`, `https://karmana.in/anything`,
+`http://www.karmana.in/`, `https://www.teameverest.ngo/events?x=1`, `https://acts.org`, `https://ex.org`,
+`https://portal.example.org`, `https://other.org`, `http://www.plain.example.org:8080`, `http://localhost:5001`.
+Must be refused: `https://example.comhttps://example.com`, `https://example.com:`, `https://example.com//x`,
+`https://example.com/?next=https://evil.org`, `https://user:pw@example.com`, `https://example.com\@evil.org`,
+`https://exa mple.com`, `https://intranet`, `https://example.123`, `https://example.com.`, `http://[::1]/`,
+`ftp://x`. Sites already stored are not touched (the junk `example.comhttps` row from the Phase 1 test stays
+until someone removes it from the database).
+
+### P2.10 Shipped LinkedIn read plans
+
+Three hand-written plans in `src/scraper0/site_plans/linkedin-com/`, seeded as drafts of `local` lookup actions on
+`linkedin-com` (P2.7). Nobody contacts LinkedIn while building or testing them: the selectors come from knowledge of
+LinkedIn's signed-in pages, prefer stable anchors (landmarks, headings, `href` shapes, visible text) with class-based
+alternatives after them, and are proven against a synthetic LinkedIn-like site written for the tests
+(`tests/fake_linkedin.py`). They may need adjusting at the human gate (A52): an edited JSON file becomes the action's
+next draft on the next server start (seeding), which an admin locks.
+
+Common to all three:
+- `"mode": "lookup"`, no `auth`, no captcha, no upload; every URL is built from `{site.base_url}`.
+- A `session` step right after the first `goto`, with `"key": "linkedin"`,
+  `"sign_in": {"url": "{site.base_url}/login", "check_url": "{site.base_url}/feed/"}`, no `login` steps, and
+  `logged_in` = visible any of `img.global-nav__me-photo`, `button.global-nav__primary-link-me-menu-trigger`,
+  `#global-nav`, `header.global-nav` (timeout 15 s), **unless** any of: the URL contains `/authwall`, `/login`,
+  `/uas/login`, `/checkpoint/` or `/signup`, or `input#session_key` or `form.login__form` is visible. A security
+  check page (`/checkpoint/`) therefore reports `runner_needs_login`: the person has to act in the window.
+- `expect` steps with the plan's own messages, so a missing page is `plan_failed` with a sentence, not a selector.
+- Waits use `"wait_until": "domcontentloaded"` on gotos and `wait_for` on the anchors, never a fixed sleep longer
+  than 2 s.
+
+| Plan (action, entity) | Input | URL | Output (all strings or null unless stated) |
+|---|---|---|---|
+| `read_profile` (`profile`) | `profile` (required): a profile URL or the handle alone. `normalize` pattern `(?i)^(?:https?://(?:[a-z]{2,3}\.)?(?:www\.)?linkedin\.com/in/)?(?P<value>[A-Za-z0-9\-_%]{3,100})/?(?:[?#].*)?$`; example `williamhgates` | `{site.base_url}/in/{input.profile}/` | `profile_url` (template `{site.base_url}/in/{input.profile}/`), `handle`, `name` (required), `headline`, `location`, `followers`, `connections`, `about`, `current_title`, `current_company` |
+| `read_company` (`company`) | `company` (required): a company URL or its slug. `normalize` pattern `(?i)^(?:https?://(?:[a-z]{2,3}\.)?(?:www\.)?linkedin\.com/company/)?(?P<value>[A-Za-z0-9\-_%]{2,100})(?:[/?#].*)?$`; example `microsoft` | `{site.base_url}/company/{input.company}/about/` | `company_url` (template `{site.base_url}/company/{input.company}/`), `slug`, `name` (required), `tagline`, `overview`, `website`, `industry`, `company_size`, `headquarters`, `founded`, `specialties`, `followers` |
+| `search_people` (`person`) | `keywords` (required, at most 200 characters); example `product manager bangalore` | `{site.base_url}/search/results/people/?keywords={input.keywords}&origin=GLOBAL_SEARCH_HEADER` with `"encode": true` | `keywords`, `results` (`type: list`, possibly empty): `[{"name", "profile_url", "headline", "location"}]`, at most 10 |
+
+Steps and anchors (the generator writes the JSON; each target lists the alternatives in this order):
+- **read_profile**: `open` goto → `session` → `found` expect visible `main h1` | `h1.text-heading-xlarge`
+  (message "LinkedIn shows no profile at that address") → `top` extract in `main`: `name` css `h1` (required);
+  `headline` css [`div.text-body-medium.break-words`, `main section div.text-body-medium`]; `location` css
+  [`span.text-body-small.inline.t-black--light.break-words`, `main section span.text-body-small`]; `followers`
+  regex `([\d,.]+[KM]?)\s+followers`; `connections` regex `(\d+\+?)\s+connections` → `about` extract (optional) in
+  `section:has(#about)`: css [`div.inline-show-more-text span[aria-hidden='true']`,
+  `div.display-flex.ph5.pv3 span[aria-hidden='true']`] → `experience` extract (optional) in
+  `section:has(#experience)`: `current_title` css [`li.artdeco-list__item div.t-bold span[aria-hidden='true']`,
+  `li div.t-bold span`], `current_company` css [`li.artdeco-list__item span.t-14.t-normal span[aria-hidden='true']`,
+  `li span.t-14 span`].
+- **read_company**: `open` goto → `session` → `found` expect visible `main h1` (message "LinkedIn shows no company
+  at that address") → `top` extract in `main`: `name` css `h1` (required); `tagline` css
+  [`p.org-top-card-summary__tagline`, `main h1 ~ p`]; `followers` regex `([\d,.]+[KM]?)\s+followers`; and by
+  visible text, which is steadier than classes on the About tab: `overview` regex `Overview\s*\n\s*(.+)`, `website`
+  regex `Website\s*\n\s*(\S+)`, `industry` regex `Industry\s*\n\s*(.+)`, `company_size` regex
+  `Company size\s*\n\s*(.+)`, `headquarters` regex `Headquarters\s*\n\s*(.+)`, `founded` regex
+  `Founded\s*\n\s*(\d{4})`, `specialties` regex `Specialties\s*\n\s*(.+)`.
+- **search_people**: `open` goto (encode) → `session` → `loaded` any_of: wait for the result list
+  (`ul.reusable-search__entity-result-list` | `div.search-results-container ul[role='list']`) | wait for the text
+  `No results found` → `people` extract in `main`, `each` [`li.reusable-search__result-container`,
+  `div.search-results-container ul[role='list'] > li:has(a[href*='/in/'])`] (`max` 10): `name` css
+  [`span.entity-result__title-text a span[aria-hidden='true']`, `a[href*='/in/'] span[aria-hidden='true']`]
+  (required), `profile_url` css [`span.entity-result__title-text a`, `a[href*='/in/']`] with `attr: "href"`,
+  `url: true` (no `miniProfileUrn` or other query leaves the machine), `headline` css
+  [`div.entity-result__primary-subtitle`, `div.t-14.t-black.t-normal`], `location` css
+  [`div.entity-result__secondary-subtitle`, `div.t-14.t-normal:not(.t-black)`].
+
+### P2.11 Dashboard
+
+- `/app/runners`: the **Site sign-ins** column becomes real: one badge per site in `sessions`: `{site_id}: signed
+  in` (green) or `{site_id}: signed out` (red), with `checked_at` as a tooltip; a signed-out badge of the viewer's
+  own runner shows the hint `uv run scraper0 agent login {site_id}`; no sessions → "none yet". **Test your runner**
+  lists every locked local action (render and plan). For a plan action it shows one field per property of
+  `input_schema.properties.input.properties` (text for strings, number for numbers, a checkbox for booleans)
+  instead of the URL field, and shows the output as formatted JSON (and the kept calls, if any) instead of the
+  render details. `runner_needs_login` shows the hint; `runner_rate_limited` shows "try again in {n} s". The
+  "Queue while offline" switch and the "Failures and repair" card stay labelled stubs.
+- Sites list (`/app/sites`): a `local` badge on every action entry with `run_on: "local"`, and on the site when its
+  `run_on` is `local`.
+- Site page (`/app/sites/{site_id}`): a "Runs on" select (cloud | local) and a **Local runner pacing** form
+  (minimum seconds between reads, reads per person per day, with the built-in limits shown beside them) for tenant
+  admins (read-only text for others), both saved through `PATCH /v2/sites/{site_id}`; the action panel shows a
+  `local` badge and, for admins, a "Runs on" select saved through `PATCH …/actions/{name}`. A 422 shows its message
+  inline.
+
+### P2.12 WebSocket guard (decided)
+
+Kept as it is (A47), for plan jobs and the sign-in tab too: the guard that a page cannot open a socket to an address
+inside the person's network outweighs the detection risk. LinkedIn's reads do not depend on its realtime channel
+(messaging and notifications); with the mock in place the profile, company and search pages render from their HTTP
+responses. The human gate watches for one thing: a security check or a broken page on LinkedIn that a normal Chrome
+window does not get. If that happens, the follow-up is a CDP-level guard of the handshake (a recorded follow-up in
+[roadmap.md](roadmap.md)), not removing the guard.
+
+### P2.13 Zero AI, proved
+
+- The agent's import set (P2.8) has no AI module, client or prompt builder.
+- `ActionRunner` on the runner gets `ai=None`, and `local_problem` refuses any plan with an AI step before the
+  browser is touched (`invalid_plan` on the runner; refused at lock and at `PATCH` on the server).
+- `complete` refuses a plan result whose `stats.ai_calls` is not 0 (`invalid_result`); a local job's result has no
+  `ai` block. The end-to-end tests assert both.
+
 ## Later phases (outline; details land in this file when each phase is specified)
 
-- **Local action plans (Phase 2).** `core/action_plans.py` plans with `run_on: local` are sent in the `RunnerJob`
-  (`type: "plan"`) and run by the same generic runner against the persistent profile, with no AI: a plan containing
-  a `captcha` step cannot be local. A `session` step's `logged_in` check that fails reports `runner_needs_login`
-  instead of logging in; `runners.sessions[site_id]` records it and `/app/runners` shows "needs login".
-  `sites.run_on` (a default for a site's actions) and `PATCH` for both arrive here.
 - **Writes (Phase 3).** Only an admin-locked write version runs. The commit rule crosses the wire: the runner posts
   `progress {"data": {"submit_started": true}}` and waits for its 200 before the commit click, so a crash or silence
   after it is `outcome_unknown` (existing `write_records` semantics). Failures carry the failed step, the reason,
@@ -680,15 +1299,21 @@ write that runs hours after it was asked for is a different action from the one 
   `url_blocked`) when the top-level navigation ends anywhere else. This holds for the top-level page. The
   sub-resources a page loads (scripts, xhr/fetch, frames) may be on any public host, as in any browser; the limits
   listed under [SSRF](#ssrf) apply.
-- **What leaves the machine (open decision, A30).** Only headers are filtered. Request bodies, URLs, response
-  bodies and the page HTML are sent as the page produced them. In Phase 1 that is harmless (public pages, an empty
-  profile). On a signed-in page they can carry CSRF or session tokens and private data, which sits uneasily with
-  rule 3. Deciding the redaction or allow-list of captured calls is an entry gate of Phase 2
-  ([roadmap.md](roadmap.md)).
+- **What leaves the machine (decided: strip on the machine, A30, A38).** In Phase 1 only headers were filtered.
+  From Phase 2 the runner removes login tokens and private session data from every result, failure report,
+  progress message and log line before it leaves the machine; a plan returns only its extract output (and the
+  calls it declares), never HTML; a render action is refused on a site that has a sign-in (A39). The rules are
+  pattern rules plus the exact values of the profile's own session cookies, so they are thorough but not a proof
+  (A40): [What leaves the machine](#p21-what-leaves-the-machine-redaction).
+- What a plan returns is still what the person's account can see (names, headlines, search results): tenant data,
+  like any job result. Pacing (A46) limits how fast a caller can read through a person's account.
 - The runner token is generated with `core.crypto.token`, the pairing code from `secrets.token_bytes`; both are
   compared by hash and never written to logs, job input, job events or error text.
-- An API key of the tenant can list its runners, and so read its members' emails and names (A27).
-- A removed member's runner is refused but not revoked (A31).
+- An API key of the tenant can list its runners, and so read its members' emails and names (A27). From Phase 2
+  the list also shows which sites each person's runner is signed in to (`sessions`).
+- A removed member's runners are revoked with the membership (A49).
+- `agent login` opens only addresses of the site's own sign-in descriptor, checked on the machine with the
+  same-site rule and the SSRF guard; nothing a server sends can widen the guard (A45).
 
 ## Assumptions
 
@@ -738,11 +1363,12 @@ write that runs hours after it was asked for is a different action from the one 
 
 > **Assumed (A23):** Protocol versioning: the agent sends `protocol: 1`; a server that needs a newer one answers 426 `agent_upgrade_required`, and an agent that meets an unknown job `type` fails it with `unsupported_job`.
 
-Decisions made by the Phase 1 build and its audits (A24 on). A30 to A34 are open for the user to change.
+Decisions made by the Phase 1 build and its audits (A24 to A37). A30 was decided by the user at the Phase 1 gate;
+A31 and A33 are superseded by Phase 2 (A49, A50); A32 and A34 remain open for the user to change.
 
 > **Assumed (A24):** The same-site rule is strict and is compared with the site's `base_url`, never its `site_id`: `input.url` is at most 8192 characters of valid UTF-8 with no lone surrogate; `http(s)` only; no backslash, whitespace, control character, userinfo or IPv6 literal; a port of 1–65535 in ASCII digits; the host equals the `base_url` host after dropping one leading `www.` on each side only when what remains still has a dot, and no other subdomain counts; a `base_url` with a port fixes both scheme and port; a `base_url` without one requires the scheme's default port and the same scheme, except that `https` is accepted for an `http` site (upgrade allowed, downgrade never). The rebuilt `scheme://host[:port]/path[?query]` (fragment dropped) is what is queued. Every rejection is 422 `invalid_input` with no job. Reason: Python's URL parser and a browser's disagree on strings such as `https://evil.org\@example.com/`.
 
-> **Assumed (A25):** Runner-side navigation rules: the agent refuses a malformed job URL itself (`url_blocked`, before any DNS lookup or browser work: empty, backslash, whitespace/control/broken character, not a valid URL, not `http(s)`, no host, userinfo, bad port); redirected requests are guarded through CDP `Fetch` interception because Playwright's route handler does not see redirects in Chromium; a top-level navigation that ends on another host or port than the job URL's fails as `off_site_redirect` (step `goto`, evidence `{"url", "final_url"}`) with no HTML (hosts compared in ASCII form; one `www.` may differ; `http` → `https` on default ports is allowed); service workers are blocked; every tab that appears during a render is closed when it ends, including one the person opens by hand in the runner's window meanwhile; a context-wide route guards a popup's first request for the duration of the render; WebSockets in job tabs and popups are guarded with Playwright's `route_web_socket` (1.65), a refused socket being closed with code 1008, at the price of replacing `window.WebSocket` with Playwright's mock in those tabs, which a site could detect (to evaluate at the Phase 2 entry gate). Accepted residual limits in Phase 1: a redirect hop of a popup's first navigation can pass before the CDP guard is attached to the popup (a blind GET whose content is never returned); a DNS-rebinding window exists (the guard resolves once per host per job, Chrome resolves again); the pre-existing cloud `Renderer` has the same redirect gap and is not changed here.
+> **Assumed (A25):** Runner-side navigation rules: the agent refuses a malformed job URL itself (`url_blocked`, before any DNS lookup or browser work: empty, backslash, whitespace/control/broken character, not a valid URL, not `http(s)`, no host, userinfo, bad port); redirected requests are guarded through CDP `Fetch` interception because Playwright's route handler does not see redirects in Chromium; a top-level navigation that ends on another host or port than the job URL's fails as `off_site_redirect` (step `goto`, evidence `{"url", "final_url"}`) with no HTML (hosts compared in ASCII form; one `www.` may differ; `http` → `https` on default ports is allowed); service workers are blocked; every tab that appears during a render is closed when it ends, including one the person opens by hand in the runner's window meanwhile; a context-wide route guards a popup's first request for the duration of the render; WebSockets in job tabs and popups are guarded with Playwright's `route_web_socket` (1.65), a refused socket being closed with code 1008, at the price of replacing `window.WebSocket` with Playwright's mock in those tabs, which a site could detect (decided in Phase 2: kept, A47). Accepted residual limits in Phase 1: a redirect hop of a popup's first navigation can pass before the CDP guard is attached to the popup (a blind GET whose content is never returned); a DNS-rebinding window exists (the guard resolves once per host per job, Chrome resolves again); the pre-existing cloud `Renderer` has the same redirect gap and is not changed here.
 
 > **Assumed (A26):** Runner robustness: on a render timeout (`job_timeout`) or a start timeout the agent treats the browser as dead: it SIGKILLs only the browser processes it started for its own profile, removes the profile's Singleton lock files only when no process is on the profile, abandons the stuck worker and starts a fresh one on the next call; `close()` waits 8 s and then takes the same path. The first `progress` call after a claim and every heartbeat are missed beats when they fail (the first logs `agent_retry at=progress` and the page is rendered anyway; 401/426 stop the agent, 404/409 drop the job). `complete` and `fail` are tried four times with 1 s, 2 s and 4 s between tries over a network error, a 5xx or a bad response. The heartbeat runs until the report is in.
 
@@ -752,18 +1378,54 @@ Decisions made by the Phase 1 build and its audits (A24 on). A30 to A34 are open
 
 > **Assumed (A29):** Agent details settled by the build: `run_once` and `run_forever` take `heartbeat_s`; errors form one hierarchy (`AgentError` → `AgentAuthError`, `JobGone`); `LocalBrowser` runs Playwright on its own worker thread; wire caps are measured in UTF-8 bytes, and response headers that look like credentials are dropped as well as `Set-Cookie`; `agent status` and `agent run` exit 1 when `config.json` is readable by group or others; an existing `--home` directory with group or other access is refused with exit 1 (`InsecureHome`), not `chmod`-ed, and `pair` checks it before calling the server so that the pairing code is not spent; `wire.from_wire(d, url=None)` rebuilds `json_responses` as same-site by the requested URL when it is given; the agent's hints print commands as `uv run scraper0 agent …`; the sub-commands are `pair`, `run`, `status`, `unpair`, `demo-page`, each with `--home`, and `run` has `--browser --headless --allow-host --long-poll --once`.
 
-> **Assumed (A30):** `CapturedWire` sends request bodies, URLs, response bodies and the page HTML unfiltered; only headers are filtered. This is accepted for Phase 1 (harmless pages, an empty profile). Before LinkedIn (Phase 2 entry gate) the redaction or allow-list of captured calls must be decided, because a signed-in page can carry CSRF or session tokens and private data, which conflicts with "cookies and credentials never leave the machine".
+> **Decided (A30, the user at the Phase 1 gate):** strip on the machine. In Phase 1 `CapturedWire` sent request bodies, URLs, response bodies and the page HTML unfiltered (only headers were filtered), which was accepted for harmless pages and an empty profile. From Phase 2 the runner removes login tokens and private session data from every result, failure report, progress message and log line before it leaves the machine, plans return only their extract output and declared calls, and render actions are refused on signed-in sites: [What leaves the machine](#p21-what-leaves-the-machine-redaction), A38 to A40.
 
-> **Assumed (A31):** When a member is removed from a tenant their runner's token is refused (401 `runner_revoked`) but the row is not revoked: it stays listed as offline, and the old token works again if the person is re-added. Revoking a member's runners on removal is deferred to Phase 2 (it touches `api/routes_tenant.py`).
+> **Assumed (A31, superseded by A49 in Phase 2):** When a member is removed from a tenant their runner's token is refused (401 `runner_revoked`) but, in Phase 1, the row is not revoked: it stays listed as offline, and the old token works again if the person is re-added.
 
 > **Assumed (A32):** The pair rate limit is best effort: in memory per server instance, keyed on the first `X-Forwarded-For` element, which the client supplies. The 50-bit, single-use, 10-minute code is the real control.
 
-> **Assumed (A33):** `runner_busy` is also what a caller sees when the agent was stopped less than the online window ago and the job goes unclaimed: the runner still counts as online, so the message ("busy with another job") can mislead. Phase 2 may use `runners.is_busy()` to tell the two apart.
+> **Assumed (A33, superseded by A50 in Phase 2):** In Phase 1 `runner_busy` is also what a caller sees when the agent was stopped less than the online window ago and the job goes unclaimed: the runner still counts as online, so the message ("busy with another job") can mislead.
 
 > **Assumed (A34):** Supported `runner_online_window_s`: at least 10 s for an idle short-polling agent (the poll interval is a fixed 3 s; below about 3 s the runner flaps), and at least 30 s for a deployment, because a working runner is seen only once per 10 s heartbeat. Tests and the smoke use shorter windows with `--long-poll`. This is guidance: the setting itself accepts any value of 1 or more, and nothing enforces these minimums.
 
-> **Assumed (A35):** `sites.parse_base_url` derives the site id with the same `www.` rule as the same-site check (`https://www.com` → `www-com`), and rejects bad ports, lone surrogates and URLs over 8192 characters with 422 `invalid_input`. The ids of the seeded sites are unchanged; only a site whose host is a bare `www.<tld>` would get a different id than before.
+> **Assumed (A35):** `sites.parse_base_url` derives the site id with the same `www.` rule as the same-site check (`https://www.com` → `www-com`), and rejects bad ports, lone surrogates and URLs over 8192 characters with 422 `invalid_input`. The ids of the seeded sites are unchanged; only a site whose host is a bare `www.<tld>` would get a different id than before. Phase 2 adds the stricter rules of A48.
 
 > **Assumed (A36):** `/app/runners`: the "Set up a test action" form is also shown below the test form for admins once a local action exists (the human test adds the `127.0.0.1` demo site with it); the test card sends `timeout_s: 25` and polls the job on 202, because the dashboard proxy cuts requests at 30 s. The human test needs Zer0 sign-in settings.
 
 > **Assumed (A37):** Three tests in `tests/test_api.py` fail on `main` before this work (date-dependent fixtures suspected, not investigated). They are not fixed here; every gate deselects exactly those three ([roadmap.md](roadmap.md)).
+
+Phase 2 (A38 on).
+
+> **Assumed (A38):** Redaction lives in one stdlib-only module, `core/redact.py`, used by the agent and the server. The agent applies a per-job `Redactor` (with the profile's own session cookie values and the render's `raw_secret_values` as exact secrets) to everything a job produces, `AgentClient` applies the generic one again to every job call it sends, and `emit` applies it to every stderr line; the server makes a third pass on failure reports and plan outputs only. The marker is `[redacted]`, the name is kept, and a string the module cannot process becomes `[redacted]` (fail closed).
+
+> **Assumed (A39):** A local plan returns only its extract output, the session flag, the redacted final URL and the network calls it declares in `capture` (default none): no HTML, no screenshot, no headers, no request bodies. A render action is refused, at create and at call (`signed_in_site`, no job), on a site that has a sign-in, defined as: any version of any plan action of the site has a `session` step. This also covers SmartOne BLR, whose report plan logs in.
+
+> **Assumed (A40):** Redaction is pattern-based (secret names, value shapes, name-value pairs, hidden inputs and meta tags) plus the exact values of the profile's session cookies; it is thorough for known token forms but not a proof that no private value can ever pass. LinkedIn's value shapes (`ajax:<digits>` for JSESSIONID and CSRF, `AQE…` for `li_at`) come from public knowledge, not from inspecting a live session. Redacting a harmless value that happens to match is accepted.
+
+> **Assumed (A41):** A plan can run locally only when it is a lookup with no AI or captcha step, no `auth` fields and no `upload` step (`local_problem`); a plan whose session has a `sign_in` descriptor and no `login` steps can run only locally (`cloud_problem`). Both are checked at lock and at `PATCH`, and again on the server at call and on the runner at claim.
+
+> **Assumed (A42):** The plan language grows by small, backward-compatible additions instead of a LinkedIn-specific connector: `{site.base_url}`, input `normalize`, goto `encode`, session `sign_in`, extract `each`/`max`, `css` alternatives and `url: true` on fields, output `type: "list"`, plan-level `capture`, and `ActionRunner.run_in_context` for a persistent context. Existing plans validate and run unchanged.
+
+> **Assumed (A43):** `sites.run_on` is only the default for actions created afterwards; changing it does not move existing actions. Any tenant admin may change `run_on` and pacing of a shared site or action, as any tenant admin may lock its versions today (A13).
+
+> **Assumed (A44):** A known logged-out session does not refuse a call at submit: the person may have signed in in the runner's window since, so the runner's own check decides (one paced job, a few seconds). `runners.sessions` is written from job outcomes (`session: "ok"` on success, `runner_needs_login` on failure) and by `agent login`; a LinkedIn security check page (`/checkpoint/`) counts as logged out.
+
+> **Assumed (A45):** The agent, which has no database, gets a site's sign-in page and check from `GET /v1/runner/sites/{site_id}/sign-in`, built from the locked versions of the site's local plan actions, else from its shipped plans (so `agent login linkedin-com` works before the drafts are locked). The agent re-checks both URLs with the same-site rule and the SSRF guard; only its own `--allow-host` widens the guard. `agent login` needs `agent run` stopped (one process per profile), waits up to 10 minutes, and exits 4 when the person did not sign in.
+
+> **Assumed (A46):** Pacing is per person (`users.id`, across all their tenants) and site, counted when a job is queued (no refund when it then fails), on the Asia/Kolkata calendar day, with LinkedIn's built-in 20 s and 80 per day as limits an admin can only tighten, and 0 s and 1000 per day for other sites. Counters live in a `runner_pacing` table changed by one conditional `UPDATE`, correct under concurrent submits on Postgres and SQLite; the 429 carries `retry_after_s`, `limit` and a `Retry-After` header.
+
+> **Assumed (A47):** The WebSocket guard (`route_web_socket`, A25) is kept for plan jobs and the sign-in tab. LinkedIn's reads do not need its realtime channel; if the human gate shows a security check or a broken page caused by it, a CDP-level guard is the follow-up.
+
+> **Assumed (A48):** `parse_base_url` refuses a base URL that `strict_url` refuses (including an empty port), one whose remainder contains `//` or a second `http:`/`https:`, and one whose host is not an IPv4 address, `localhost`, or a dotted name ending in a 2–63-letter (or `xn--`) label. Seed URLs (pages) skip the remainder rule. Every seeded and test site listed in P2.9 still passes; stored sites are not changed.
+
+> **Assumed (A49):** Removing a member from a tenant revokes all their runners in that tenant in the same request (a running job fails `runner_lost`); re-adding them does not restore a runner, they pair again.
+
+> **Assumed (A50):** `runner_busy` is reported only when the runner has a running job; an unclaimed job of an idle-looking runner (for example, stopped a moment ago) is `runner_offline`.
+
+> **Assumed (A51):** `scraper0/core/__init__.py` becomes lazy, and the URL and SSRF helpers move to a stdlib-only `core/urls.py`, so the agent no longer imports the crawler, `llm_extract`, `curl_cffi` or `bs4`; the agent import test forbids them, together with the database, bootstrap, services, `core.llm` and `core.captcha`. `bs4` is still loaded at run time by an extract step that reads by `css`.
+
+> **Assumed (A52):** The LinkedIn plans' selectors are written from knowledge of LinkedIn's signed-in DOM and proven only against a synthetic fixture; nobody contacts LinkedIn during the build. They may need adjusting at the human gate, through an edited shipped plan that seeding adds as the next draft.
+
+> **Assumed (A53):** The runner protocol stays at 1. A Phase 1 agent fails plan jobs as `unsupported_job` and does not redact its render results; the person updates their checkout. Forcing an upgrade (protocol 2) would break every paired Phase 1 agent for no gain while no plan has run on one.
+
+> **Assumed (A54):** A local plan job has a 90 s limit (`deadline_s` 135), an output cap of 1 MB, at most 20 kept calls of the site itself with bodies up to 500 KB, and `search_people` returns the first page of results (at most 10).
