@@ -183,6 +183,38 @@ key_prefix, tenant, runs}]}]}]}], daily: [{site_id, action, version, date (IST),
   or secret is stored. Older jobs have `by: null`.
 - Capped at 20,000 jobs per request (`truncated: true`). The same data is the Zer0 MCP tool `monitoring`.
 
+## Analytics
+
+```
+GET /v2/analytics?action=&site_id=a,b&version=&days=30      any signed-in caller (viewer+), or an API key
+GET /v2/analytics?action=fetch_events&site_id=a&from=2026-12-01&to=2026-12-17
+```
+
+What was done, the exact errors and the attributes that came back missing. Same window rules and the same platform-wide
+numbers as `/v2/monitoring` (every tenant's runs; `days` 0 = all history, max 730; `from`..`to` are IST days). `action` is an
+action name, or `learn` for learning and repair; `version` narrows to one version (use it with one site and one action).
+`{"data": {window_days, since, until, generated_at, truncated, filters, catalog, cards, run_time, daily, errors, attributes,
+attribute_runs}}`:
+
+- `catalog`: every site, its actions (`entity`, `kind`, `mode`, `label`, `locked_version`) and their versions. Independent of
+  the filters: it feeds the dropdowns.
+- `cards`: one per action label, **named from the action's entity and kind** ("Events · read", "Issues · write"), so a new
+  action needs no change. `done` is what the action produced: a list read counts items stored for the first time (`updated`
+  next to it), a lookup counts successful lookups, a write counts submits that went through; `unknown` counts writes whose
+  outcome is unknown (`write_records.status = outcome_unknown`). `runs` and `failed` count the runs.
+- `run_time`: p50 / p95 seconds of the successful runs in the filter (the page shows it for one site).
+- `daily`: per IST day, site, action, version and label: `done`, `failed`, `missing` and `dropped` (attribute → count). The
+  charts group these.
+- `errors`: the exact `jobs.error` text of the failed runs, grouped by site, action, version and message (digits and ids of
+  8+ hex characters collapsed), with the latest text, `count`, `first_at`, `last_at`, `recent` (seen in the last 24 h),
+  `latest_job_id` and `outcome_unknown`. Learning and repair failures carry the label "Learning and repair".
+- `attributes`: per site, action and version, from the refresh results: `checked` items stored, `missing` (stored without an
+  optional attribute) and `dropped` (thrown away for lacking a required one). `attribute_runs` says how many refresh runs
+  reported this (runs from before it was released did not).
+
+A refresh job's result now carries `attributes: {checked, missing: {field: n}, dropped: {field: n}}`, written by
+`site_runs.attribute_report` from the entity's fields.
+
 ## Errors (v2 codes)
 
 `site_not_onboarded`, `action_not_available`, `action_exists`, `invalid_input`, `action_failed`, `outcome_unknown`,

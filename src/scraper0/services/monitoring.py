@@ -61,19 +61,23 @@ def _empty_bucket() -> dict:
             "triggers": Counter()}
 
 
+def window(days: int | None, start: date | None, end: date | None) -> tuple[datetime | None, datetime | None, int | None]:
+    """→ (since, until, days): the last `days` (None = all history), or `start`..`end` as IST calendar days, both included,
+    either may be open (then `days` is None). `until` is exclusive."""
+    if start is not None or end is not None:
+        since = datetime.combine(start, time.min, tzinfo=IST).astimezone(timezone.utc) if start else None
+        until = datetime.combine(end + timedelta(days=1), time.min, tzinfo=IST).astimezone(timezone.utc) if end else None
+        return since, until, None
+    return (now() - timedelta(days=days) if days else None), None, days
+
+
 def build(site_ids: list[str] | None = None, days: int | None = 30, start: date | None = None,
           end: date | None = None) -> dict:
     """The dashboard data. `site_ids` None/empty = every site. The window is `start`..`end` (IST calendar days, both
     included, either may be open) when either is given, else the last `days` (None = all history)."""
     from scraper0.db.session import session_scope
     site_ids = [x for x in (site_ids or []) if x] or None
-    until = None
-    if start is not None or end is not None:
-        since = datetime.combine(start, time.min, tzinfo=IST).astimezone(timezone.utc) if start else None
-        until = datetime.combine(end + timedelta(days=1), time.min, tzinfo=IST).astimezone(timezone.utc) if end else None
-        days = None
-    else:
-        since = now() - timedelta(days=days) if days else None
+    since, until, days = window(days, start, end)
     with session_scope() as s:
         q = select(Job).where(Job.kind.in_(KINDS))
         if since is not None:

@@ -449,6 +449,112 @@ export interface Monitoring {
   daily: MonitoringDay[];
 }
 
+// ---------------------------------------------------------------------------
+// Analytics (GET /v2/analytics): what was done, the exact errors, the attributes missing. Platform-wide.
+// ---------------------------------------------------------------------------
+
+export interface AnalyticsVersion {
+  version: number;
+  /** e.g. "v2 recipe" */
+  label: string;
+  implementation: string;
+  status: string;
+}
+
+export interface AnalyticsAction {
+  action: string;
+  entity: string;
+  /** read | write */
+  kind: string;
+  /** list | lookup | write */
+  mode: string;
+  /** "Events · read": named from the action's entity and kind. */
+  label: string;
+  locked_version: number | null;
+  versions: AnalyticsVersion[];
+}
+
+export interface AnalyticsSite {
+  site_id: string;
+  name: string;
+  actions: AnalyticsAction[];
+}
+
+export interface AnalyticsCard {
+  label: string;
+  entity: string;
+  kind: string;
+  mode: string;
+  done: number;
+  updated: number;
+  /** writes whose outcome is unknown (the submit started and the run did not finish cleanly) */
+  unknown: number;
+  runs: number;
+  failed: number;
+}
+
+export interface AnalyticsDay {
+  /** IST day, YYYY-MM-DD */
+  date: string;
+  site_id: string;
+  action: string;
+  version: number | null;
+  /** The card this belongs to, or "Learning and repair". */
+  label: string;
+  done: number;
+  failed: number;
+  /** attribute -> items stored without it */
+  missing: Record<string, number>;
+  /** attribute -> items dropped for lacking it (required attributes) */
+  dropped: Record<string, number>;
+}
+
+export interface AnalyticsError {
+  /** The exact text of the latest run that failed this way. */
+  message: string;
+  site_id: string;
+  action: string;
+  version: number | null;
+  version_label: string;
+  label: string;
+  count: number;
+  first_at: ISODate;
+  last_at: ISODate;
+  /** seen within the last 24 hours */
+  recent: boolean;
+  latest_job_id: string;
+  outcome_unknown: boolean;
+}
+
+export interface AnalyticsAttributes {
+  site_id: string;
+  action: string;
+  version: number | null;
+  version_label: string;
+  label: string;
+  entity: string;
+  checked: number;
+  missing: Record<string, number>;
+  dropped: Record<string, number>;
+}
+
+export interface Analytics {
+  window_days: number | null;
+  since: ISODate | null;
+  until: ISODate | null;
+  generated_at: ISODate;
+  truncated: boolean;
+  filters: { action: string | null; site_ids: string[]; version: number | null };
+  catalog: AnalyticsSite[];
+  cards: AnalyticsCard[];
+  run_time: { p50: number | null; p95: number | null; runs: number };
+  daily: AnalyticsDay[];
+  errors: AnalyticsError[];
+  attributes: AnalyticsAttributes[];
+  /** how many refresh runs reported attributes (older runs did not) */
+  attribute_runs: { reporting: number; refresh_runs: number };
+}
+
 export interface SiteSummary {
   site_id: string;
   base_url: string;
@@ -891,6 +997,25 @@ export const monitoringApi = {
     v2<Monitoring>("/v2/monitoring", {
       query: {
         site_id: query.sites.length ? query.sites.join(",") : undefined,
+        days: query.days,
+        from: query.from || undefined,
+        to: query.to || undefined,
+      },
+      noTenant: true,
+    }),
+};
+
+export const analyticsApi = {
+  /**
+   * `action` is an action name or "learn". `version` only with one site and one action. Either the last `days`
+   * (0 = all history) or a `from`..`to` range of IST days. Platform-wide: everyone sees the same numbers.
+   */
+  get: (query: { action?: string; sites: string[]; version?: number; days: number; from?: string; to?: string }) =>
+    v2<Analytics>("/v2/analytics", {
+      query: {
+        action: query.action || undefined,
+        site_id: query.sites.length ? query.sites.join(",") : undefined,
+        version: query.version,
         days: query.days,
         from: query.from || undefined,
         to: query.to || undefined,

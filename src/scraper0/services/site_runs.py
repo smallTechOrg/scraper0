@@ -56,9 +56,9 @@ def data_hash(data: dict) -> str:
     return hashlib.sha256(json.dumps(stable, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def normalise(raw: list[dict], portal: str) -> list[dict]:
+def normalise(raw: list[dict], portal: str, stats: dict | None = None) -> list[dict]:
     """Run raw event dicts through the engine's postprocess (clean, online detection, dedupe) keeping past and
-    online events, then drop what ended before yesterday (IST)."""
+    online events, then drop what ended before yesterday (IST). `stats` (if given) receives the engine's drop counts."""
     from scraper0.events.engine import Engine, Options, item_to_event
     events = []
     for d in raw:
@@ -66,7 +66,8 @@ def normalise(raw: list[dict], portal: str) -> list[dict]:
             events.append(item_to_event(d, portal))
         except TypeError:
             continue
-    kept = Engine(fetcher=object()).postprocess(events, Options(portal=portal, include_past=True, include_online=True))
+    kept = Engine(fetcher=object()).postprocess(events, Options(portal=portal, include_past=True, include_online=True),
+                                                stats if stats is not None else {})
     if raw and not kept:
         # Past and online events are kept at this point, so what was read was dropped as unusable (no name, no start
         # time): the page layout changed. That is a failure, unlike a site whose events have all ended (trimmed below).
@@ -252,7 +253,7 @@ def learn_plans(seeds: list[str], portal: str, rep, ai) -> dict:
             "learn": {"by_method": by_method, "ai_calls": ai.calls, "notes": notes}}
 
 
-def run_plans(snapshot: dict, portal: str, rep, ai) -> tuple[list[dict], list[dict]]:
+def run_plans(snapshot: dict, portal: str, rep, ai, stats: dict | None = None) -> tuple[list[dict], list[dict]]:
     """Run a learned version's plans → (normalised events, per-plan run stats). No browser; AI only in plan steps
     that declare it."""
     from scraper0.core import plans
@@ -276,10 +277,11 @@ def run_plans(snapshot: dict, portal: str, rep, ai) -> tuple[list[dict], list[di
         rep(f"{entry['seed']} → {len(items)} item(s)", {"pages": st.pages})
     if not snapshot.get("plans"):
         raise ScrapeFailed("this version has no plan: run repair to learn one")
-    return normalise(raw, portal), runs
+    return normalise(raw, portal, stats), runs
 
 
-def scrape_version(action: dict, snapshot: dict, tenant_id: str, rep, ai) -> tuple[list[dict], list[dict]]:
+def scrape_version(action: dict, snapshot: dict, tenant_id: str, rep, ai,
+                   stats: dict | None = None) -> tuple[list[dict], list[dict]]:
     """Run one version of a list action → (normalised event dicts, run stats)."""
     portal = action["site_id"].upper()
     if action["implementation"] == "code":
@@ -287,8 +289,8 @@ def scrape_version(action: dict, snapshot: dict, tenant_id: str, rep, ai) -> tup
         events = out.get("events") if isinstance(out, dict) else None
         if not isinstance(events, list):
             raise ScrapeFailed("connector returned no events list")
-        return normalise(events, events[0].get("portal") or portal if events else portal), []
-    return run_plans(snapshot, portal, rep, ai)
+        return normalise(events, events[0].get("portal") or portal if events else portal, stats), []
+    return run_plans(snapshot, portal, rep, ai, stats)
 
 
 # ------------------------------------------------------------------ job entry
@@ -359,8 +361,9 @@ def refresh(job_id: str, tenant_id: str, inp: dict, rep, ai) -> dict:
             act, v = sites_svc.get_locked(s, site_id, name)
             version, snapshot = v.version, dict(v.implementation_snapshot or {})
         a = _action_dict(site_id, name)
+        engine_stats: dict = {}
         try:
-            events, runs = scrape_version(a, snapshot, tenant_id, rep, ai)
+            events, runs = scrape_version(a, snapshot, tenant_id, rep, ai, engine_stats)
         except Exception as e:
             record_failure(site_id, name, str(e)[:500] or type(e).__name__)
             if isinstance(e, ScrapeFailed):
@@ -371,11 +374,29 @@ def refresh(job_id: str, tenant_id: str, inp: dict, rep, ai) -> dict:
         out = {"site_id": site_id, "action": name, "version": version, "count": len(events), "stored": stored}
         if runs:
             out["plan_runs"] = runs
+        out["attributes"] = attribute_report(events, engine_stats)
         return out
     finally:
         with session_scope() as s:
             s.execute(update(SiteAction).where(SiteAction.site_id == site_id, SiteAction.name == name,
                                                SiteAction.refresh_job_id == job_id).values(refresh_job_id=None))
+
+
+# the engine drops an item that lacks one of these, so the attribute is what is missing
+_DROP_ATTRIBUTE = {"no_name": "name", "no_start": "start_time"}
+
+
+def attribute_report(events: list[dict], engine_stats: dict) -> dict:
+    """Which attributes of the entity came back empty in this run: `missing` counts stored items without an optional
+    attribute, `dropped` counts items thrown away for lacking a required one. Read back by services/analytics.py."""
+    datas = [event_data(e) for e in events]
+    missing = {}
+    for f in EVENT_SPEC.fields:
+        n = sum(1 for d in datas if d.get(f.name) in (None, ""))
+        if n:
+            missing[f.name] = n
+    dropped = {_DROP_ATTRIBUTE[k]: n for k, n in (engine_stats.get("dropped") or {}).items() if k in _DROP_ATTRIBUTE and n}
+    return {"checked": len(datas), "missing": missing, "dropped": dropped}
 
 
 def record_failure(site_id: str, name: str, error: str) -> None:

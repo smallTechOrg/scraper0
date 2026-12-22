@@ -91,6 +91,16 @@ unchanged`. New jobs also carry `input.trigger` (`by`, `via`, API key label + pr
 `monitoring.trigger_from(principal, by)`, the scheduler passes `schedule`/`scheduler`. Runs from before it shipped have no
 trigger. A reader that joins a refresh already running records nothing (only the run's starter is known).
 
+## Analytics
+
+`GET /v2/analytics`, the Analytics page (`/app/analytics`) and services/analytics.py. Counted at request time from jobs, like
+Monitoring. Cards are named from each action's entity and kind (`Events · read`); nothing about events, issues or any other
+entity is typed into the code. Errors are `jobs.error` verbatim, grouped by message with numbers collapsed. Attributes missing
+are recorded per run: a refresh writes `result.attributes` (`site_runs.attribute_report`: optional attributes stored empty,
+required ones dropped, from the entity's fields and the engine's drop counts). Runs from before that have no such record and
+are left out; the page says how many runs report. AI spend is deliberately not shown (the numbers live in `ai_usage`, priced
+from the provider's per-million-token prices, which default to 0).
+
 ## AI: router0 only
 
 Every LLM call goes through router0 (`core/llm.py`). Groq, Anthropic and arbitrary OpenAI-compatible endpoints were

@@ -9,6 +9,7 @@ from sqlalchemy import func, or_, select
 from scraper0.api.deps import APIError, Principal, require_admin, require_platform_admin, resolve
 from scraper0.db.models import Site
 from scraper0.db.session import session_scope
+from scraper0.services import analytics as analytics_svc
 from scraper0.services import monitoring as monitoring_svc
 from scraper0.services import recipe_export, site_calls
 from scraper0.services import sites as sites_svc
@@ -61,14 +62,8 @@ def export_all(request: Request):
 
 # ------------------------------------------------------------------ sites
 
-@router.get("/monitoring")
-def monitoring(request: Request, site_id: list[str] = Query(default=[]), days: int = 30,
-               from_: str | None = Query(default=None, alias="from"), to: str | None = None):
-    """What scraper0 did on each site, by version (runs, events created, what started them). Platform-wide: every
-    signed-in caller sees the same numbers. `site_id` may repeat or be comma-separated (none = every site). The
-    window is `from`..`to` (YYYY-MM-DD, IST days, both included, either may be left out), else the last `days`
-    (0 = all history)."""
-    _viewer(request)
+def _window_args(days: int, from_: str | None, to: str | None) -> tuple[date | None, date | None]:
+    """Validate a window the dashboards take: `days` (0 = all history) or an IST `from`..`to` range (both included)."""
     if not 0 <= days <= monitoring_svc.MAX_DAYS:
         raise APIError(422, "invalid_input", f"days must be 0 (all) to {monitoring_svc.MAX_DAYS}")
     dates = []
@@ -82,8 +77,35 @@ def monitoring(request: Request, site_id: list[str] = Query(default=[]), days: i
         raise APIError(422, "invalid_input", "from must not be after to")
     if start and end and (end - start).days >= monitoring_svc.MAX_DAYS:
         raise APIError(422, "invalid_input", f"the date range can be at most {monitoring_svc.MAX_DAYS} days")
-    ids = [x.strip() for raw in site_id for x in raw.split(",") if x.strip()]
-    return {"data": monitoring_svc.build(site_ids=ids, days=days or None, start=start, end=end)}
+    return start, end
+
+
+def _site_ids(site_id: list[str]) -> list[str]:
+    return [x.strip() for raw in site_id for x in raw.split(",") if x.strip()]
+
+
+@router.get("/monitoring")
+def monitoring(request: Request, site_id: list[str] = Query(default=[]), days: int = 30,
+               from_: str | None = Query(default=None, alias="from"), to: str | None = None):
+    """What scraper0 did on each site, by version (runs, events created, what started them). Platform-wide: every
+    signed-in caller sees the same numbers. `site_id` may repeat or be comma-separated (none = every site). The
+    window is `from`..`to` (YYYY-MM-DD, IST days, both included, either may be left out), else the last `days`
+    (0 = all history)."""
+    _viewer(request)
+    start, end = _window_args(days, from_, to)
+    return {"data": monitoring_svc.build(site_ids=_site_ids(site_id), days=days or None, start=start, end=end)}
+
+
+@router.get("/analytics")
+def analytics(request: Request, action: str | None = None, site_id: list[str] = Query(default=[]), version: int | None = None,
+              days: int = 30, from_: str | None = Query(default=None, alias="from"), to: str | None = None):
+    """What was done (named from each action's entity and kind), the exact errors, and the attributes that came back
+    missing. Platform-wide, like /v2/monitoring. `action` is an action name or `learn` (learning and repair);
+    `version` narrows to one version of it."""
+    _viewer(request)
+    start, end = _window_args(days, from_, to)
+    return {"data": analytics_svc.build(action=action or None, site_ids=_site_ids(site_id), version=version,
+                                        days=days or None, start=start, end=end)}
 
 
 @router.get("/sites")
