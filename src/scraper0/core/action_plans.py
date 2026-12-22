@@ -2251,11 +2251,10 @@ def describe(plan: dict) -> list[str]:
 # ------------------------------------------------------------------ conditions on any page (agent login)
 
 def _site_id_of(base_url: str) -> str:
-    """The site id the server derives from a base URL (scheme dropped, one leading www. folded, dots → dashes)."""
-    host = (urlsplit(base_url).hostname or base_url or "site").lower()
-    if host.startswith("www.") and "." in host[4:]:
-        host = host[4:]
-    return host.replace(".", "-")
+    """The site id the server gives this base URL — the one rule in core/safety.py (matches
+    services/sites.parse_base_url, keeps the port: http://127.0.0.1:8765 → 127-0-0-1-8765)."""
+    from scraper0.core import safety
+    return safety._site_id_of(base_url)
 
 
 class _PageCondition(ActionRunner):

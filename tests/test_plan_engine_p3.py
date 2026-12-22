@@ -417,6 +417,28 @@ def test_safety_pace_and_collectors_are_standard_library_only():
     assert out.stdout.strip() == "[]"
 
 
+@pytest.mark.parametrize("base_url,site_id", [
+    ("http://127.0.0.1:8765", "127-0-0-1-8765"),            # the port is part of the site id (parse_base_url)
+    ("https://www.linkedin.com", "linkedin-com"),
+    ("https://linkedin.com/", "linkedin-com"),
+])
+def test_needs_login_message_names_the_server_site_id(base_url, site_id):
+    from scraper0.core import safety
+    from scraper0.services.sites import parse_base_url
+    p = {"plan_version": 1, "kind": "action", "mode": "lookup", "inputs": {},
+         "steps": [{"id": "w", "type": "browser", "do": "wait", "ms": 10}], "output": {"n": {"from": "vars.none"}}}
+    msg = ap.ActionRunner(p, {}, site={"base_url": base_url}, login="report")._needs_login_message()
+    assert msg.startswith(f"{site_id}: ") and msg.endswith(f"uv run scraper0 agent login {site_id}")
+    assert ap._site_id_of(base_url) == safety._site_id_of(base_url) == parse_base_url(base_url)[0] == site_id
+
+
+def test_needs_login_message_prefers_the_site_id_it_was_given():
+    p = {"plan_version": 1, "kind": "action", "mode": "lookup", "inputs": {},
+         "steps": [{"id": "w", "type": "browser", "do": "wait", "ms": 10}], "output": {"n": {"from": "vars.none"}}}
+    r = ap.ActionRunner(p, {}, site={"base_url": "http://127.0.0.1:8765", "site_id": "my-site"}, login="report")
+    assert r._needs_login_message().endswith("agent login my-site")
+
+
 # ------------------------------------------------------------------ runner options, LocalStop, partial output
 
 def test_local_stop_gains_partial():

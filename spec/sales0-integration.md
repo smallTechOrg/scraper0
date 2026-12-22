@@ -54,13 +54,15 @@ X-API-Key: s0k_…            Content-Type: application/json
   event ends it). A poll also enforces the job's deadlines, so a runner that never picked the job up shows as
   failed within the 20 s claim window.
 - **Finished** (`status` `succeeded`): `data.result.data` is the action's output, `data.result.usage` is
-  `{"page_loads", "scrolls", "expands", "menus"}`.
+  `{"page_loads", "scrolls", "expands", "menus"}`, and `data.result.runner` is `{"runner_id", "agent_version",
+  "duration_ms"}`.
 - **Failed** (`status` `failed` or `cancelled`): `data.error_code` is the **runner's code** (the table
   [Polled job codes](#polled-job-codes) below; e.g. `page_budget`, `site_captcha`, `plan_failed`), not the `/v2`
   code (a polled job never says `action_failed` or `runner_rate_limited`). `data.error` is the runner's message,
   without the "(… paused until HH:MM India time)" text the `/v2` 503 adds. `data.result` holds `{"error": {"code",
-  "message", "step", "evidence"}, "partial"?: {"output"}, "usage"?, "safety"?: {"kind", "url",
-  "cooldown_until"}}`. `partial`, `usage` and `safety` are **omitted** when there is none, and a failure the server
+  "message", "step", "evidence"}, "runner": {"runner_id", "agent_version", "duration_ms"}, "partial"?: {"output"},
+  "usage"?, "safety"?: {"kind", "url", "cooldown_until"}}` (`runner` is always there when the runner reported the
+  failure). `partial`, `usage` and `safety` are **omitted** when there is none, and a failure the server
   itself records (`runner_offline`, `runner_busy`, `runner_lost`) has `data.result` null: read every one of them
   as "absent or null", with `.get`. A polled job's `safety` has **no `retry_after_s`**: compute the pause as
   `cooldown_until - now` (`cooldown_until` is null for `session_missing`, which sets no pause).
@@ -180,7 +182,7 @@ null).
 | `failed` / `runner_session_missing` | no LinkedIn session cookie; nothing opened | `SessionMissing`, as the 503 row above; `cooldown_until` is null (no cool-down) |
 | `failed` / `runner_offline` · `runner_busy` (at the 20 s claim deadline) · `runner_lost` · `runner_outdated` | as the 503 rows above | as the 503 rows above (`data.result` is null for the first three) |
 | `failed` / `site_http_error` · `job_timeout` · `plan_failed` · `off_site_redirect` · `url_blocked` · `result_too_large` · `invalid_result` · any other code | this call failed; the account is fine | a keyword `ScrapeError` (keep `partial` when present, e.g. after `site_http_error`); the breaker keeps counting |
-| `cancelled` (`error_code` `cancelled`, or none when cancelled before the runner started) | sales0 cancelled it | cancelled: keep `partial` when present, no error count |
+| `cancelled` (`error_code` `cancelled`, or none when cancelled before the runner started); also `failed` / `cancelled` | sales0 cancelled it (a runner-reported `cancelled` with no server cancel ends `status` `failed`, `error_code` `cancelled`; effectively unreachable today) | cancelled: keep `partial` when present, no error count. Treat `error_code` `cancelled` as cancelled whatever the `status` |
 
 `data.error` keeps the runner's words: it never has the "(… paused until HH:MM India time)" suffix of a `/v2` 503
 message. Show the pause from `cooldown_until` (or `GET /v1/runners` `pacing`).
