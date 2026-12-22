@@ -263,3 +263,8 @@ Spec only, outline level; Phase 3 untouched. `spec/roadmap.md` "Phase 5", `spec/
   (`not_page_admin` otherwise; `list_admin_pages` lists them). smallTech's page is the first user.
 - **Blocked:** the user's LinkedIn account is not yet an admin of smallTech's page, so the live gate waits on that
   access (recorded as the Phase 5 gate precondition); the fixture-based build and tests do not.
+
+## 2026-12-23 — Phase 3 live gate (root session)
+- `search_posts` ("looking for AI trainer", past-month, max_posts 5, 2 permalinks), `recent_activity` (a profile and a company) and `company_page_text` (microsoft) all worked first time on a real signed-in account: real posts with author, headline, time and text; 1 page load per call; no `li_at`/`JSESSIONID`/`ajax:`/csrf/`bcookie` in any stored job. The sales0-ported collector (structure anchors, not classes) held up where Phase 2's from-knowledge selectors had not.
+- Every "Copy link to post" capture was an `lnkd.in/p/…` short link. Resolving it adds `rcm=<sharer member id>` in the query: sales0 must keep the path only.
+- `recent_activity` on a company page includes reposts by others (e.g. an executive's post); sales0's own-posts filter handles that, as documented.

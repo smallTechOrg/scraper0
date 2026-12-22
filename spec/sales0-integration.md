@@ -134,6 +134,9 @@ sighting wins) exactly as `_scan_keyword` does, and sums `scrolls`, `expanded`, 
   `raw_card.copied_url`, counted in `short_links` and in `permalinks_found`, and the post's `url` stays what it
   would be without it. sales0 resolves it with its existing `permalink.resolve_short_link` (from the sales0
   server, not the person's machine) and applies the result with `search.apply_links`.
+  *Live gate (2026-12-23): every captured link was a short link; one anonymous HEAD resolved it to
+  `/posts/<slug>-<activity id>-<x>/` with a query carrying `rcm=` — the SHARER's own member id. sales0 must keep
+  the path only (its resolver already drops the query) and never store that query.*
 - **Permalinks are captured in the same call**, for the first `max_permalinks` posts in page order that have no
   URN (the page does not stay open between calls, so "capture after triage" is not possible). Pass a smaller
   `max_permalinks` to spend fewer menu operations.
