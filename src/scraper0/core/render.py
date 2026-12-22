@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 import structlog
 
-from scraper0.core.fetch import is_public_url
+from scraper0.core.urls import is_public_url
 
 log = structlog.get_logger(__name__)
 

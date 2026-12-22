@@ -437,12 +437,17 @@ def _version_snapshot(site_id: str, name: str, version: int | None) -> dict:
 def run_action(site_id: str, plan: dict, tenant_id: str, data: dict, auth: dict | None, rep, ai, on_commit=None,
                timeout_s: float = 420) -> tuple[dict, dict]:
     """Run one action plan as this tenant → (output, run stats). The tenant's session for the site is reused and
-    saved through the encrypted per-tenant state store. Raises action_plans.ActionError."""
+    saved through the encrypted per-tenant state store. The plan's {site.base_url} is the site's base_url.
+    Raises action_plans.ActionError."""
     from scraper0.core import action_plans
+    from scraper0.db.models import Site
     from scraper0.services.connector_state import DBStateStore
+    with session_scope() as s:
+        row = s.get(Site, site_id)
+        site = {"base_url": row.base_url} if row is not None else None
     state = DBStateStore(tenant_id, f"site:{site_id}"[:64])
     return action_plans.run_action_plan(plan, _action_renderer(), data, auth, ai=ai, state=state, progress=rep,
-                                        on_commit=on_commit, timeout_s=timeout_s)
+                                        on_commit=on_commit, timeout_s=timeout_s, site=site)
 
 
 def lookup(job_id: str, tenant_id: str, inp: dict, rep, ai) -> dict:

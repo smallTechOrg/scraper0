@@ -1,6 +1,6 @@
 """An in-memory runner protocol v1 server (spec/local-runner.md "Runner protocol v1") behind httpx.MockTransport,
-for testing the agent without scraper0's server. It keeps every request it saw (`calls`) so a test can assert what
-went over the wire."""
+for testing the agent without scraper0's server. It keeps every request it saw (`calls`, and `raw`: every request
+line, header and body exactly as the agent sent it) so a test can assert what went over the wire."""
 from __future__ import annotations
 
 import json
@@ -24,6 +24,36 @@ def render_job(job_id: str = "job1", url: str = "https://example.com/", **over) 
     return job
 
 
+PLAN = {
+    "plan_version": 1, "kind": "action", "mode": "lookup", "name": "read a profile",
+    "inputs": {"handle": {"type": "string", "required": True, "max_length": 100,
+                          "normalize": {"pattern": r"^(?:https?://[^/]+/in/)?(?P<value>[a-z0-9-]{2,60})/?$"}}},
+    "steps": [
+        {"id": "open", "type": "browser", "do": "goto", "url": "{site.base_url}/in/{input.handle}/"},
+        {"id": "session", "type": "session", "key": "fixture",
+         "sign_in": {"url": "{site.base_url}/login", "check_url": "{site.base_url}/feed/"},
+         "logged_in": {"visible": [{"css": "#me"}], "timeout_ms": 3000}},
+        {"id": "top", "type": "extract", "target": {"css": "main"},
+         "fields": {"name": {"css": "h1", "required": True}}},
+    ],
+    "output": {"handle": {"from": "input.handle"}, "name": {"from": "vars.top.name", "required": True}},
+}
+
+SIGN_IN = {"site_id": "fixture-test", "base_url": "https://fixture.test", "sign_in_url": "https://fixture.test/login",
+           "check_url": "https://fixture.test/feed/", "logged_in": {"visible": [{"css": "#me"}]},
+           "source": "shipped", "action": "read_profile"}
+
+
+def plan_job(job_id: str = "job1", handle: str = "williamhgates", plan: dict | None = PLAN,
+             base_url: str = "https://fixture.test", **over) -> dict:
+    """A RunnerJob of type plan (spec/local-runner.md P2.2)."""
+    job = {"id": job_id, "kind": "site_lookup", "type": "plan", "site_id": "fixture-test", "action": "read_profile",
+           "version": 1, "input": {"handle": handle}, "plan": plan, "site": {"base_url": base_url},
+           "options": {"timeout_s": 90}, "deadline_s": 135}
+    job.update(over)
+    return job
+
+
 def _err(status: int, code: str, message: str = "") -> httpx.Response:
     return httpx.Response(status, json={"error": {"code": code, "message": message or code}})
 
@@ -42,6 +72,9 @@ class FakeRunnerServer:
         self.status_next: list[tuple[str, int, str]] = []   # (path suffix, status, code) answered once each
         self.paired_body: dict | None = None
         self.hooks: dict[str, object] = {}      # path suffix → callable run before that request is handled (no lock)
+        self.raw: list[bytes] = []              # every request as sent: method, path, query, headers and body bytes
+        self.sign_ins: dict[str, dict] = {}     # site id → SignIn (GET /v1/runner/sites/{id}/sign-in)
+        self.sessions: dict[str, dict] = {}     # site id → {"state"} (POST /v1/runner/sessions/{id})
 
     # ---------------------------------------------------------------- test helpers
     def paired(self) -> FakeRunnerServer:
@@ -73,6 +106,9 @@ class FakeRunnerServer:
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
         path, method = request.url.path, request.method
+        self.raw.append(f"{method} {request.url.raw_path.decode('latin-1')}\n".encode()
+                        + b"".join(k + b": " + v + b"\n" for k, v in request.headers.raw) + b"\n"
+                        + (request.content or b""))
         body = json.loads(request.content) if request.content else {}
         self.calls.append({"method": method, "path": path, "auth": request.headers.get("authorization"), "body": body})
         if self.network_down > 0:
@@ -117,6 +153,18 @@ class FakeRunnerServer:
                                   headers={"content-type": "application/json"})
 
         parts = path.strip("/").split("/")          # v1 runner jobs {id} {verb}
+        if method == "GET" and len(parts) == 5 and parts[:3] == ["v1", "runner", "sites"] and parts[4] == "sign-in":
+            sign_in = self.sign_ins.get(parts[3])
+            if sign_in is None:
+                return _err(404, "sign_in_unknown", f"scraper0 knows no sign-in page for {parts[3]}")
+            return httpx.Response(200, json={"data": sign_in})
+        if method == "POST" and len(parts) == 4 and parts[:3] == ["v1", "runner", "sessions"]:
+            if parts[3] not in self.sign_ins:
+                return _err(404, "sign_in_unknown", f"scraper0 knows no sign-in page for {parts[3]}")
+            if body.get("state") not in ("ok", "logged_out"):
+                return _err(422, "invalid_input", "state must be ok or logged_out")
+            self.sessions[parts[3]] = {"state": body["state"]}
+            return httpx.Response(200, json={"data": {"sessions": dict(self.sessions)}})
         if method == "POST" and len(parts) == 5 and parts[:3] == ["v1", "runner", "jobs"]:
             job = self.jobs.get(parts[3])
             if job is None:

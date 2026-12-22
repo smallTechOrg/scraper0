@@ -1,7 +1,12 @@
-"""The agent's loop: claim → run → complete/fail, one job at a time (spec/local-runner.md "The agent").
+"""The agent's loop: claim → run → complete/fail, one job at a time (spec/local-runner.md "The agent", P2.2, P2.8).
 
 A heartbeat thread posts `progress` while a job runs; when it reads `cancel: true` the loop stops at its next
-checkpoint and reports `cancelled`. No AI is called here or anywhere in the agent."""
+checkpoint and reports `cancelled`. No AI is called here or anywhere in the agent.
+
+What leaves the machine (P2.1): every job gets its own `Redactor` (the profile's session cookie values for the job's
+site as exact values, from `browser.cookie_secrets` when the browser has it). The job's result, its failure message
+and evidence, and its progress messages pass through it here; `AgentClient` makes a second, generic pass at the
+door; and every stderr line passes the job's redactor (inside a job) and `GENERIC` (`emit`)."""
 from __future__ import annotations
 
 import sys
@@ -10,31 +15,72 @@ import time
 
 import httpx
 
-from scraper0.agent.browser import RenderError, printable
+from scraper0.agent.browser import NEEDS_LOGIN, RenderError, printable
 from scraper0.agent.client import AgentAuthError, AgentClient, AgentError, JobGone
+from scraper0.agent.plans import check_plan_job, to_plan_wire
 from scraper0.agent.wire import to_wire
+from scraper0.core.redact import GENERIC, Redactor
 
 BACKOFF_START_S = 1.0
 BACKOFF_MAX_S = 30.0
 LONG_POLL_S = 25.0
 REPORT_TRIES = 4                  # a result or a failure report is tried this many times over a transient error
 REPORT_RETRY_S = 1.0              # the wait before the second try; doubled before each later one
+PLAN_TIMEOUT_S = 90.0             # a plan job's own limit when its options do not say (A54)
+MAX_NOTES = 50                    # step notes of a plan waiting to be posted; older ones are dropped
+# a result the agent could build but not turn into JSON or send (a browser bug, not the page): a fixed message, so
+# nothing of the result (which may hold page content) is in the failure report
+UNSENDABLE = "the agent could not encode the job's result to send it; update the agent"
 
 
-def emit(event: str, **fields) -> None:
-    """One line per event on stderr. Never the token, a header value or page content."""
-    parts = [event] + [f"{k}={printable(v)}" for k, v in fields.items() if v is not None]
+def emit(event: str, _red=None, **fields) -> None:
+    """One line per event on stderr. Never the token, a header value or page content; every field passes the job's
+    redactor (`_red`, inside a job) and `core.redact.GENERIC` (rule 5 covers the `url=` fields)."""
+    parts = [event]
+    for k, v in fields.items():
+        if v is None:
+            continue
+        text = printable(v)
+        if _red is not None:
+            text = _red.text(text) or ""
+        parts.append(f"{k}={GENERIC.text(text) or ''}")
     print(" ".join(parts), file=sys.stderr, flush=True)
 
 
+def say(message: str, red=None) -> None:
+    """A hint line on stderr (not an event), redacted like `emit`."""
+    text = printable(message)
+    if red is not None:
+        text = red.text(text) or ""
+    print(GENERIC.text(text) or "", file=sys.stderr, flush=True)
+
+
+def cookie_secrets(browser, url: str | None) -> list[str]:
+    """The profile's session cookie values for `url`'s site (rule 4 of P2.1), when the browser can read them
+    (`cookie_secrets` is optional: a fake browser without it → none). In memory only: never sent or logged."""
+    fn = getattr(browser, "cookie_secrets", None)
+    if not callable(fn) or not isinstance(url, str) or not url:
+        return []
+    try:
+        return [str(v) for v in (fn(url) or []) if v]
+    except Exception:  # noqa: BLE001 — no cookie values: the generic rules still apply
+        return []
+
+
 class _Heartbeat:
-    """Posts `progress` every `interval_s` on its own thread while a job runs, and remembers what it was told."""
-    def __init__(self, client: AgentClient, job_id: str, interval_s: float):
+    """Posts `progress` every `interval_s` on its own thread while a job runs, and remembers what it was told.
+    A plan's step notes (`note`) are posted by this thread too, as soon as they come: the browser thread that
+    reports them never waits on the network."""
+    def __init__(self, client: AgentClient, job_id: str, interval_s: float, red=None):
         self.client, self.job_id, self.interval_s = client, job_id, max(0.05, float(interval_s))
+        self.red = red
         self.cancel = False
         self.gone = False
         self.auth_error: AgentAuthError | None = None
         self.beats = 0
+        self._notes: list[tuple[str, dict]] = []
+        self._notes_lock = threading.Lock()
+        self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="agent-heartbeat", daemon=True)
 
@@ -43,23 +89,68 @@ class _Heartbeat:
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
         if self._thread.is_alive():
             self._thread.join(timeout=15)
 
+    def note(self, message, data=None) -> bool:
+        """A plan's progress callback (browser thread): queue the note, redacted with the job's redactor, for the
+        heartbeat thread to post. → whether the run should stop (cancelled, or the job is gone)."""
+        red = self.red or GENERIC
+        try:
+            text = (red.text(printable(message)) or "") if message is not None else None
+            payload = red.value(dict(data)) if isinstance(data, dict) and data else None
+        except Exception:  # noqa: BLE001 — a note is never worth a failed plan
+            text, payload = None, None
+        if text or payload:
+            with self._notes_lock:
+                self._notes.append((text, payload))
+                del self._notes[:-MAX_NOTES]
+            self._wake.set()
+        return self.cancel or self.gone or self.auth_error is not None
+
+    def flush(self) -> None:
+        """Post the notes still waiting, from the calling thread: before the job's report, which ends the job."""
+        with self._notes_lock:
+            notes, self._notes = self._notes, []
+        for message, data in notes:
+            if not self._send(message, data):
+                return
+
+    def _send(self, message=None, data=None) -> bool:
+        """One progress call → False when the thread must stop (token rejected, job gone)."""
+        try:
+            if self.client.progress(self.job_id, message=message, data=data):
+                self.cancel = True
+            self.beats += 1
+        except AgentAuthError as e:
+            self.auth_error = e
+            return False
+        except JobGone:
+            self.gone = True
+            return False
+        except Exception:  # noqa: BLE001 — a network error: the next beat tries again
+            pass
+        return True
+
     def _run(self) -> None:
-        while not self._stop.wait(self.interval_s):
-            try:
-                if self.client.progress(self.job_id):
-                    self.cancel = True
-                self.beats += 1
-            except AgentAuthError as e:
-                self.auth_error = e
+        next_beat = time.monotonic() + self.interval_s
+        while not self._stop.is_set():
+            self._wake.wait(max(0.0, next_beat - time.monotonic()))
+            self._wake.clear()
+            if self._stop.is_set():
                 return
-            except JobGone:
-                self.gone = True
-                return
-            except Exception:  # noqa: BLE001 — a network error: the next beat tries again
-                pass
+            with self._notes_lock:
+                notes, self._notes = self._notes, []
+            for message, data in notes:
+                if not self._send(message, data):
+                    return
+            if notes:
+                next_beat = time.monotonic() + self.interval_s
+            elif time.monotonic() >= next_beat:
+                if not self._send():
+                    return
+                next_beat = time.monotonic() + self.interval_s
 
 
 def _transient(e: Exception) -> bool:
@@ -89,93 +180,194 @@ def _ms(t0: float) -> int:
     return int((time.monotonic() - t0) * 1000)
 
 
+def _where(job: dict) -> dict:
+    """What a job's log lines name: the URL of a render, the site and action of a plan."""
+    if job.get("type") == "plan":
+        return {"site": job.get("site_id"), "action": job.get("action")}
+    return {"url": (job.get("input") or {}).get("url") if isinstance(job.get("input"), dict) else None}
+
+
 def _fail(client: AgentClient, job: dict, t0: float, code: str, message: str, step: str | None = None,
-          evidence: dict | None = None) -> None:
+          evidence: dict | None = None, red=None) -> None:
+    """Report a failure, its message and evidence redacted with the job's redactor (the client adds GENERIC)."""
+    red = red or GENERIC
+    message = red.text(printable(message)) or ""
+    evidence = red.value(evidence) if isinstance(evidence, dict) else None
+    step = red.text(printable(step)) if step is not None else None
     _report(client.fail, job["id"], code, message, step=step, evidence=evidence, duration_ms=_ms(t0))
-    emit("agent_job_done", job=job["id"], url=(job.get("input") or {}).get("url"), ms=_ms(t0), error_code=code)
+    emit("agent_job_done", red, job=job["id"], **_where(job), ms=_ms(t0), error_code=code)
+
+
+def _timeout_of(job: dict, default: float) -> float:
+    try:
+        timeout_s = float((job.get("options") or {}).get("timeout_s") or default)
+        if job.get("deadline_s"):
+            timeout_s = min(timeout_s, float(job["deadline_s"]))
+        return timeout_s
+    except (TypeError, ValueError, AttributeError):
+        return default
+
+
+def _start(client: AgentClient, job: dict, message: str, red) -> bool:
+    """The first progress call after a claim → whether the job was cancelled before it started. A missed beat (a
+    network error, a server error) is not a lost job: the job runs anyway."""
+    try:
+        return client.progress(job["id"], message=red.text(printable(message)))
+    except (AgentAuthError, JobGone):
+        raise
+    except (httpx.HTTPError, AgentError, OSError) as e:
+        emit("agent_retry", error=getattr(e, "code", None) or type(e).__name__, at="progress", job=job["id"])
+        return False
 
 
 def _handle(client: AgentClient, browser, job: dict, heartbeat_s: float) -> None:
     t0 = time.monotonic()
     job_id = job["id"]
-    url = (job.get("input") or {}).get("url")
-    options = job.get("options") or {}
-    emit("agent_claimed", job=job_id, type=job.get("type"), url=url)
-    if job.get("type") != "render":
-        return _fail(client, job, t0, "unsupported_job",
-                     f"this agent does not know the job type {printable(str(job.get('type'))[:40])!r}; "
-                     "update the agent")
-    if not isinstance(url, str) or not url:
-        return _fail(client, job, t0, "render_failed", "the job has no input.url", step="input")
-    try:
-        timeout_s = float(options.get("timeout_s") or 75)
-        if job.get("deadline_s"):
-            timeout_s = min(timeout_s, float(job["deadline_s"]))
-    except (TypeError, ValueError):
-        timeout_s = 75.0
-    try:
-        cancelled = client.progress(job_id, message=f"rendering {printable(url)}")
-    except (AgentAuthError, JobGone):
-        raise
-    except (httpx.HTTPError, AgentError, OSError) as e:               # a missed beat, not a lost job: render anyway
-        emit("agent_retry", error=getattr(e, "code", None) or type(e).__name__, at="progress", job=job_id)
-        cancelled = False
-    if cancelled:                                                     # checkpoint 1: cancelled before it started
-        return _fail(client, job, t0, "cancelled", "the job was cancelled before the page was opened")
+    kind = job.get("type")
+    url = _where(job).get("url")
+    secrets = cookie_secrets(browser, url) if kind == "render" else []   # before the URL is logged
+    emit("agent_claimed", Redactor(secrets), job=job_id, type=kind, **_where(job))
+    if kind == "render":
+        return _handle_render(client, browser, job, heartbeat_s, t0, secrets)
+    if kind == "plan":
+        return _handle_plan(client, browser, job, heartbeat_s, t0)
+    return _fail(client, job, t0, "unsupported_job",
+                 f"this agent does not know the job type {printable(str(kind)[:40])!r}; update the agent")
 
-    hb = _Heartbeat(client, job_id, heartbeat_s)
+
+def _run_job(client: AgentClient, job: dict, t0: float, heartbeat_s: float, red, run, done_fields):
+    """The part render and plan jobs share: the heartbeat, `run(hb)` → (wire, error, red), the checkpoints and the
+    report. `done_fields(wire)` → the agent_job_done fields of a success."""
+    job_id = job["id"]
+    failed_code = "plan_failed" if job.get("type") == "plan" else "render_failed"
+    hb = _Heartbeat(client, job_id, heartbeat_s, red)
     hb.start()                        # beats until the report is in: a slow upload of a large result is not a lost runner
     try:
-        wire, error = None, None
         try:
-            result = browser.render(url, timeout_s=timeout_s, block_resources=bool(options.get("block_resources", True)))
-            wire = to_wire(result)
-        except RenderError as e:
-            error = e
+            wire, error, red = run(hb)
+        except (AgentAuthError, JobGone):
+            raise
+        except Exception:  # noqa: BLE001 — building the wire form failed: the job still gets an answer
+            wire, error = None, RenderError(failed_code, UNSENDABLE, step="result")
         except KeyboardInterrupt:
             hb.stop()
             try:
-                client.fail(job_id, "render_failed", "the agent was stopped while the job was running",
+                client.fail(job_id, failed_code, "the agent was stopped while the job was running",
                             duration_ms=_ms(t0))
             except Exception:  # noqa: BLE001 — best effort on the way out
                 pass
             raise
-        except Exception as e:  # noqa: BLE001 — a job must always get an answer
-            error = RenderError("render_failed", f"{type(e).__name__}: {printable(str(e)[:300])}",
-                                {"url": printable(url)})
 
-        # what the heartbeat learned while the page rendered; a beat that fails after the report below is not news
+        hb.flush()
+        # what the heartbeat learned while the job ran; a beat that fails after the report below is not news
         if hb.auth_error is not None:
             raise hb.auth_error
         if hb.gone:
             raise JobGone(409, "job_not_running", "the job ended while it was running")
-        if hb.cancel:                                                 # checkpoint 2: cancelled while rendering
-            return _fail(client, job, t0, "cancelled", "the job was cancelled while the page was rendering")
+        if hb.cancel or (error is not None and error.code == "cancelled"):     # checkpoint 2: cancelled while running
+            what = "the page was rendering" if job.get("type") == "render" else "the plan was running"
+            return _fail(client, job, t0, "cancelled", f"the job was cancelled while {what}", red=red)
         if error is not None:
-            step = {"job_timeout": "render", "url_blocked": "goto", "render_failed": "goto",
-                    "off_site_redirect": "goto"}.get(error.code)
-            return _fail(client, job, t0, error.code, error.message, step=step, evidence=error.evidence)
+            step = error.step
+            if step is None and job.get("type") == "render":
+                step = {"job_timeout": "render", "url_blocked": "goto", "render_failed": "goto",
+                        "off_site_redirect": "goto"}.get(error.code)
+            message = error.message
+            if error.code == "runner_needs_login":
+                message = NEEDS_LOGIN.format(site_id=printable(job.get("site_id") or "this site"))
+                say(message, red)
+            return _fail(client, job, t0, error.code, message, step=step, evidence=error.evidence, red=red)
         try:
             _report(client.complete, job_id, wire, _ms(t0))
-        except AgentAuthError:
-            raise
-        except JobGone:
+        except (AgentAuthError, JobGone):
             raise
         except AgentError as e:
             if e.status == 413:       # the server's hard limit: say so, or the job would wait for runner_lost
-                return _fail(client, job, t0, "result_too_large", "the server refused the result as too large")
-            emit("agent_job_done", job=job_id, url=url, ms=_ms(t0), error_code=e.code)     # e.g. invalid_result
+                return _fail(client, job, t0, "result_too_large", "the server refused the result as too large",
+                             red=red)
+            emit("agent_job_done", red, job=job_id, **_where(job), ms=_ms(t0), error_code=e.code)   # invalid_result
             return None
-        emit("agent_job_done", job=job_id, url=url, html_chars=len(wire["html"]), calls=len(wire["requests"]),
-             ms=_ms(t0))
+        except (httpx.HTTPError, OSError):
+            raise                     # the network: run_forever retries with backoff
+        except Exception:  # noqa: BLE001 — the result would not encode (bytes, a non-number count): say so
+            return _fail(client, job, t0, failed_code, UNSENDABLE, step="result", red=red)
+        emit("agent_job_done", red, job=job_id, **_where(job), **done_fields(wire), ms=_ms(t0))
         return None
     finally:
         hb.stop()
 
 
+def _handle_render(client: AgentClient, browser, job: dict, heartbeat_s: float, t0: float, secrets: list[str]) -> None:
+    url = _where(job).get("url")
+    options = job.get("options") if isinstance(job.get("options"), dict) else {}
+    if not isinstance(url, str) or not url:
+        return _fail(client, job, t0, "render_failed", "the job has no input.url", step="input")
+    timeout_s = _timeout_of(job, 75.0)
+    red = Redactor(secrets)
+    if _start(client, job, f"rendering {url}", red):                  # checkpoint 1: cancelled before it started
+        return _fail(client, job, t0, "cancelled", "the job was cancelled before the page was opened", red=red)
+
+    def run(hb):
+        try:
+            result = browser.render(url, timeout_s=timeout_s, block_resources=bool(options.get("block_resources", True)))
+        except RenderError as e:
+            result, error = None, e
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:  # noqa: BLE001 — a job must always get an answer
+            result, error = None, RenderError("render_failed", f"{type(e).__name__}: {printable(str(e)[:300])}",
+                                              {"url": printable(url)})
+        after = Redactor([*secrets, *cookie_secrets(browser, url)])     # and the cookies the page set meanwhile
+        if result is None:
+            return None, error, after
+        try:
+            return to_wire(result, after), None, after
+        except RenderError as e:
+            return None, e, after
+
+    return _run_job(client, job, t0, heartbeat_s, red, run,
+                    lambda wire: {"html_chars": len(wire["html"]), "calls": len(wire["requests"])})
+
+
+def _handle_plan(client: AgentClient, browser, job: dict, heartbeat_s: float, t0: float) -> None:
+    try:
+        plan, data, base_url = check_plan_job(job)                    # before any browser is touched
+    except RenderError as e:
+        return _fail(client, job, t0, e.code, e.message)
+    if not callable(getattr(browser, "run_plan", None)):
+        return _fail(client, job, t0, "unsupported_job", "this browser cannot run plans; update the agent")
+    timeout_s = _timeout_of(job, PLAN_TIMEOUT_S)
+    secrets = cookie_secrets(browser, base_url)
+    red = Redactor(secrets)
+    if _start(client, job, f"running {job.get('action') or 'the plan'} on {base_url}", red):
+        return _fail(client, job, t0, "cancelled", "the job was cancelled before the plan started", red=red)
+
+    def run(hb):
+        try:
+            result = browser.run_plan(plan, data, base_url, timeout_s=timeout_s, progress=hb.note)
+        except RenderError as e:
+            result, error = None, e
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:  # noqa: BLE001 — a job must always get an answer
+            result, error = None, RenderError("plan_failed", f"{type(e).__name__}: {printable(str(e)[:300])}",
+                                              {"url": base_url})
+        after = Redactor([*secrets, *cookie_secrets(browser, base_url)])   # and the cookies set during the run
+        if result is None:
+            return None, error, after
+        try:
+            return to_plan_wire(result, after), None, after
+        except RenderError as e:
+            return None, e, after
+
+    return _run_job(client, job, t0, heartbeat_s, red, run,
+                    lambda wire: {"session": wire.get("session"), "calls": len(wire.get("calls") or [])})
+
+
 def run_once(client: AgentClient, browser, wait_s: float = 0, heartbeat_s: float = 10.0) -> str | None:
     """Claim at most one job and run it to its report. → the job id handled, or None when there was nothing to
-    claim. `browser` is anything with `render(url, timeout_s, block_resources) -> RenderResult`.
+    claim. `browser` is anything with `render(url, timeout_s, block_resources) -> RenderResult` and, for plan jobs,
+    `run_plan(plan, input, base_url, timeout_s, progress) -> PlanRun`; `cookie_secrets(url)` is optional.
     Raises AgentAuthError (stop), and network or server errors (the caller retries)."""
     job = client.claim(wait_s)
     if job is None:

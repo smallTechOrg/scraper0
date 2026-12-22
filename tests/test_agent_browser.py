@@ -12,6 +12,7 @@ from scraper0.agent import browser as browser_mod
 from scraper0.agent import demo, loop, wire
 from scraper0.agent.browser import LocalBrowser, RenderError, profile_pids
 from scraper0.agent.client import AgentClient
+from scraper0.core.redact import GENERIC
 
 pytestmark = pytest.mark.browser
 
@@ -159,7 +160,12 @@ def test_renders_the_demo_page_and_captures_its_call(demo_page, opened, tmp_path
     assert call.response == '{"hello": "runner"}' and call.content_type == "application/json"
     assert result.json_responses == [(demo_page.url + "/data.json", '{"hello": "runner"}')]
     sent = wire.to_wire(result)
-    assert wire.from_wire(json.loads(json.dumps(sent))).html == result.html
+    # what is sent is the redacted page (spec/local-runner.md P2.1): the demo script's `cookie = "s0_demo_visits=…"`
+    # is a secret name-value pair, so it leaves the machine as [redacted]; everything else is the page as rendered
+    assert wire.from_wire(json.loads(json.dumps(sent))).html == GENERIC.html(result.html)
+    assert "scraper0 local runner demo" in sent["html"] and '{"hello":"runner"}' in sent["html"]
+    assert '"s0_demo_visits="' in result.html and '"s0_demo_visits="' not in sent["html"]
+    assert 'document.cookie = "[redacted]"' in sent["html"]
     assert len(browser._ctx.pages) == 1                                # the job's tab was closed; the window stays
 
 

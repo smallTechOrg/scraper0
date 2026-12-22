@@ -5,8 +5,9 @@ one deterministic, diff-friendly JSON document per site action (`<dir>/<site_id>
 `index.json`, meant to be kept in a git repository. Nothing here pushes to git.
 
 A document holds the site, the action, the locked version number and who locked it, and the implementation:
-the plans of a learned action, the connector reference of a code action, or the render options of a render
-action (which runs on a local runner: spec/local-runner.md). It never holds run state
+the plans of a learned action, the connector reference of a code action, the render options of a render action
+(which runs on a local runner: spec/local-runner.md), or the action plan of a plan action with where it runs
+(`run_on`: cloud or local, restored on import under the rules of spec/local-runner.md P2.3). It never holds run state
 (freshness, failures, previews, learn statistics) or secrets (credential headers are stripped).
 """
 from __future__ import annotations
@@ -68,6 +69,9 @@ def implementation_of(snapshot: dict | None, action: SiteAction) -> dict:
     if action.implementation == "render" or snap.get("implementation") == "render":
         options = snap.get("render") if isinstance(snap.get("render"), dict) else sites_svc.RENDER_OPTIONS
         return {"implementation": "render", "render": json.loads(json.dumps(options, default=str))}
+    if action.implementation == "plan" or snap.get("implementation") == "plan":
+        return {"implementation": "plan", "plan": scrub(json.loads(json.dumps(snap.get("plan"), default=str))),
+                "run_on": action.run_on or "cloud"}
     out = {k: snap[k] for k in _KEEP_LEARNED if k in snap}
     out["implementation"] = "learned"
     return scrub(json.loads(json.dumps(out, default=str)))
@@ -247,6 +251,8 @@ def validate_document(doc) -> dict:
                 raise RecipeError(f"plans[{i}]: {e}") from None
         if scrub(impl) != impl:
             raise RecipeError("a plan carries a credential header (authorization, cookie, …)")
+    elif kind == "plan":
+        _validate_plan_recipe(action, impl)
     elif kind == "render":
         if (action.get("kind"), action.get("mode")) != ("read", "lookup"):
             raise RecipeError("a render recipe is a read lookup (action.kind read, action.mode lookup)")
@@ -257,8 +263,30 @@ def validate_document(doc) -> dict:
         if options != impl.get("render"):
             raise RecipeError("implementation.render takes only timeout_s and block_resources")
     else:
-        raise RecipeError("implementation.implementation must be learned, code or render")
+        raise RecipeError("implementation.implementation must be learned, code, render or plan")
     return doc
+
+
+def _validate_plan_recipe(action: dict, impl: dict) -> None:
+    """A plan recipe: the plan validates, matches the action's kind and mode, carries no credential header, and its
+    run_on fits the plan (a local plan must be able to run locally, a cloud one on the cloud)."""
+    from scraper0.core import action_plans
+    from scraper0.core.plans import PlanError
+    if set(impl) - {"implementation", "plan", "run_on"}:
+        raise RecipeError("implementation of a plan recipe takes only plan and run_on")
+    try:
+        plan = action_plans.validate(impl.get("plan"))
+    except PlanError as e:
+        raise RecipeError(f"implementation.plan: {e}") from None
+    kind, mode = sites_svc._plan_kind(plan)
+    if (action.get("kind"), action.get("mode")) != (kind, mode):
+        raise RecipeError(f"a {plan['mode']} plan is a {kind} {mode} action (action.kind {kind}, action.mode {mode})")
+    if scrub(impl) != impl:
+        raise RecipeError("the plan carries a credential header (authorization, cookie, …)")
+    run_on = impl.get("run_on", "cloud")
+    problem = sites_svc.run_on_problem("plan", mode, plan, run_on)
+    if problem:
+        raise RecipeError(f"implementation.run_on: {problem}")
 
 
 def import_document(doc: dict, lock: bool = False, locked_by: str = "import") -> str:
@@ -267,7 +295,10 @@ def import_document(doc: dict, lock: bool = False, locked_by: str = "import") ->
     - no such action yet: the site and action are created ("created");
     - the action's locked version already does the same thing: nothing changes ("unchanged");
     - otherwise the recipe is added as the next version ("updated").
-    A new version is a draft unless `lock` is set (then it becomes the locked one)."""
+    A new version is a draft unless `lock` is set (then it becomes the locked one). The action's run_on,
+    implementation, connector, kind, mode, entity, seed URLs and schemas follow the imported recipe only when it is
+    locked or the action has no locked version; a draft added beside a locked version leaves them as they are.
+    A render recipe is refused on a site that has a sign-in (A39)."""
     validate_document(doc)
     site, action, impl = doc["site"], doc["action"], doc["implementation"]
     site_id, base_url, host = sites_svc.parse_base_url(site["base_url"])
@@ -275,6 +306,9 @@ def import_document(doc: dict, lock: bool = False, locked_by: str = "import") ->
         if s.get(Site, site_id) is None:
             s.add(Site(site_id=site_id, base_url=base_url, name=site.get("name") or host))
             s.flush()
+        if impl["implementation"] == "render" and sites_svc.has_sign_in(s, site_id):
+            raise RecipeError(f"{site_id} has a sign-in: a render action would return its signed-in pages whole, "
+                              "so it cannot have one (use a plan action)")       # A39
         a = s.scalar(select(SiteAction).where(SiteAction.site_id == site_id, SiteAction.name == action["name"]))
         outcome = "updated"
         if a is None:
@@ -286,20 +320,26 @@ def import_document(doc: dict, lock: bool = False, locked_by: str = "import") ->
                                                        ActionVersion.version == a.locked_version))
             if cur is not None and content_hash(document(s.get(Site, site_id), a, cur)) == content_hash(doc):
                 return "unchanged"
-        a.kind, a.mode, a.entity = action["kind"], action["mode"], action.get("entity") or "event"
-        if impl["implementation"] == "render":               # a render action runs on a local runner
-            a.run_on = "local"
-        elif a.implementation == "render":                    # it was one, and no longer is
-            a.run_on = "cloud"
-        a.implementation = impl["implementation"]
-        a.connector = impl.get("connector") if impl["implementation"] == "code" else None
-        a.connector_action = impl.get("action") if impl["implementation"] == "code" else None
-        a.seed_urls = list(action.get("seed_urls") or [base_url])
-        a.input_schema, a.output_schema = action.get("input_schema") or {}, action.get("output_schema") or {}
+        if lock or a.locked_version is None:
+            # what the action is and how it runs follows the version that is (or will be) locked; a draft added
+            # beside a locked version leaves it alone (a cloud draft must not move a locked local read to the cloud)
+            a.kind, a.mode, a.entity = action["kind"], action["mode"], action.get("entity") or "event"
+            if impl["implementation"] == "render":               # a render action runs on a local runner
+                a.run_on = "local"
+            elif impl["implementation"] == "plan":                # a plan runs where its recipe says
+                a.run_on = impl.get("run_on", "cloud")
+            else:
+                a.run_on = "cloud"
+            a.implementation = impl["implementation"]
+            a.connector = impl.get("connector") if impl["implementation"] == "code" else None
+            a.connector_action = impl.get("action") if impl["implementation"] == "code" else None
+            a.seed_urls = list(action.get("seed_urls") or [base_url])
+            a.input_schema, a.output_schema = action.get("input_schema") or {}, action.get("output_schema") or {}
         s.flush()
         last = s.scalar(select(ActionVersion.version).where(ActionVersion.action_id == a.id)
                         .order_by(ActionVersion.version.desc()).limit(1)) or 0
-        v = ActionVersion(action_id=a.id, version=last + 1, status="draft", implementation_snapshot=impl,
+        snapshot = {"implementation": "plan", "plan": impl["plan"]} if impl["implementation"] == "plan" else impl
+        v = ActionVersion(action_id=a.id, version=last + 1, status="draft", implementation_snapshot=snapshot,
                           preview={"items": [], "count": 0, "checked_at": None,
                                    "imported": {"version": doc.get("version"), "locked_by": doc.get("locked_by")}})
         s.add(v)

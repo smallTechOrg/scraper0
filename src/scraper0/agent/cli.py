@@ -1,6 +1,7 @@
-"""`scraper0 agent pair | run | status | unpair | demo-page` (spec/local-runner.md "The agent").
+"""`scraper0 agent pair | run | status | unpair | demo-page | login` (spec/local-runner.md "The agent", P2.4).
 
-Reached from scraper0.cli before any server setting or database is touched: the agent needs neither."""
+Reached from scraper0.cli before any server setting or database is touched: the agent needs neither. Every line it
+writes to stderr passes `core.redact.GENERIC` (P2.1)."""
 from __future__ import annotations
 
 import argparse
@@ -18,12 +19,13 @@ import httpx
 from scraper0 import __version__
 from scraper0.agent import store
 from scraper0.agent.client import AgentAuthError, AgentClient, AgentError
+from scraper0.core.redact import GENERIC
 
 DEFAULT_SERVER = "https://scraper0.smalltech.in"
 SERVER_ENV = "SCRAPER0_AGENT_SERVER"
 _LOCAL_HOSTS = {"localhost", "127.0.0.1"}
 
-EXIT_OK, EXIT_NOT_PAIRED, EXIT_REJECTED, EXIT_NO_BROWSER = 0, 1, 2, 3
+EXIT_OK, EXIT_NOT_PAIRED, EXIT_REJECTED, EXIT_NO_BROWSER, EXIT_NOT_SIGNED_IN = 0, 1, 2, 3, 4
 
 HTTP_FACTORY = None       # tests: () -> httpx.Client, used instead of a real connection
 
@@ -33,14 +35,41 @@ def _client(server_url: str, token: str | None = None) -> AgentClient:
 
 
 def _err(message: str) -> None:
-    print(message, file=sys.stderr, flush=True)
+    print(GENERIC.text(str(message)) or "", file=sys.stderr, flush=True)
+
+
+def _redact_event(_logger, _method, event_dict):
+    """structlog processor: every field of a library's log line passes GENERIC (P2.1), secret keys included."""
+    return GENERIC.value(event_dict)
+
+
+class _RedactingFormatter(logging.Formatter):
+    """stdlib logging: the whole formatted line (message, arguments, traceback) passes GENERIC."""
+    def format(self, record):
+        return GENERIC.text(super().format(record)) or ""
 
 
 def _quiet_logging() -> None:
-    """Library log lines (structlog's default prints to stdout) stay out of the agent's output."""
+    """Library log lines stay out of the agent's output below WARNING; WARNING and above go to stderr, redacted
+    (P2.1): structlog's through `_redact_event` (and the rendered line once more), stdlib logging's through
+    `_RedactingFormatter`."""
     import structlog
-    structlog.configure(wrapper_class=structlog.make_filtering_bound_logger(logging.WARNING),
-                        logger_factory=structlog.PrintLoggerFactory(file=sys.stderr), cache_logger_on_first_use=False)
+    kv = structlog.processors.KeyValueRenderer(key_order=["level", "event"], drop_missing=True)
+
+    def render(logger, method, event_dict):
+        return GENERIC.text(kv(logger, method, event_dict)) or ""
+
+    structlog.configure(
+        processors=[structlog.contextvars.merge_contextvars, structlog.processors.add_log_level,
+                    structlog.processors.StackInfoRenderer(), structlog.processors.format_exc_info,
+                    _redact_event, render],
+        wrapper_class=structlog.make_filtering_bound_logger(logging.WARNING),
+        logger_factory=structlog.PrintLoggerFactory(file=sys.stderr), cache_logger_on_first_use=False)
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(_RedactingFormatter("%(levelname)s %(name)s: %(message)s"))
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(logging.WARNING)
     for noisy in ("httpx", "httpcore"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
@@ -56,9 +85,12 @@ def machine_platform() -> str:
 
 def check_server_url(raw: str) -> str:
     """→ the normalised server URL. Plain http is refused unless the host is this machine: the token would travel
-    in clear."""
+    in clear. A URL with userinfo is refused: a password would sit in the config file and in log lines."""
     url = (raw or "").strip().rstrip("/")
     p = urlsplit(url)
+    if "@" in p.netloc:               # never echo it: the part before "@" is a user name or password
+        raise ValueError("--server must not carry a user name or password (user:password@host): "
+                         "give scraper0's plain address, e.g. https://scraper0.smalltech.in")
     if p.scheme not in ("http", "https") or not p.hostname:
         raise ValueError(f"--server must be an http(s) URL, not {raw!r}")
     if p.scheme == "http" and p.hostname.lower() not in _LOCAL_HOSTS:
@@ -233,6 +265,115 @@ def cmd_run(args) -> int:
         client.close()
 
 
+IN_USE = "the runner's Chrome profile is open in another process: stop `scraper0 agent run` first"
+
+
+def _profile_in_use(message: str) -> bool:
+    low = (message or "").lower()
+    return any(k in low for k in ("singletonlock", "processsingleton", "already in use", "profile in use"))
+
+
+def cmd_login(args) -> int:
+    """`agent login <site_id>` (P2.4): sign the runner's Chrome profile in to a site by hand. Only the site id and
+    "ok" are ever sent; nothing of the window is."""
+    from scraper0.agent.browser import (LocalBrowser, RenderError, check_job_url, guard_allows, parse_allow_host,
+                                        printable, profile_pids)
+    from scraper0.core.urls import same_site_url
+    site_id = (args.site_id or "").strip()
+    cfg, code = _load(args.home)
+    if cfg is None:
+        return code
+    try:
+        allow_hosts = tuple(parse_allow_host(h) for h in args.allow_host or [])
+        check_server_url(cfg["server_url"])
+    except ValueError as e:
+        _err(str(e))
+        return EXIT_NOT_PAIRED
+    if not site_id:
+        _err("give the site id, e.g.: uv run scraper0 agent login linkedin-com")
+        return EXIT_NOT_PAIRED
+    client = _client(cfg["server_url"], cfg["token"])
+    try:
+        try:
+            info = client.sign_in_info(site_id)
+        except AgentAuthError as e:
+            _err(_auth_message(e))
+            return EXIT_REJECTED
+        except AgentError as e:
+            if e.status == 404:
+                _err(f"scraper0 knows no sign-in page for {printable(site_id)} ({e.code})")
+                return EXIT_NOT_PAIRED
+            _err(f"the server refused the sign-in call: {e.message} ({e.code})")
+            return EXIT_REJECTED
+        except httpx.HTTPError as e:
+            _err(f"could not reach {cfg['server_url']} ({type(e).__name__})")
+            return EXIT_REJECTED
+
+        # nothing the server sends widens the guard: both addresses are checked here, with this machine's DNS
+        refused = f"the server sent a sign-in address that is not on {printable(site_id)}"
+        base_url = info.get("base_url")
+        sign_in_url, check_url = info.get("sign_in_url"), info.get("check_url")
+        try:
+            if not isinstance(base_url, str) or not isinstance(info.get("logged_in"), dict):
+                raise ValueError("incomplete descriptor")
+            for u in (check_url, sign_in_url):
+                check_job_url(u)
+                same_site_url(u, base_url)
+                if not guard_allows(u, allow_hosts):
+                    raise ValueError("not public")
+        except (RenderError, ValueError, TypeError):
+            _err(refused)
+            return EXIT_NOT_PAIRED
+        descriptor = {"base_url": base_url, "sign_in_url": sign_in_url, "check_url": check_url,
+                      "logged_in": info["logged_in"]}
+
+        if profile_pids(store.profile_dir(args.home)):          # `agent run` (or a browser) has the profile open
+            _err(IN_USE)
+            return EXIT_NO_BROWSER
+        browser = LocalBrowser(store.profile_dir(args.home), browser=args.browser, headless=args.headless,
+                               allow_hosts=allow_hosts)
+        try:
+            try:
+                browser.start()
+            except RenderError as e:
+                if _profile_in_use(e.message):
+                    _err(IN_USE)
+                else:
+                    _err(f"browser unavailable: {e.message}")
+                return EXIT_NO_BROWSER
+            minutes = max(1, round(float(args.timeout) / 60))
+
+            def waiting():
+                print(f"Sign in to {site_id} in the Chrome window that opened (waiting up to {minutes} min)…",
+                      flush=True)
+            try:
+                ok = browser.sign_in(descriptor, timeout_s=float(args.timeout), poll_s=2.0, on_wait=waiting)
+            except RenderError as e:
+                if e.code == "url_blocked":
+                    _err(refused)
+                    return EXIT_NOT_PAIRED
+                _err(f"browser unavailable: {e.message}")
+                return EXIT_NO_BROWSER
+        finally:
+            browser.close()
+        if not ok:
+            _err(f"not signed in to {site_id}: the time ran out or the window was closed. Nothing was reported.")
+            return EXIT_NOT_SIGNED_IN
+        try:
+            client.report_session(site_id, "ok")
+        except AgentAuthError as e:
+            _err(_auth_message(e))
+            return EXIT_REJECTED
+        except (AgentError, httpx.HTTPError) as e:
+            _err(f"signed in, but the server was not told ({getattr(e, 'code', None) or type(e).__name__}); "
+                 "the next read will report it")
+            return EXIT_REJECTED
+        print(f"signed in: this runner will read {site_id} as you")
+        return EXIT_OK
+    finally:
+        client.close()
+
+
 def cmd_demo_page(args) -> int:
     from scraper0.agent import demo
     try:
@@ -281,6 +422,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_status)
     u = sub.add_parser("unpair", parents=[common], help="revoke this runner and remove its token (keeps the profile)")
     u.set_defaults(fn=cmd_unpair)
+    lg = sub.add_parser("login", parents=[common], help="sign the runner's Chrome profile in to a site, by hand")
+    lg.add_argument("site_id", help="the site's id in scraper0, e.g. linkedin-com")
+    lg.add_argument("--timeout", type=float, default=600, metavar="SECONDS", help="how long to wait (default 600)")
+    lg.add_argument("--browser", choices=["auto", "chrome", "chromium"], default="auto",
+                    help="auto = Google Chrome, else Playwright's Chromium")
+    lg.add_argument("--headless", action="store_true", help="no window (tests only: no one can sign in)")
+    lg.add_argument("--allow-host", action="append", metavar="HOST:PORT",
+                    help="let this exact local address through the SSRF guard (testing only; repeatable)")
+    lg.set_defaults(fn=cmd_login)
     d = sub.add_parser("demo-page", parents=[common], help="serve a harmless local test page")
     d.add_argument("--port", type=int, default=8765)
     d.set_defaults(fn=cmd_demo_page)

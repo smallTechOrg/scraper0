@@ -12,6 +12,7 @@ from scraper0.db.session import session_scope
 from scraper0.services import ai as ai_svc
 from scraper0.services import auth as auth_svc
 from scraper0.services import entities as entity_svc
+from scraper0.services import runners
 
 router = APIRouter(prefix="/v1")
 
@@ -66,6 +67,8 @@ def remove_member(user_id: str, request: Request):
             if admins <= 1:
                 raise APIError(409, "last_admin", "cannot remove the last admin")
         s.delete(m)
+        s.flush()
+        runners.revoke_member_runners(s, p.tenant_id, user_id)      # A49: their runners go with the membership
     return Response(status_code=204)
 
 

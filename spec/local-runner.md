@@ -395,7 +395,8 @@ RunnerJob = {"id", "kind": "site_lookup", "type": "render", "site_id", "action",
   otherwise); a claim that is refused or crashes is logged like any request (A22). The handlers log
   `runner_paired`, `runner_revoked` (runner, tenant, jobs_failed), `runner_claimed` (job, runner, queued_ms),
   `runner_job_done` (job, runner, status, error_code, duration_ms, result_bytes) and `local_call_refused` (code,
-  tenant_id, runner_id: no site, no action, no email). A token, a pairing code or page content is never logged.
+  tenant_id, runner_id; a pacing refusal logs code, user_id, limit, retry_after_s instead ([Pacing](#p25-pacing)):
+  no site, no action, no email). A token, a pairing code or page content is never logged.
 
 ## Dashboard API (session; tenant from `X-Tenant`)
 
@@ -704,38 +705,47 @@ class Redactor:
     def url(self, u: str | None) -> str | None              # userinfo dropped; query/fragment params by name; then text()
     def html(self, h: str | None) -> str | None             # hidden inputs and meta tags; then text() (covers inline JSON and <code> blobs)
     def body(self, s: str | None, content_type: str = "") -> str | None   # JSON → value(); form-urlencoded → by name; else text()
-    def headers(self, h: dict) -> dict                      # secret names dropped; other values through text()
+    def headers(self, h: dict) -> dict                      # secret names dropped; strings → text(), others → value(); bad input → {}
     def value(self, v):                                     # JSON-like data, recursively: secret keys → MARK; strings → text()/url()
 GENERIC = Redactor()                                        # no exact values: the second pass at the client's door, and the logs
 ```
 
 **Rules.** Every replacement writes `[redacted]` in place of the value and keeps the name, so a reader sees that
-something was removed and where.
+something was removed and where. A secret name's whole value is replaced; a value counts as already redacted only
+when it is exactly `[redacted]` (a value that merely starts with the marker is replaced too).
 
 1. **Secret names** (`is_secret_name`, case-insensitive; a leading `__Secure-` or `__Host-` is ignored):
    - the exact names `cookie`, `set-cookie`, `authorization`, `proxy-authorization`, `li_at`, `li_rm`, `li_a`,
      `liap`, `bcookie`, `bscookie`, `lidc`, `jsessionid`, `phpsessid`, `asp.net_sessionid`, `connect.sid`, `sid`,
-     `ssid`, `hsid`, `apisid`, `sapisid`, `sessid`, `sidstring`, `_csrf`, `authenticity_token`;
+     `ssid`, `hsid`, `apisid`, `sapisid`, `sessid`, `sidstring`, `_csrf`, `authenticity_token`, `x-li-identity`;
    - any name whose letters and digits, joined and lower-cased, contain `csrf`, `xsrf`, `token`, `secret`,
      `password`, `passwd`, `sessionid`, `apikey`, `accesskey`, `privatekey`, `authorization`, `authenticity`,
      `jsessionid` or `cookie` (so `csrfToken`, `loginCsrfParam`, `x-csrf-token`, `access_token`, `apiKey`);
    - any name that, split into words at `-`, `_`, `.`, spaces and lower→upper case changes, has a word equal to
      `auth`, `session`, `sid`, `pwd`, `otp`, `bearer`, `signature` or `sig` (so `auth_code`, `sessionCount`; not
      `author`, `authorName`, `headline`, `keywords`, `origin`, `trk`).
-2. **Value shapes**, anywhere in a string: `Bearer <token>` and `Basic <base64>` (the scheme is kept); a JWT
-   (`eyJ…`.`…`.`…`); LinkedIn's `JSESSIONID`/CSRF value shape `ajax:` followed by 6 or more digits; LinkedIn's
-   `li_at` value shape `AQE` followed by 30 or more of `[A-Za-z0-9_-]` (A40).
-3. **Name-value pairs in text**: `name=value` (cookie strings, inline scripts: `csrfToken = "…"`), and JSON-style
-   `"name": "value"` with the quotes written as `"`, `\"` or `&quot;` (inline JSON and LinkedIn's `<code>` data
-   blobs), where `name` is a secret name: the value is replaced. A bare `Name: value` in prose is not touched.
+2. **Value shapes**, anywhere in a string: `Bearer <token>` when the token contains a digit or one of `-._~+/=`,
+   or is at least 20 characters ("the bearer of bad news" is left alone), and `Basic <base64>` (the scheme is
+   kept); a JWT (`eyJ…`.`…`.`…`); LinkedIn's `JSESSIONID`/CSRF value shape `ajax:` followed by 6 or more digits,
+   the colon also written `&#58;`, `&#x3a;` or `%3A`; LinkedIn-style blobs `AQ[A-Z][A-Za-z0-9_-]{30,}` (`li_at`
+   and its kin, A40).
+3. **Name-value pairs in text**, where `name` is a secret name, the whole value is replaced:
+   - `name=value` (cookie strings, inline scripts: `csrfToken = "…"`);
+   - JSON-style `"name": "value"` with the quotes written as `"`, `\"`, `&quot;`, `&#34;`, `&#x22;` or `\u0022`
+     (inline JSON and LinkedIn's `<code>` data blobs);
+   - `name: value` in free text when the value is token-shaped (8 or more characters of the token alphabet
+     `[A-Za-z0-9+/=_.:~-]`), e.g. a header dump in a failure message; ordinary prose such as `Password: tips` is
+     not touched.
 4. **Exact values**: every string in `secrets` of at least `MIN_SECRET_CHARS` characters, wherever it appears,
-   also in its URL-encoded form. For a job the agent passes the render's `raw_secret_values` and the profile's
-   session cookie values for the job's site (`LocalBrowser.cookie_secrets`: cookies whose name is a secret name,
-   or whose value is at least 16 characters with no whitespace and at least one letter and one digit; quoted
-   values are added with and without their quotes). These values are read on the machine and never sent, logged
-   or stored.
-5. **URLs** (`url()`, and every `http(s)://…` run inside free text): userinfo is removed; each query and fragment
-   parameter with a secret name gets `[redacted]` as its value; then rules 2–4 apply to the rest. Evidence URLs,
+   also percent-encoded (upper- and lowercase hex), with JSON `\/` escaping, and as HTML numeric entities (a
+   base64-encoded copy is not searched for; accepted limit, A40). For a job the agent passes the render's
+   `raw_secret_values` and the profile's session cookie values for the job's site (`LocalBrowser.cookie_secrets`:
+   cookies whose name is a secret name, or whose value is at least 16 characters with no whitespace and at least
+   one letter and one digit; quoted values are added with and without their quotes). These values are read on the
+   machine and never sent, logged or stored.
+5. **URLs** (`url()`, and every `http(s)://…` run inside free text, also JSON-escaped as `https:\/\/…`): userinfo
+   is removed (`https:\/\/u:pw@host` too); a `;jsessionid=…` path parameter is removed, keeping the query; each
+   query and fragment parameter with a secret name gets `[redacted]` as its value; then rules 2–4 apply to the rest. Evidence URLs,
    progress messages, final URLs and captured call URLs all go through this.
 6. **HTML** (`html()`): in every `<input>` tag of `type="hidden"`, the `value` is replaced when its `name` or `id`
    is a secret name, or when the value matches rule 2, or when it is a token-like run of 16 or more
@@ -744,12 +754,12 @@ something was removed and where.
 7. **Structured data** (`value()`, used for bodies that parse as JSON, plan output, evidence): a key that is a
    secret name gets `[redacted]` whatever its value (object, list or scalar); other strings go through `url()` when
    they start with `http://` or `https://`, else `text()`.
-8. **Headers** (`headers()`): a header with a secret name is dropped (as `clean_headers` does); other values go
-   through `text()`.
+8. **Headers** (`headers()`): a header with a secret name is dropped (as `clean_headers` does); other string
+   values go through `text()`, non-string values through `value()`; input that is not a mapping returns `{}`.
 
-`Redactor` never raises: a string it fails to process becomes `[redacted]` (fail closed). It is idempotent
-(`r.text(r.text(x)) == r.text(x)`) and leaves text with no secret in it byte for byte unchanged. Plain profile
-content (names, headlines, locations, company facts) passes through untouched (tested).
+`Redactor` never raises (`headers()` included): a string it fails to process becomes `[redacted]` (fail closed).
+It is idempotent (`r.text(r.text(x)) == r.text(x)`) and leaves text with no secret in it byte for byte unchanged.
+Plain profile content (names, headlines, locations, company facts) passes through untouched (tested).
 
 **Where it is applied.** The agent has two doors to the outside: the `AgentClient` calls and stderr (it writes no
 file outside its home, and `agent login` sends only a site id and a state).
@@ -785,9 +795,9 @@ The reverse rule, `core.action_plans.cloud_problem(plan) -> str | None`: a plan 
 | Addition | Meaning |
 |---|---|
 | `{site.base_url}` in any template | The site's `base_url` (no trailing slash). `ActionRunner(…, site={"base_url": …})`; the cloud runner (`services/site_runs.run_action`) passes it too. Shipped plans build every URL from it, so the same plan runs against the real site and the test fixture. |
-| input `"normalize": {"pattern": "<regex>"}` | The trimmed value must fully match the regex, which must contain a named group `value`; the input becomes that group's text. It replaces `pattern` (both on one input is a PlanError). Normalising its own result must give the same result (the agent runs `check_inputs` again on the queued input). |
+| input `"normalize": {"pattern": "<regex>"}` | The trimmed value must fully match the regex, which must contain a named group `value`; the input becomes that group's text. It replaces `pattern` (both on one input is a PlanError). The normalised value must be a fixed point of the pattern (normalising it again gives the same value), else `invalid value`; the agent runs `check_inputs` again on the queued input. A whitespace-only value counts as missing. |
 | goto `"encode": true` | Every value substituted into this step's `url` from `input.*`, `vars.*` or `output.*` is percent-encoded with `urllib.parse.quote(str(value), safe="")`; `site.*` and literal text are not. |
-| session `"sign_in": {"url", "check_url"}` | Where a person signs in by hand, and a page where `logged_in` can be checked. Templates may use only `{site.base_url}`. With `sign_in`, `login` may be omitted. |
+| session `"sign_in": {"url", "check_url"}` | Where a person signs in by hand, and a page where `logged_in` can be checked. Templates may use only `{site.base_url}`, and both must start with `{site.base_url}`: an off-site sign-in URL fails validation. With `sign_in`, `login` may be omitted. |
 | extract `"each": "<css>"`, `"max": n` | The step reads one record per element matching `each` inside its target (at most `max`, default 25, at most 100): `vars[into]` is a list of objects. A row missing a `required` field is dropped, not a failure. |
 | extract field `"css": ["a", "b", …]` | Ordered alternatives: the first selector that matches wins. |
 | extract field `"url": true` | The value (usually `attr: "href"`) is resolved against the page URL and its query and fragment are dropped. |
@@ -897,7 +907,8 @@ PlanCall = {"method", "url", "status": int, "content_type", "response": str | nu
 `output`, `session`, `final_url`, `calls`, `stats` (anything else, `html` for instance, is `invalid_result`);
 `output` is an object; `session` is `"ok"` or `null`; `final_url` is a string; `calls` is a list of at most 20
 objects, each with a string `url` and an integer `status`; `stats` is an object whose `ai_calls`, when present, is
-0 ("a local plan must not call AI"). The job is stored as
+0 ("a local plan must not call AI"). The server keeps only `method`, `url`, `status`, `content_type` and
+`response` of each `calls[]` entry (any other key is dropped). The job is stored as
 `result = {"data": output, "plan_run": {"session", "final_url", "calls", "stats"}, "runner": {…}}`, after the
 server's redaction pass. `/v2` returns `data` as `output`, and `plan_run.calls` as `calls` when it is not empty.
 
@@ -1066,7 +1077,8 @@ def reserve(user_id: str, site_id: str, limits: Limits, at: datetime | None = No
    :at - min_interval) AND (day <> :today OR day_count < :cap)`. One row changed → allowed.
 3. No row changed → read the row and refuse: `limit: "interval"` with `retry_after_s = ceil(last_job_at +
    min_interval − at)` (at least 1), or `limit: "daily"` with the seconds to the next midnight in Asia/Kolkata;
-   when both hold, `daily`. Logs `local_call_refused` with `code=runner_rate_limited`. The message names the site,
+   when both hold, `daily`. Logs `local_call_refused` with `code=runner_rate_limited`, `user_id`, `limit` and
+   `retry_after_s` (no site, no action, no email). The message names the site,
    the limit and the wait: "linkedin-com allows one read every 20 s per person: try again in 14 s".
 
 `routes_v2` sets the `Retry-After` header from `retry_after_s` on a 429.
@@ -1092,7 +1104,9 @@ New table `runner_pacing`:
 | `day_count` | Integer NOT NULL, default 0 | jobs queued on `day` |
 
 A working `downgrade` drops the table and the three columns. `uv run alembic check` reports no drift on SQLite and
-on Postgres, and `alembic downgrade 0005` followed by `alembic upgrade head` works on both (gate).
+on Postgres, and `alembic downgrade 0005` followed by `alembic upgrade head` works on both (gate). On SQLite
+`migrations/env.py` runs the migration transaction with `PRAGMA foreign_keys=OFF`, so the table rebuilds of
+`batch_alter_table` in a downgrade do not cascade-delete rows.
 
 ### P2.7 Other server changes
 
@@ -1204,8 +1218,11 @@ Common to all three:
   `"sign_in": {"url": "{site.base_url}/login", "check_url": "{site.base_url}/feed/"}`, no `login` steps, and
   `logged_in` = visible any of `img.global-nav__me-photo`, `button.global-nav__primary-link-me-menu-trigger`,
   `#global-nav`, `header.global-nav` (timeout 15 s), **unless** any of: the URL contains `/authwall`, `/login`,
-  `/uas/login`, `/checkpoint/` or `/signup`, or `input#session_key` or `form.login__form` is visible. A security
-  check page (`/checkpoint/`) therefore reports `runner_needs_login`: the person has to act in the window.
+  `/uas/login`, `/checkpoint/` or `/signup`, or `input#session_key` or `form.login__form` is visible. `logged_in`
+  keeps the semantics of [recipes.md](recipes.md): a visible target wins, and `unless` only answers "no" early
+  while no target is visible. A security check page (`/checkpoint/`) therefore reports `runner_needs_login` only
+  when it shows none of the global-nav selectors; one that still shows the nav is not detected and the plan fails
+  its `found`/`expect` step (`plan_failed`), and the person resolves it in the runner window (A55).
 - `expect` steps with the plan's own messages, so a missing page is `plan_failed` with a sentence, not a selector.
 - Waits use `"wait_until": "domcontentloaded"` on gotos and `wait_for` on the anchors, never a fixed sleep longer
   than 2 s.
@@ -1243,6 +1260,14 @@ Steps and anchors (the generator writes the JSON; each target lists the alternat
   `url: true` (no `miniProfileUrn` or other query leaves the machine), `headline` css
   [`div.entity-result__primary-subtitle`, `div.t-14.t-black.t-normal`], `location` css
   [`div.entity-result__secondary-subtitle`, `div.t-14.t-normal:not(.t-black)`].
+
+As built:
+- **read_profile** has an optional scroll step after `top` and before `about`/`experience`, because LinkedIn loads
+  those sections lazily.
+- **search_people**'s `loaded` is one `wait_for` with three alternatives (the two list selectors, or the text
+  `No results found`), and a blank (whitespace-only) `keywords` is refused as missing.
+- Every `found` check also fails on the text "This page doesn't exist" and on a URL containing `/404/` or
+  `/company/unavailable`.
 
 ### P2.11 Dashboard
 
@@ -1289,8 +1314,9 @@ window does not get. If that happens, the follow-up is a CDP-level guard of the 
 
 ## Security notes
 
-- A runner token grants: claim that person's jobs in that tenant, and report on them. Nothing else in the API
-  accepts it.
+- A runner token grants: claim that person's jobs in that tenant, and report on them; from Phase 2 also read a
+  site's sign-in descriptor and report the runner's sessions (the two runner endpoints of
+  [P2.4](#p24-sign-in-state)). Nothing else in the API accepts it.
 - What a runner returns is tenant data, like any job result: it is visible to the tenant's members through
   `GET /v1/jobs/{id}` and to the caller of the `/v2` read. A person pairing a runner lets their workspace read pages
   as them; the pairing modal says so.
@@ -1400,7 +1426,7 @@ Phase 2 (A38 on).
 
 > **Assumed (A39):** A local plan returns only its extract output, the session flag, the redacted final URL and the network calls it declares in `capture` (default none): no HTML, no screenshot, no headers, no request bodies. A render action is refused, at create and at call (`signed_in_site`, no job), on a site that has a sign-in, defined as: any version of any plan action of the site has a `session` step. This also covers SmartOne BLR, whose report plan logs in.
 
-> **Assumed (A40):** Redaction is pattern-based (secret names, value shapes, name-value pairs, hidden inputs and meta tags) plus the exact values of the profile's session cookies; it is thorough for known token forms but not a proof that no private value can ever pass. LinkedIn's value shapes (`ajax:<digits>` for JSESSIONID and CSRF, `AQE…` for `li_at`) come from public knowledge, not from inspecting a live session. Redacting a harmless value that happens to match is accepted.
+> **Assumed (A40):** Redaction is best effort pattern matching that errs toward removing data: secret names, value shapes, name-value pairs, hidden inputs and meta tags, plus the exact values of the profile's session cookies (also percent-encoded, `\/`-escaped and as HTML numeric entities; a base64-encoded copy is not searched for, an accepted limit). It is thorough for known token forms but not a proof that no private value can ever pass. LinkedIn's value shapes (`ajax:<digits>` for JSESSIONID and CSRF, `AQ[A-Z]…` for `li_at` and similar blobs) come from public knowledge, not from inspecting a live session. Redacting a harmless value that happens to match is accepted.
 
 > **Assumed (A41):** A plan can run locally only when it is a lookup with no AI or captcha step, no `auth` fields and no `upload` step (`local_problem`); a plan whose session has a `sign_in` descriptor and no `login` steps can run only locally (`cloud_problem`). Both are checked at lock and at `PATCH`, and again on the server at call and on the runner at claim.
 
@@ -1408,7 +1434,7 @@ Phase 2 (A38 on).
 
 > **Assumed (A43):** `sites.run_on` is only the default for actions created afterwards; changing it does not move existing actions. Any tenant admin may change `run_on` and pacing of a shared site or action, as any tenant admin may lock its versions today (A13).
 
-> **Assumed (A44):** A known logged-out session does not refuse a call at submit: the person may have signed in in the runner's window since, so the runner's own check decides (one paced job, a few seconds). `runners.sessions` is written from job outcomes (`session: "ok"` on success, `runner_needs_login` on failure) and by `agent login`; a LinkedIn security check page (`/checkpoint/`) counts as logged out.
+> **Assumed (A44):** A known logged-out session does not refuse a call at submit: the person may have signed in in the runner's window since, so the runner's own check decides (one paced job, a few seconds). `runners.sessions` is written from job outcomes (`session: "ok"` on success, `runner_needs_login` on failure) and by `agent login`; a LinkedIn security check page (`/checkpoint/`) counts as logged out when it shows no global nav (A55).
 
 > **Assumed (A45):** The agent, which has no database, gets a site's sign-in page and check from `GET /v1/runner/sites/{site_id}/sign-in`, built from the locked versions of the site's local plan actions, else from its shipped plans (so `agent login linkedin-com` works before the drafts are locked). The agent re-checks both URLs with the same-site rule and the SSRF guard; only its own `--allow-host` widens the guard. `agent login` needs `agent run` stopped (one process per profile), waits up to 10 minutes, and exits 4 when the person did not sign in.
 
@@ -1429,3 +1455,5 @@ Phase 2 (A38 on).
 > **Assumed (A53):** The runner protocol stays at 1. A Phase 1 agent fails plan jobs as `unsupported_job` and does not redact its render results; the person updates their checkout. Forcing an upgrade (protocol 2) would break every paired Phase 1 agent for no gain while no plan has run on one.
 
 > **Assumed (A54):** A local plan job has a 90 s limit (`deadline_s` 135), an output cap of 1 MB, at most 20 kept calls of the site itself with bodies up to 500 KB, and `search_people` returns the first page of results (at most 10).
+
+> **Assumed (A55):** The LinkedIn `logged_in` condition keeps the existing semantics (a visible target wins; `unless` only answers "no" early while no target is visible). Accepted limit: a LinkedIn security check page that still shows the global nav is not detected as needs-login; the plan then fails its `found`/`expect` step (`plan_failed`) and the person resolves it in the runner window. Checked at the human gate.

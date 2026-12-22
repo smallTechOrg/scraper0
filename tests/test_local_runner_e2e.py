@@ -597,9 +597,12 @@ def test_only_the_named_persons_runner_gets_the_job(world, agents, settings, mon
     a.stop()
     r = read(key, input={"url": PAGE}, run_as="a@acme.org", timeout_s=20)
     assert r.status_code == 503 and err(r)["code"] in runners.RUNNER_UNAVAILABLE, r.text
-    assert err(r)["code"] == "runner_busy"             # online by the window, yet it did not claim
+    # online by the window, yet it did not claim and runs nothing: it was most likely just stopped, so the answer is
+    # runner_offline with the "did not pick up the job" message, not runner_busy (spec/local-runner.md A50)
+    assert err(r)["code"] == "runner_offline" and err(r)["message"] == runners.NOT_PICKED_UP, r.text
     lost = key.get(f"/v1/jobs/{err(r)['job_id']}").json()["data"]
-    assert (lost["status"], lost["error_code"]) == ("failed", "runner_busy") and lost["result"] is None
+    assert (lost["status"], lost["error_code"], lost["error"]) == ("failed", "runner_offline", runners.NOT_PICKED_UP)
+    assert lost["result"] is None
     time.sleep(0.3)
     assert (len(a_browser.calls), len(b_browser.calls), len(z_browser.calls)) == (3, 3, 1)
     assert b.alive() and z.alive() and b.error is None and z.error is None

@@ -459,17 +459,50 @@ def _local_url(site_id: str, base_url: str, inp: dict) -> str:
             from None
 
 
-def _read_local(tenant_id: str, site_id: str, base_url: str, name: str, version: int, implementation: str,
-                snapshot: dict,
-                inp: dict, auth: dict | None, run_as: str | None, caller_email: str | None,
-                timeout: float) -> tuple[int, dict]:
-    """Queue the lookup for the named person's runner and wait for it. Everything is checked before anything is
-    queued; a missing or offline runner is refused at once with no job (fail fast)."""
-    from scraper0.services import runners      # runners imports services.sites: never import it at module top there
-    if implementation != "render":
-        raise SiteError(422, "invalid_input", f"{name} cannot run on a local runner yet: only render actions can")
-    if auth:
-        raise SiteError(422, "invalid_input", "a local action takes no auth: the runner uses its own browser profile")
+def _local_plan(site_id: str, base_url: str, name: str, version: int, snapshot: dict, inp: dict) -> tuple[dict, dict]:
+    """A locked lookup plan called on a local runner → (the normalised input, the job's "local" block). Checked in
+    the order of spec/local-runner.md P2.2, before anything is queued: the plan can run locally (else 422
+    action_failed, reason plan_not_local: a version locked before the rule existed), the input passes the plan's
+    inputs, and every goto URL the server can work out from the input is a page of the site."""
+    from scraper0.core import action_plans
+    from scraper0.core.plans import PlanError
+    from scraper0.services import runners
+    plan = snapshot.get("plan")
+    problem = action_plans.local_problem(plan) if isinstance(plan, dict) else "the version holds no plan"
+    if problem:
+        raise SiteError(422, "action_failed", f"version {version} of {name} cannot run on a local runner ({problem}): "
+                                              "lock a version that can", reason="plan_not_local")
+    try:
+        data, _ = action_plans.check_inputs(plan, inp, None)
+    except PlanError as e:
+        raise SiteError(422, "invalid_input", str(e)) from None
+    try:
+        sites_svc.strict_url(base_url)
+    except ValueError:
+        raise SiteError(422, "invalid_input", f"site {site_id!r} has an address a local runner cannot open "
+                                              f"({base_url})") from None
+    try:
+        urls = action_plans.static_goto_urls(plan, data, {"base_url": base_url})
+    except PlanError as e:
+        raise SiteError(422, "invalid_input", str(e)) from None
+    for url in urls:
+        try:
+            sites_svc.same_site_url(url, base_url)
+        except ValueError:
+            raise SiteError(422, "invalid_input", f"the input makes the plan open a page outside {base_url}") from None
+    return data, {"type": "plan", "options": {"timeout_s": runners.LOCAL_PLAN_TIMEOUT_S}, "base_url": base_url}
+
+
+def _local_render(site_id: str, base_url: str, name: str, version: int, snapshot: dict,
+                  inp: dict) -> tuple[dict, dict]:
+    """A locked render action → ({"url": canonical URL}, the job's "local" block). Refused on a site that has a
+    sign-in (A39): it would return the signed-in page whole."""
+    with session_scope() as s:
+        signed_in = sites_svc.has_sign_in(s, site_id)
+    if signed_in:
+        raise SiteError(422, "action_failed", f"{site_id} has a sign-in: a render action cannot run on it, because it "
+                                              "would return the signed-in page whole (use a plan action)",
+                        reason="signed_in_site")
     url = _local_url(site_id, base_url, inp)
     try:
         options = sites_svc.render_options(snapshot.get("render"))
@@ -477,6 +510,28 @@ def _read_local(tenant_id: str, site_id: str, base_url: str, name: str, version:
         raise SiteError(422, "action_failed", f"version {version} of {name} has invalid render options "
                                               f"({e.message}): lock a corrected version",
                         reason="invalid_render_options") from None
+    return {"url": url}, {"type": "render", "options": options}
+
+
+def _read_local(tenant_id: str, site_id: str, base_url: str, name: str, version: int, implementation: str,
+                snapshot: dict,
+                inp: dict, auth: dict | None, run_as: str | None, caller_email: str | None,
+                timeout: float) -> tuple[int, dict]:
+    """Queue the lookup for the named person's runner and wait for it. Everything is checked before anything is
+    queued, in this order: the call (auth refused), the action's own checks (plan or render), run_as → a paired,
+    online runner (404 runner_not_found | 503 runner_offline), then pacing (429 runner_rate_limited). A missing or
+    offline runner, or a caller going too fast, is refused at once with no job (fail fast)."""
+    from scraper0.services import pacing
+    from scraper0.services import runners      # runners imports services.sites: never import it at module top there
+    if auth is not None:                       # even an empty one: credentials are never sent to a runner (A28)
+        raise SiteError(422, "invalid_input", "a local action takes no auth: the runner uses its own browser profile")
+    if implementation == "plan":
+        data, local = _local_plan(site_id, base_url, name, version, snapshot, inp)
+    elif implementation == "render":
+        data, local = _local_render(site_id, base_url, name, version, snapshot, inp)
+    else:
+        raise SiteError(422, "invalid_input", f"{name} cannot run on a local runner: only lookup plans and render "
+                                              "actions can")
     if isinstance(run_as, str) and (len(run_as) > runners.MAX_EMAIL_CHARS or not sites_svc._encodable(run_as)):
         raise SiteError(422, "invalid_input", f"run_as must be a sign-in email: valid text of at most "
                                               f"{runners.MAX_EMAIL_CHARS} characters")
@@ -485,8 +540,11 @@ def _read_local(tenant_id: str, site_id: str, base_url: str, name: str, version:
         raise SiteError(422, "invalid_input", "run_as is required for a local action: the sign-in email of the "
                                               "person whose local runner runs it")
     account = runners.resolve_account(tenant_id, email)       # 404 runner_not_found | 503 runner_offline; no job
-    job = {"site_id": site_id, "action": name, "version": version, "data": {"url": url}, "run_as": account["email"],
-           "local": {"type": "render", "options": options}}
+    with session_scope() as s:
+        limits = pacing.effective(sites_svc.get_site(s, site_id))
+    pacing.reserve(account["user_id"], site_id, limits)       # 429 runner_rate_limited; no job
+    job = {"site_id": site_id, "action": name, "version": version, "data": data, "run_as": account["email"],
+           "local": local}
     job_id = runners.submit_local(tenant_id, account["user_id"], "site_lookup", job)      # never dispatched
     st = runners.wait_local(job_id, timeout)
     if st is None:
@@ -494,11 +552,15 @@ def _read_local(tenant_id: str, site_id: str, base_url: str, name: str, version:
     with session_scope() as s:
         j = s.get(Job, job_id)
         status, code, error = (j.status, j.error_code, j.error) if j is not None else ("failed", None, None)
-        output = (j.result or {}).get("data") if j is not None else None
+        result = (j.result or {}) if j is not None else {}
     if status == "succeeded":
-        return 200, {"site_id": site_id, "action": name, "version": version, "output": output, "job_id": job_id,
-                     "run_as": account["email"]}
-    if code in runners.RUNNER_UNAVAILABLE:                    # the runner, not the action: 503
+        out = {"site_id": site_id, "action": name, "version": version, "output": result.get("data"),
+               "job_id": job_id, "run_as": account["email"]}
+        calls = (result.get("plan_run") or {}).get("calls") if isinstance(result.get("plan_run"), dict) else None
+        if calls:                          # only when the plan declares capture and some calls were kept
+            out["calls"] = calls
+        return 200, out
+    if code in runners.RUNNER_UNAVAILABLE:                    # the runner or its sign-in, not the action: 503
         raise SiteError(503, code, error or runners.MESSAGES.get(code) or "the local runner is unavailable",
                         job_id=job_id)
     raise SiteError(422, "action_failed", error or "the action failed", reason=code or status, job_id=job_id)

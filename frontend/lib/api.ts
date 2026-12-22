@@ -380,7 +380,28 @@ export interface SiteSummary {
   site_id: string;
   base_url: string;
   name: string;
+  /** The default `run_on` of actions created later on this site (Phase 2); existing actions keep theirs. */
+  run_on?: RunOn;
   actions: ActionSummary[];
+}
+
+/** Local-runner pacing of a site (per person and site): effective values and the built-in limits. */
+export interface SitePacingValues {
+  /** Minimum seconds between two local jobs of one person on this site. */
+  min_interval_s: number;
+  /** Local jobs per person per day (Asia/Kolkata) on this site. */
+  daily_cap: number;
+}
+
+export interface SitePacing extends SitePacingValues {
+  /** The built-in values: an admin may only make them stricter (a larger interval, a smaller cap). */
+  limits: SitePacingValues;
+}
+
+/** PATCH /v2/sites/{site_id}: `null` returns a pacing field to its built-in value. */
+export interface SitePatch {
+  run_on?: RunOn;
+  pacing?: { min_interval_s?: number | null; daily_cap?: number | null };
 }
 
 export interface Action {
@@ -405,6 +426,10 @@ export interface Site extends Omit<SiteSummary, "actions"> {
   created_at: ISODate;
   created_by_tenant: string | null;
   actions: Action[];
+  /** A plan of this site signs in (only a person's local runner can read it). Phase 2. */
+  has_sign_in?: boolean;
+  /** Local-runner pacing. Phase 2. */
+  pacing?: SitePacing;
 }
 
 export interface VersionPreview {
@@ -502,9 +527,20 @@ export interface LookupRequest {
   run_as?: string;
 }
 
-/** 200 → output (local actions also name the job and the account); 202 (timed out) → only job_id. */
+/**
+ * 200 → output (local actions also name the job and the account; a local plan may add the calls it kept);
+ * 202 (timed out) → only job_id.
+ */
 export type LookupResult =
-  | { site_id: string; action: string; version: number; output: unknown; job_id?: string; run_as?: string }
+  | {
+      site_id: string;
+      action: string;
+      version: number;
+      output: unknown;
+      job_id?: string;
+      run_as?: string;
+      calls?: CapturedWire[];
+    }
   | { job_id: string };
 
 // ---------------------------------------------------------------------------
@@ -536,8 +572,13 @@ export interface Runner {
   created_at: ISODate;
   paired_at: ISODate | null;
   last_seen_at: ISODate | null;
-  /** Phase 2: per-site sign-in state. Always {} in Phase 1. */
-  sessions: Record<string, unknown>;
+  /** Per-site sign-in state of the runner's Chrome profile, keyed by site id ({} until a site is checked). */
+  sessions: Record<string, RunnerSession>;
+}
+
+export interface RunnerSession {
+  state: "ok" | "logged_out";
+  checked_at: ISODate;
 }
 
 /** The pairing code is shown once; `uv run scraper0 agent pair <code>` trades it for the runner token. */
@@ -587,7 +628,10 @@ export type WriteResult =
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
-  /** Other string fields of the error body, e.g. `reason` (a runner error code) and `job_id`. */
+  /**
+   * Other scalar fields of the error body as strings, e.g. `reason` (a runner error code), `job_id`,
+   * `retry_after_s` and `limit` (runner_rate_limited).
+   */
   readonly details: Record<string, string>;
 
   constructor(status: number, code: string, message: string, details: Record<string, string> = {}) {
@@ -619,7 +663,7 @@ const STATUS_TEXT: Record<number, string> = {
 
 
 /** Friendly wording for the v2 error codes (spec/api-v2.md). */
-const V2_MESSAGES: Record<string, (serverMessage: string) => string> = {
+const V2_MESSAGES: Record<string, (serverMessage: string, details: Record<string, string>) => string> = {
   site_not_onboarded: () => "This site hasn't been onboarded yet. Onboard it from the Sites page first.",
   action_not_available: () =>
     "This action has no locked version yet. Learn it, check the preview and lock a version first.",
@@ -634,7 +678,17 @@ const V2_MESSAGES: Record<string, (serverMessage: string) => string> = {
   runner_offline: () => "The local runner is offline. Start it with `uv run scraper0 agent run`.",
   runner_busy: () => "The local runner is busy with another job. Try again in a moment.",
   runner_lost: () => "The local runner stopped responding while it ran the job. Check that it is still running.",
-  runner_needs_login: () => "The site is signed out in the runner's Chrome profile. Sign in there, then try again.",
+  // The server's message names the site and the `agent login` command; keep it when there is one.
+  runner_needs_login: (m) =>
+    m ||
+    "The site is signed out in the runner's Chrome profile. Sign in in the runner's window, or stop the runner and run uv run scraper0 agent login <site_id>.",
+  runner_rate_limited: (_m, d) => {
+    const n = d.retry_after_s;
+    const wait = n ? `try again in ${n} s` : "try again later";
+    return d.limit === "daily"
+      ? `This runner has reached today's limit of reads on this site: ${wait}.`
+      : `This runner is paced on this site so the account is not overused: ${wait}.`;
+  },
 };
 
 /** True when a v2 error with this code already carries friendly wording (so callers don't repeat the reason). */
@@ -672,6 +726,10 @@ export const RUNNER_REASONS: Record<string, string> = {
   result_too_large: "The page was too large to send back.",
   payload_too_large: "The runner's result was too large for the server to accept.",
   invalid_render_options: "The action's saved render settings are not valid. Create and lock a new version of the action.",
+  plan_failed: "A step of the plan failed on the page in the runner's Chrome.",
+  invalid_plan: "The runner refused the plan, its input or the site's address.",
+  plan_not_local: "This version of the plan cannot run on a local runner.",
+  signed_in_site: "This site needs a sign-in, so a render action cannot run on it; use one of its plan actions.",
   unsupported_job: "The runner's agent is too old for this kind of job. Update it.",
   invalid_result: "The runner sent a result the server could not accept.",
   cancelled: "The job was cancelled.",
@@ -682,7 +740,7 @@ function friendlyV2(err: unknown): never {
   if (err instanceof ApiError) {
     const fn = V2_MESSAGES[err.code];
     const generic = STATUS_TEXT[err.status] === err.message;
-    if (fn) throw new ApiError(err.status, err.code, fn(generic ? "" : err.message), err.details);
+    if (fn) throw new ApiError(err.status, err.code, fn(generic ? "" : err.message, err.details), err.details);
   }
   throw err;
 }
@@ -698,13 +756,19 @@ async function toApiError(res: Response): Promise<ApiError> {
       if (typeof e.code === "string") code = e.code;
       if (typeof e.message === "string" && e.message) message = e.message;
       for (const [k, v] of Object.entries(e)) {
-        if (k !== "code" && k !== "message" && typeof v === "string") details[k] = v;
+        if (k === "code" || k === "message") continue;
+        if (typeof v === "string") details[k] = v;
+        else if (typeof v === "number" && Number.isFinite(v)) details[k] = String(v);
       }
     }
   } catch {
     // non-JSON body (e.g. proxy error page) — keep defaults
   }
   if (res.status === 502 && code === "http_502") message = "The API is unreachable right now.";
+  if (res.status === 429 && !details.retry_after_s) {
+    const after = Number(res.headers.get("Retry-After"));
+    if (Number.isFinite(after) && after > 0) details.retry_after_s = String(Math.ceil(after));
+  }
   return new ApiError(res.status, code, message, details);
 }
 
@@ -945,10 +1009,16 @@ export const sitesApi = {
     return { site: res.data, existing: !!res.existing };
   },
   get: (siteId: string) => v2<Site>(`/v2/sites/${enc(siteId)}`),
+  /** Tenant admins: the default run_on of new actions and the local-runner pacing. */
+  patchSite: (siteId: string, body: SitePatch) =>
+    v2<Site>(`/v2/sites/${enc(siteId)}`, { method: "PATCH", body }),
 
   createAction: (siteId: string, body: ActionCreate) =>
     v2<Action>(`/v2/sites/${enc(siteId)}/actions`, { method: "POST", body }),
   action: (siteId: string, name: string) => v2<Action>(actionPath(siteId, name)),
+  /** Tenant admins: where this action's browser work runs. */
+  patchAction: (siteId: string, name: string, body: { run_on: RunOn }) =>
+    v2<Action>(actionPath(siteId, name), { method: "PATCH", body }),
   learn: (siteId: string, name: string) => v2<LearnStarted>(`${actionPath(siteId, name)}/learn`, { method: "POST" }),
   repair: (siteId: string, name: string) => v2<LearnStarted>(`${actionPath(siteId, name)}/repair`, { method: "POST" }),
   /** Refresh the locked version now (joins a running refresh). `visible`: the job is in your workspace. */

@@ -22,7 +22,8 @@ from sqlalchemy.orm import aliased
 
 from scraper0.config import get_settings
 from scraper0.core.crypto import sha256, token
-from scraper0.db.models import Job, JobEvent, Membership, Runner, Tenant, User, now
+from scraper0.core.redact import GENERIC
+from scraper0.db.models import ActionVersion, Job, JobEvent, Membership, Runner, Site, SiteAction, Tenant, User, now
 from scraper0.db.session import session_scope
 from scraper0.jobs import runner as job_runner
 from scraper0.services.sites import SiteError, _encodable
@@ -44,6 +45,11 @@ MAX_CLAIM_WAIT_S = 25            # under the dashboard proxy's 30 s limit
 CLAIM_RECHECK_S = 1.0            # a waiting claim re-checks about once a second
 DEADLINE_MARGIN_S = 45           # RunnerJob.deadline_s = the job's own timeout_s + this (75 → 120)
 MAX_RENDER_REQUESTS = 60
+LOCAL_PLAN_TIMEOUT_S = 90        # every local plan job (A54): deadline_s 135
+MAX_PLAN_CALLS = 20
+PLAN_RESULT_KEYS = {"output", "session", "final_url", "calls", "stats"}
+PLAN_CALL_KEYS = ("method", "url", "status", "content_type", "response")    # kept per calls[] entry; the rest is dropped
+SESSION_STATES = ("ok", "logged_out")
 MAX_ERROR_MESSAGE = 500
 MAX_ERROR_CODE = 64
 MAX_EVIDENCE_BYTES = 256 * 1024
@@ -54,6 +60,9 @@ MESSAGES = {
     "runner_busy": "the local runner is busy with another job: try again when it has finished",
     "runner_lost": "the local runner stopped reporting while it ran the job",
 }
+# an unclaimed job of a runner that looks online but runs nothing (A50): it was most likely just stopped
+NOT_PICKED_UP = ("the local runner did not pick up the job: it may have just been stopped. Start it with "
+                 "`scraper0 agent run`")
 
 
 def _aware(dt: datetime) -> datetime:
@@ -262,7 +271,7 @@ def identity(s, r: Runner) -> dict:
             "settings": settings_public(), "server_time": now().isoformat()}
 
 
-def revoke(s, r: Runner) -> None:
+def revoke(s, r: Runner, reason: str | None = None) -> None:
     """Revoke a runner: its next call answers 401 runner_revoked, and a job it was running fails as runner_lost."""
     if r.revoked_at is not None:
         return
@@ -272,7 +281,92 @@ def revoke(s, r: Runner) -> None:
     running = s.scalars(select(Job.id).where(Job.runner_id == r.id, Job.status == "running")).all()
     for job_id in running:
         _finish(s, job_id, "running", "failed", "runner_lost", "the local runner was revoked while it ran the job")
-    log.info("runner_revoked", runner_id=r.id, tenant_id=r.tenant_id, jobs_failed=len(running))
+    extra = {"reason": reason} if reason else {}
+    log.info("runner_revoked", runner_id=r.id, tenant_id=r.tenant_id, jobs_failed=len(running), **extra)
+
+
+def revoke_member_runners(s, tenant_id: str, user_id: str) -> int:
+    """Revoke every unrevoked runner of this person in this tenant (A49: their membership was just removed) → how
+    many. A running job of theirs fails as runner_lost. Re-adding the person does not restore a runner."""
+    rows = s.scalars(select(Runner).where(Runner.tenant_id == tenant_id, Runner.user_id == user_id,
+                                          Runner.revoked_at.is_(None))).all()
+    for r in rows:
+        revoke(s, r, reason="member_removed")
+    return len(rows)
+
+
+# ------------------------------------------------------------------ sign-in state (P2.4)
+
+def set_session(s, r: Runner, site_id: str, state: str) -> dict:
+    """Record the sign-in state of the runner's profile on a site → the runner's sessions. Under a row lock on the
+    runner; the JSON is reassigned as a new dict (so the change is seen). SiteError(422) for another state."""
+    if state not in SESSION_STATES:
+        raise SiteError(422, "invalid_input", "state must be \"ok\" or \"logged_out\"")
+    s.refresh(r, attribute_names=["sessions"], with_for_update=True)
+    sessions = dict(r.sessions or {})
+    sessions[site_id] = {"state": state, "checked_at": now().isoformat()}
+    r.sessions = sessions
+    s.flush()
+    return sessions
+
+
+def _set_job_session(s, runner_id: str, site_id, state: str) -> None:
+    """A job outcome's sign-in state, for the job's own site (the server's site_id, never a name the runner sent)."""
+    r = s.get(Runner, runner_id)
+    if r is not None and isinstance(site_id, str) and site_id:
+        set_session(s, r, site_id, state)
+
+
+def _sign_in_candidates(s, site: Site):
+    """(source, action, plan) in order: the locked versions of the site's local plan actions (by action name), then
+    the site's shipped plans (sites.PLAN_ACTIONS)."""
+    from scraper0 import site_plans
+    from scraper0.core import action_plans
+    from scraper0.services import sites
+    actions = s.scalars(select(SiteAction).where(
+        SiteAction.site_id == site.site_id, SiteAction.implementation == "plan", SiteAction.run_on == "local",
+        SiteAction.locked_version.is_not(None)).order_by(SiteAction.name)).all()
+    for a in actions:
+        v = s.scalar(select(ActionVersion).where(ActionVersion.action_id == a.id,
+                                                 ActionVersion.version == a.locked_version))
+        plan = (v.implementation_snapshot or {}).get("plan") if v is not None else None
+        if isinstance(plan, dict):
+            yield "locked", a.name, plan
+    for entry in sites.PLAN_ACTIONS:      # (base_url, action, entity, file, run_on)
+        base, name, file = entry[0], entry[1], entry[3]
+        try:
+            if sites.parse_base_url(base)[0] != site.site_id:
+                continue
+            plan = action_plans.validate(site_plans.load(site.site_id, file))
+        except Exception:                  # noqa: BLE001 - a broken shipped entry is skipped, never a 500
+            continue
+        yield "shipped", name, plan
+
+
+def sign_in_for_site(site_id: str) -> dict:
+    """SignIn of a site, for `agent login`: from the first plan (see _sign_in_candidates) that has a session step
+    with a `sign_in` descriptor whose two URLs are pages of the site. SiteError 404 site_not_onboarded |
+    404 sign_in_unknown."""
+    from scraper0.core import action_plans
+    from scraper0.core.urls import same_site_url
+    with session_scope() as s:
+        site = s.get(Site, site_id) if isinstance(site_id, str) and _encodable(site_id) else None
+        if site is None:
+            raise SiteError(404, "site_not_onboarded", f"no site {site_id!r} is onboarded")
+        base_url = site.base_url
+        for source, name, plan in _sign_in_candidates(s, site):
+            try:
+                d = action_plans.sign_in_descriptor(plan, base_url)
+                if not d:
+                    continue
+                sign_in_url = same_site_url(d["sign_in_url"], base_url)
+                check_url = same_site_url(d["check_url"], base_url)
+            except Exception:              # noqa: BLE001 - an invalid plan or an off-site descriptor is skipped
+                log.info("sign_in_descriptor_skipped", site_id=site_id, action=name, source=source)
+                continue
+            return {"site_id": site.site_id, "base_url": base_url, "sign_in_url": sign_in_url,
+                    "check_url": check_url, "logged_in": d.get("logged_in"), "source": source, "action": name}
+    raise SiteError(404, "sign_in_unknown", f"scraper0 knows no sign-in page for {site_id}")
 
 
 # ------------------------------------------------------------------ the caller's side: resolve, submit, wait
@@ -365,9 +459,11 @@ def _expire(s, job_id: str | None = None) -> dict:
         *only, Job.runner_user_id.is_not(None), Job.status == "queued", Job.claim_deadline_at <= at)).all()
     for jid, tenant_id, user_id in rows:
         r = _paired_runner(s, tenant_id, user_id)
-        # online and yet it did not claim: it is running another job
-        code = "runner_busy" if r is not None and status_of(r, at) == "online" else "runner_offline"
-        if _finish(s, jid, "queued", "failed", code, MESSAGES[code]):
+        online = r is not None and status_of(r, at) == "online"
+        # busy only when it really runs another job (A50); online and idle: it was most likely just stopped
+        code = "runner_busy" if online and is_busy(s, r.id) else "runner_offline"
+        text = MESSAGES[code] if code == "runner_busy" or not online else NOT_PICKED_UP
+        if _finish(s, jid, "queued", "failed", code, text):
             unclaimed += 1
             log.info("runner_job_done", job_id=jid, runner_id=r.id if r else None, status="failed", error_code=code,
                      duration_ms=None, result_bytes=0)
@@ -391,17 +487,40 @@ def sweep() -> dict:
 
 # ------------------------------------------------------------------ the runner's side: claim, progress, complete, fail
 
-def _runner_job(j: Job) -> dict:
-    """RunnerJob: what the agent gets. type/options = job.input.local; input = job.input.data. No credentials."""
+def _version_plan(s, site_id, action, version) -> dict | None:
+    """The plan of a stored action version, or None when the action or the version is gone."""
+    if not isinstance(site_id, str) or not isinstance(action, str) or isinstance(version, bool) \
+            or not isinstance(version, int):
+        return None
+    a = s.scalar(select(SiteAction).where(SiteAction.site_id == site_id, SiteAction.name == action))
+    v = s.scalar(select(ActionVersion).where(ActionVersion.action_id == a.id, ActionVersion.version == version)) \
+        if a is not None else None
+    plan = (v.implementation_snapshot or {}).get("plan") if v is not None else None
+    return plan if isinstance(plan, dict) else None
+
+
+def _runner_job(s, j: Job) -> dict:
+    """RunnerJob: what the agent gets. type/options = job.input.local; input = job.input.data. A plan job also
+    gets the version's plan (loaded here, never copied into the job; null when the version is gone) and
+    site.base_url. No credentials."""
     inp = j.input or {}
     local = inp.get("local") if isinstance(inp.get("local"), dict) else {}
     options = local.get("options") if isinstance(local.get("options"), dict) else {}
     timeout_s = options.get("timeout_s")
-    timeout_s = timeout_s if isinstance(timeout_s, (int, float)) and not isinstance(timeout_s, bool) else 75
-    return {"id": j.id, "kind": j.kind, "type": local.get("type"), "site_id": inp.get("site_id"),
-            "action": inp.get("action"), "version": inp.get("version"),
-            "input": inp.get("data") if isinstance(inp.get("data"), dict) else {},
-            "options": options, "deadline_s": int(timeout_s) + DEADLINE_MARGIN_S}
+    default = LOCAL_PLAN_TIMEOUT_S if local.get("type") == "plan" else 75
+    timeout_s = timeout_s if isinstance(timeout_s, (int, float)) and not isinstance(timeout_s, bool) else default
+    job = {"id": j.id, "kind": j.kind, "type": local.get("type"), "site_id": inp.get("site_id"),
+           "action": inp.get("action"), "version": inp.get("version"),
+           "input": inp.get("data") if isinstance(inp.get("data"), dict) else {},
+           "options": options, "deadline_s": int(timeout_s) + DEADLINE_MARGIN_S}
+    if local.get("type") == "plan":
+        base_url = local.get("base_url")
+        if not isinstance(base_url, str) or not base_url:
+            site = s.get(Site, inp.get("site_id")) if isinstance(inp.get("site_id"), str) else None
+            base_url = site.base_url if site is not None else ""
+        job["plan"] = _version_plan(s, inp.get("site_id"), inp.get("action"), inp.get("version"))
+        job["site"] = {"base_url": base_url}
+    return job
 
 
 def _claim_once(runner_id: str) -> tuple[dict | None, bool]:
@@ -429,7 +548,7 @@ def _claim_once(runner_id: str) -> tuple[dict | None, bool]:
             return None, True
         j = s.get(Job, job_id)
         s.add(JobEvent(job_id=job_id, type="progress", data={"message": "claimed by the local runner"}))
-        payload = _runner_job(j)
+        payload = _runner_job(s, j)
         queued_ms = int((at - _aware(j.created_at)).total_seconds() * 1000)
     log.info("runner_claimed", job_id=job_id, runner_id=runner_id, queued_ms=queued_ms)
     return payload, False
@@ -507,12 +626,42 @@ def report_progress(runner_id: str, job_id: str, message: str | None, data: dict
         return bool(j.cancel_requested)
 
 
+def _plan_result_problem(result) -> str | None:
+    """Why a PlanWire is not one (P2.2 `complete` for type plan), or None."""
+    extra = sorted(str(k) for k in result if k not in PLAN_RESULT_KEYS)
+    if extra:
+        return f"a plan result may hold only output, session, final_url, calls and stats (not {', '.join(extra)})"
+    if not isinstance(result.get("output"), dict):
+        return "result.output must be an object"
+    if result.get("session") not in ("ok", None):
+        return "result.session must be \"ok\" or null"
+    if "final_url" in result and not isinstance(result["final_url"], str):
+        return "result.final_url must be a string"
+    calls = result.get("calls", [])
+    if not isinstance(calls, list) or any(not isinstance(c, dict) for c in calls):
+        return "result.calls must be a list of objects"
+    if len(calls) > MAX_PLAN_CALLS:
+        return f"result.calls has more than {MAX_PLAN_CALLS} entries"
+    for c in calls:
+        status = c.get("status")
+        if not isinstance(c.get("url"), str) or isinstance(status, bool) or not isinstance(status, int):
+            return "every entry of result.calls needs a string url and an integer status"
+    stats = result.get("stats", {})
+    if not isinstance(stats, dict):
+        return "result.stats must be an object"
+    if "ai_calls" in stats and (isinstance(stats["ai_calls"], bool) or stats["ai_calls"] != 0):
+        return "a local plan must not call AI (stats.ai_calls must be 0)"
+    return None
+
+
 def _result_problem(job_type, result) -> str | None:
     """Why a `complete` result does not fit the job's type, or None when it does."""
-    if job_type != "render":
+    if job_type not in ("render", "plan"):
         return f"this server cannot accept a result for job type {job_type!r}"
     if not isinstance(result, dict):
         return "result must be an object"
+    if job_type == "plan":
+        return _plan_result_problem(result)
     if not isinstance(result.get("html"), str):
         return "result.html must be a string"
     if not isinstance(result.get("final_url"), str):
@@ -534,9 +683,18 @@ def complete(runner_id: str, job_id: str, result: dict, duration_ms: int) -> str
     with session_scope() as s:
         j = _own_running(s, runner_id, job_id)
         local = (j.input or {}).get("local")
-        problem = _result_problem(local.get("type") if isinstance(local, dict) else None, result)
+        job_type = local.get("type") if isinstance(local, dict) else None
+        problem = _result_problem(job_type, result)
         block = _runner_block(s, runner_id, duration_ms)
         ended = Job.runner_id == runner_id
+        stored = {"data": result, "runner": block}
+        if not problem and job_type == "plan":
+            # the server's own redaction pass (defence in depth; the runner already stripped it): small fields only
+            stored = {"data": GENERIC.value(result["output"]),
+                      "plan_run": {"session": result.get("session"), "final_url": GENERIC.url(result.get("final_url")),
+                                   "calls": GENERIC.value([{k: c[k] for k in PLAN_CALL_KEYS if k in c}
+                                                          for c in result.get("calls") or []]), "stats": result.get("stats") or {}},
+                      "runner": block}
         if problem:
             text = f"the local runner sent a result of the wrong shape: {problem}"
             failure = {"code": "invalid_result", "message": text, "step": None, "evidence": None}
@@ -544,11 +702,13 @@ def complete(runner_id: str, job_id: str, result: dict, duration_ms: int) -> str
                           {"error": failure, "runner": block}, ended)
             status, error_code, size = "failed", "invalid_result", 0
         else:
-            won = _finish(s, job_id, "running", "succeeded", None, None, {"data": result, "runner": block}, ended)
+            won = _finish(s, job_id, "running", "succeeded", None, None, stored, ended)
             status, error_code = "succeeded", None
             size = len(json.dumps(result, ensure_ascii=False, default=str).encode())
         if not won:
             raise _ended()
+        if not problem and job_type == "plan" and result.get("session") == "ok":
+            _set_job_session(s, runner_id, (j.input or {}).get("site_id"), "ok")
     # outside the session: the failed state above must be committed before the 422 is raised
     log.info("runner_job_done", job_id=job_id, runner_id=runner_id, status=status, error_code=error_code,
              duration_ms=duration_ms, result_bytes=size)
@@ -562,13 +722,16 @@ def _clean_error(error) -> dict:
     error = scrub(error) if isinstance(error, dict) else {}      # text that cannot be stored is replaced
     code = re.sub(r"[^a-z0-9_]", "", str(error.get("code") or "").lower())[:MAX_ERROR_CODE] or "runner_error"
     raw = error.get("message")
-    message = (raw if isinstance(raw, str) else "" if raw is None else str(raw))[:MAX_ERROR_MESSAGE]
+    message = (raw if isinstance(raw, str) else "" if raw is None else str(raw))
+    message = (GENERIC.text(message) or "")[:MAX_ERROR_MESSAGE]       # the server's redaction pass (P2.1)
     step = error.get("step")
     step = step[:64] if isinstance(step, str) and step else None
     evidence = error.get("evidence")
     if not isinstance(evidence, dict):
         evidence = None
     else:
+        evidence = GENERIC.value(evidence)        # the server's redaction pass (P2.1), before any excerpt is cut
+        evidence = evidence if isinstance(evidence, dict) else {"redacted": True}
         try:
             dumped = json.dumps(evidence, ensure_ascii=False, default=str)
         except (TypeError, ValueError):
@@ -593,6 +756,8 @@ def fail(runner_id: str, job_id: str, error: dict, duration_ms: int) -> str:
         result = {"error": err, "runner": _runner_block(s, runner_id, duration_ms)}
         if not _finish(s, job_id, "running", status, err["code"], text, result, Job.runner_id == runner_id):
             raise _ended()
+        if err["code"] == "runner_needs_login":
+            _set_job_session(s, runner_id, (j.input or {}).get("site_id"), "logged_out")
     log.info("runner_job_done", job_id=job_id, runner_id=runner_id, status=status, error_code=err["code"],
              duration_ms=duration_ms, result_bytes=0)
     return status

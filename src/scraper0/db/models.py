@@ -124,7 +124,7 @@ class Runner(Base):
     token_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)                    # shown in the UI
     platform: Mapped[str] = mapped_column(String(64), default="")
     agent_version: Mapped[str] = mapped_column(String(32), default="")
-    sessions: Mapped[dict] = mapped_column(JSON, default=dict)                                     # Phase 2; {} in Phase 1
+    sessions: Mapped[dict] = mapped_column(JSON, default=dict)          # {site_id: {"state": "ok" | "logged_out", "checked_at"}}
     created_at: Mapped[datetime] = mapped_column(TS, default=now)
     paired_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
@@ -278,8 +278,24 @@ class Site(Base):
     site_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     base_url: Mapped[str] = mapped_column(String(500))
     name: Mapped[str] = mapped_column(String(255))
+    # local runner Phase 2 (spec/local-runner.md P2.3, P2.5): the default run_on of actions created later, and the
+    # site's own pacing of local jobs (NULL = the built-in value of services/pacing.py; never looser than it)
+    run_on: Mapped[str] = mapped_column(String(8), default="cloud", server_default="cloud")   # cloud | local
+    pace_min_interval_s: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pace_daily_cap: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_by_tenant: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(TS, default=now)
+
+
+class RunnerPacing(Base):
+    """Pacing counters of local jobs per (person, site) (spec/local-runner.md P2.5): the last job queued and the
+    jobs queued on `day` (the Asia/Kolkata date). Changed only by services/pacing.reserve's conditional UPDATE."""
+    __tablename__ = "runner_pacing"
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    site_id: Mapped[str] = mapped_column(ForeignKey("sites.site_id", ondelete="CASCADE"), primary_key=True)
+    last_job_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    day: Mapped[str] = mapped_column(String(10), default="", server_default="")                 # YYYY-MM-DD
+    day_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class SiteAction(Base):

@@ -420,7 +420,7 @@ def test_loop_reports_result_too_large_when_the_server_answers_413(server):
 
 
 def test_loop_fails_an_unknown_job_type_without_rendering(server):
-    server.paired().add_job(render_job(type="plan"))
+    server.paired().add_job(render_job(type="write"))                 # Phase 3's, unknown to this agent
     browser = FakeBrowser()
     assert loop.run_once(client_for(server), browser) == "job1"
     assert browser.renders == [] and server.jobs["job1"]["error"]["code"] == "unsupported_job"
@@ -741,7 +741,8 @@ def test_demo_page_serves_the_page_and_its_data():
 # ------------------------------------------------------------------ the entry point
 
 FORBIDDEN = ("scraper0.db", "scraper0.bootstrap", "scraper0.core.llm", "scraper0.services", "scraper0.config",
-             "scraper0.api", "scraper0.jobs", "sqlalchemy", "alembic", "openai", "anthropic", "litellm")
+             "scraper0.api", "scraper0.jobs", "scraper0.core.llm_extract", "scraper0.core.crawler",
+             "scraper0.core.captcha", "sqlalchemy", "alembic", "openai", "anthropic", "litellm", "curl_cffi", "bs4")
 
 PROBE = """
 import sys
@@ -753,7 +754,7 @@ for argv in (["agent", "status"], ["agent", "run", "--headless"], ["agent", "unp
     except SystemExit as e:
         codes.append(e.code)
 import scraper0.agent.browser, scraper0.agent.cli, scraper0.agent.client, scraper0.agent.demo
-import scraper0.agent.loop, scraper0.agent.store, scraper0.agent.wire
+import scraper0.agent.loop, scraper0.agent.plans, scraper0.agent.store, scraper0.agent.wire
 bad = sorted(m for m in sys.modules if m in FORBIDDEN or m.startswith(tuple(f + "." for f in FORBIDDEN)))
 print("CODES", codes)
 print("LOADED", bad)
@@ -783,7 +784,7 @@ def test_agent_sources_import_no_ai_client_and_no_server_module():
     import scraper0.agent
     files = sorted(pathlib.Path(scraper0.agent.__file__).parent.glob("*.py"))
     assert {f.name for f in files} == {"__init__.py", "browser.py", "cli.py", "client.py", "demo.py", "loop.py",
-                                       "store.py", "wire.py"}
+                                       "plans.py", "store.py", "wire.py"}
     for path in files:
         for node in ast.walk(ast.parse(path.read_text())):
             names = []
@@ -1200,3 +1201,44 @@ def test_a_browser_another_process_started_on_the_profile_is_left_alone(tmp_path
             os.kill(pid, 9)
         except OSError:
             pass
+
+
+# ------------------------------------------------------------------ hardening: userinfo in the server URL (R3)
+
+@pytest.mark.parametrize("url", ["https://u:pw@scraper0.example.com", "https://user@scraper0.example.com",
+                                 "http://u:pw@localhost:3000", "https://:pw@scraper0.example.com"])
+def test_a_server_url_with_userinfo_is_refused(cli, server, home, url):
+    with pytest.raises(ValueError):
+        agent_cli.check_server_url(url)
+    code, _, err = cli("pair", CODE, "--server", url)
+    assert code == 1 and "user name or password" in err and "pw" not in err
+    assert server.calls == [] and not (home / "config.json").exists()
+
+
+# ------------------------------------------------------------------ hardening: the profile under any spelling (R4)
+
+def test_profile_pids_matches_the_profile_written_or_resolved(tmp_path):
+    from scraper0.agent import browser as browser_mod
+    real = tmp_path / "real-home" / "profile"
+    real.mkdir(parents=True)
+    link = tmp_path / "link-home"
+    link.symlink_to(tmp_path / "real-home")
+    spelt = link / "profile"
+    rows = [(11, 1, f"/Applications/Google Chrome --user-data-dir={spelt} --no-first-run"),
+            (12, 1, f"chromium --headless --user-data-dir={os.path.realpath(real)}"),
+            (13, 1, f"chrome --user-data-dir={real}2 --x"),                  # another profile with a longer name
+            (14, 1, "chrome --user-data-dir=/elsewhere/profile")]
+    assert browser_mod.profile_pids(real, rows) == {11, 12}
+    assert browser_mod.profile_pids(spelt, rows) == {11, 12}
+    assert browser_mod.profile_pids(tmp_path / "nothing", rows) == set()
+
+
+@pytest.mark.skipif(not os.path.islink("/tmp"), reason="/tmp is a symlink to /private/tmp on macOS only")
+def test_profile_pids_treats_tmp_and_private_tmp_as_one_place():
+    from scraper0.agent import browser as browser_mod
+    rows = [(21, 1, "chrome --user-data-dir=/tmp/s0-agent-home-x/profile --no-first-run"),
+            (22, 1, "chrome --user-data-dir=/private/tmp/s0-agent-home-x/profile")]
+    # the directory need not exist: `agent run` may hold it under the other spelling
+    assert browser_mod.profile_pids("/private/tmp/s0-agent-home-x/profile", rows) == {21, 22}
+    assert browser_mod.profile_pids("/tmp/s0-agent-home-x/profile", rows) == {21, 22}
+

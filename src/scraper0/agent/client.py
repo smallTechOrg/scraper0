@@ -1,11 +1,20 @@
 """Runner protocol v1 client (spec/local-runner.md "Runner protocol v1"). The agent calls scraper0; scraper0 never
-calls the agent. The token travels only in the Authorization header and is never put in an error or a log line."""
+calls the agent. The token travels only in the Authorization header and is never put in an error or a log line.
+
+This client is the agent's door to the outside (spec/local-runner.md P2.1): every body of a job call (`progress`,
+`complete`, `fail`) passes `core.redact.GENERIC` here, whatever its caller already did, so a login token or session
+value never leaves the machine even when a caller forgot its own redaction pass."""
 from __future__ import annotations
+
+from urllib.parse import quote
 
 import httpx
 
 from scraper0 import __version__
 from scraper0.agent import PROTOCOL
+from scraper0.core.redact import GENERIC
+
+_RENDER_CALL_TEXT = ("method", "content_type")
 
 MAX_MESSAGE = 500
 MAX_CODE = 64
@@ -32,6 +41,65 @@ def _error_of(resp: httpx.Response) -> tuple[str, str]:
         return str(err.get("code") or f"http_{resp.status_code}"), str(err.get("message") or "")[:MAX_MESSAGE]
     except Exception:  # noqa: BLE001 — a proxy's HTML error page, an empty body
         return f"http_{resp.status_code}", ""
+
+
+def _strings(v):
+    """Every string leaf through GENERIC.text; keys kept (structure the protocol defines, like step ids)."""
+    if isinstance(v, dict):
+        return {k: _strings(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_strings(x) for x in v]
+    return GENERIC.text(v) if isinstance(v, str) else v
+
+
+def _scrub_call(c) -> dict:
+    """One captured call of a RenderWire or a PlanWire: every value through GENERIC; header NAMES are kept."""
+    if not isinstance(c, dict):
+        return GENERIC.value(c)
+    out = {}
+    headers = c.get("headers") if isinstance(c.get("headers"), dict) else {}
+    request_type = str(next((v for k, v in headers.items() if str(k).lower() == "content-type"), "") or "")
+    for k, v in c.items():
+        if k == "url":
+            out[k] = GENERIC.url(v) if isinstance(v, str) else GENERIC.value(v)
+        elif k == "body":
+            out[k] = GENERIC.body(v, request_type) if isinstance(v, str) else GENERIC.value(v)
+        elif k == "response":
+            out[k] = GENERIC.body(v, str(c.get("content_type") or "")) if isinstance(v, str) else GENERIC.value(v)
+        elif k in ("headers", "response_headers"):
+            out[k] = GENERIC.headers(v) if isinstance(v, dict) else GENERIC.value(v)
+        elif k == "secret_headers":         # header names only (never values): which credentials were dropped
+            out[k] = [GENERIC.text(str(n)) for n in v] if isinstance(v, list) else []
+        elif k == "status" or k in _RENDER_CALL_TEXT:
+            out[k] = v if not isinstance(v, str) else GENERIC.text(v)
+        else:
+            out[k] = GENERIC.value(v)
+    return out
+
+
+def scrub_result(result):
+    """The second, generic pass over a job result (RenderWire or PlanWire). Field-aware, so the protocol's own
+    structure survives (`session: "ok"`, `secret_headers`, the stats' step ids); anything it does not know goes
+    through `GENERIC.value` (fail closed)."""
+    if not isinstance(result, dict):
+        return GENERIC.value(result)
+    out = {}
+    for k, v in result.items():
+        if k == "html":
+            out[k] = GENERIC.html(v) if isinstance(v, str) else GENERIC.value(v)
+        elif k == "final_url":
+            out[k] = GENERIC.url(v) if isinstance(v, str) else GENERIC.value(v)
+        elif k in ("requests", "calls"):
+            out[k] = [_scrub_call(c) for c in v] if isinstance(v, list) else GENERIC.value(v)
+        elif k == "session":
+            out[k] = v if v in ("ok", None) else GENERIC.value(v)
+        elif k == "stats":
+            out[k] = _strings(v) if isinstance(v, dict) else GENERIC.value(v)   # numbers and the plan's step ids
+        elif k == "dropped_responses" and isinstance(v, int):
+            out[k] = v
+        else:                                                          # "output" and anything else
+            out[k] = GENERIC.value(v)
+    return out
 
 
 class AgentClient:
@@ -96,20 +164,30 @@ class AgentClient:
     def progress(self, job_id: str, message: str | None = None, data: dict | None = None) -> bool:
         body: dict = {}
         if message is not None:
-            body["message"] = message[:MAX_MESSAGE]
+            body["message"] = (GENERIC.text(str(message)) or "")[:MAX_MESSAGE]
         if data is not None:
-            body["data"] = data
+            body["data"] = GENERIC.value(data)
         return bool(self._call("POST", f"/v1/runner/jobs/{job_id}/progress", body, job=True).get("cancel"))
 
     def complete(self, job_id: str, result: dict, duration_ms: int) -> None:
-        self._call("POST", f"/v1/runner/jobs/{job_id}/complete", {"result": result, "duration_ms": int(duration_ms)},
+        self._call("POST", f"/v1/runner/jobs/{job_id}/complete",
+                   {"result": scrub_result(result), "duration_ms": int(duration_ms)},
                    job=True, timeout=120.0)
 
     def fail(self, job_id: str, code: str, message: str, step: str | None = None, evidence: dict | None = None,
              duration_ms: int = 0) -> None:
-        error = {"code": str(code)[:MAX_CODE], "message": str(message or "")[:MAX_MESSAGE], "step": step,
-                 "evidence": evidence}
+        error = {"code": str(code)[:MAX_CODE], "message": (GENERIC.text(str(message or "")) or "")[:MAX_MESSAGE],
+                 "step": GENERIC.text(str(step))[:200] if step is not None else None,
+                 "evidence": GENERIC.value(evidence) if evidence is not None else None}
         self._call("POST", f"/v1/runner/jobs/{job_id}/fail", {"error": error, "duration_ms": int(duration_ms)}, job=True)
 
     def unpair(self) -> None:
         self._call("DELETE", "/v1/runner/me")
+
+    def sign_in_info(self, site_id: str) -> dict:
+        """GET /v1/runner/sites/{site_id}/sign-in → SignIn (where a person signs in, and the check)."""
+        return self._call("GET", f"/v1/runner/sites/{quote(str(site_id), safe='')}/sign-in")
+
+    def report_session(self, site_id: str, state: str) -> dict:
+        """POST /v1/runner/sessions/{site_id}: only the site id and "ok" | "logged_out" are sent."""
+        return self._call("POST", f"/v1/runner/sessions/{quote(str(site_id), safe='')}", {"state": state})

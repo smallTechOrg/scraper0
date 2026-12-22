@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Body, Request, Response
+from fastapi.responses import JSONResponse
 from sqlalchemy import func, or_, select
 
-from scraper0.api.deps import APIError, Principal, require_admin, require_platform_admin, resolve
+from scraper0.api.deps import APIError, Principal, error_response, require_admin, require_platform_admin, resolve
 from scraper0.db.models import Site
 from scraper0.db.session import session_scope
 from scraper0.services import recipe_export, site_calls
@@ -85,6 +86,13 @@ def get_site(site_id: str, request: Request):
         return {"data": sites_svc.site_public(s, _call(sites_svc.get_site, s, site_id))}
 
 
+@router.patch("/sites/{site_id}")
+def patch_site(site_id: str, request: Request, body=Body(None)):
+    """{"run_on"?: "cloud" | "local", "pacing"?: {"min_interval_s"?, "daily_cap"?}} (tenant admin, A43)."""
+    _admin(request)
+    return {"data": _call(sites_svc.patch_site, site_id, body)}
+
+
 # ------------------------------------------------------------------ actions
 
 @router.post("/sites/{site_id}/actions", status_code=201)
@@ -98,6 +106,13 @@ def get_action(site_id: str, name: str, request: Request):
     _viewer(request)
     with session_scope() as s:
         return {"data": sites_svc.action_public(_call(sites_svc.get_action, s, site_id, name))}
+
+
+@router.patch("/sites/{site_id}/actions/{name}")
+def patch_action(site_id: str, name: str, request: Request, body=Body(None)):
+    """{"run_on": "cloud" | "local"} (tenant admin): where calls of this action run (spec/local-runner.md P2.3)."""
+    _admin(request)
+    return {"data": _call(sites_svc.patch_action, site_id, name, body)}
 
 
 @router.get("/sites/{site_id}/actions/{name}/items")
@@ -197,8 +212,16 @@ def read(site_id: str, name: str, request: Request, response: Response, body: di
     with session_scope() as s:
         mode = _call(sites_svc.get_action, s, site_id, name).mode
     if mode == "lookup":
-        status, data = _call(site_calls.read_lookup, p.tenant_id, site_id, name, body,
-                             caller_email=p.user.email if p.user else None)
+        try:
+            status, data = site_calls.read_lookup(p.tenant_id, site_id, name, body,
+                                                  caller_email=p.user.email if p.user else None)
+        except SiteError as e:
+            if e.status == 429:            # runner_rate_limited: the wait is also a Retry-After header
+                r: JSONResponse = error_response(e.status, e.code, e.message, e.extra)
+                if isinstance(e.extra.get("retry_after_s"), int):
+                    r.headers["Retry-After"] = str(e.extra["retry_after_s"])
+                return r
+            raise APIError(e.status, e.code, e.message, e.extra) from None
         response.status_code = status
         return {"data": data}
     return {"data": _call(site_calls.read_list, p.tenant_id, site_id, name, body)}

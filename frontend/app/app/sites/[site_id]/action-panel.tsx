@@ -12,6 +12,7 @@ import {
   JsonDetails,
   KindBadge,
   LiveIndicator,
+  RunOnBadge,
   toItemRows,
 } from "@/components/sites";
 import {
@@ -45,6 +46,7 @@ import {
   type ItemSort,
   type Job,
   type ReadResult,
+  type RunOn,
   type Site,
 } from "@/lib/api";
 import { formatDate, jobErrorText, timeAgo } from "@/lib/format";
@@ -759,6 +761,63 @@ function PanelTabs({ tab, onChange }: { tab: PanelTab; onChange: (t: PanelTab) =
   );
 }
 
+/** Tenant admins: where this action's browser work runs (PATCH …/actions/{name}). A 422 shows inline. */
+function RunOnControl({ site, action, onChanged }: { site: Site; action: Action; onChanged: () => void }) {
+  const [value, setValue] = useState<RunOn>(action.run_on ?? "cloud");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setValue(action.run_on ?? "cloud");
+  }, [action.run_on]);
+
+  async function change(next: RunOn) {
+    const prev = value;
+    if (next === prev) return;
+    setValue(next);
+    setSaving(true);
+    setError(null);
+    try {
+      const updated = await sitesApi.patchAction(site.site_id, action.name, { run_on: next });
+      setValue(updated?.run_on ?? next);
+      onChanged();
+    } catch (err) {
+      setValue(prev);
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="space-y-1.5">
+      <Field
+        label="Runs on"
+        hint={
+          value === "local"
+            ? "Runs on a person's local runner (the caller's run_as), in their own Chrome profile, with no AI."
+            : "Runs in the cloud."
+        }
+      >
+        {(id, hint) => (
+          <Select
+            id={id}
+            aria-describedby={hint}
+            className="sm:max-w-56"
+            value={value}
+            disabled={saving}
+            onChange={(e) => void change(e.target.value as RunOn)}
+          >
+            <option value="cloud">cloud</option>
+            <option value="local">local</option>
+          </Select>
+        )}
+      </Field>
+      {error && <Alert>{error}</Alert>}
+    </div>
+  );
+}
+
 export function ActionPanel({
   site,
   action,
@@ -821,7 +880,7 @@ export function ActionPanel({
   const versions = useAsync(() => sitesApi.versions(site.site_id, action.name), `versions|${site.site_id}|${action.name}`);
   const contract = useAsync(
     () => sitesApi.contract(site.site_id, action.name),
-    `contract|${site.site_id}|${action.name}|${action.locked_version ?? "none"}`,
+    `contract|${site.site_id}|${action.name}|${action.locked_version ?? "none"}|${action.run_on ?? "cloud"}`,
   );
 
   const reloadVersions = versions.reload;
@@ -912,6 +971,7 @@ export function ActionPanel({
               <span className="font-mono">{action.name}</span>
               <KindBadge kind={action.kind} />
               <Badge>{action.implementation}</Badge>
+              <RunOnBadge runOn={action.run_on} />
               <ActionStatusBadge status={action.status} />
             </span>
           }
@@ -963,6 +1023,9 @@ export function ActionPanel({
           )}
           {startError && <Alert>{startError}</Alert>}
           {refreshNote && <Alert tone="accent">{refreshNote}</Alert>}
+          {canAdmin && !write && (action.implementation === "plan" || action.implementation === "render") && (
+            <RunOnControl site={site} action={action} onChanged={onChanged} />
+          )}
           <dl className="grid grid-cols-2 gap-x-6 gap-y-3 text-sm md:grid-cols-4">
             <div>
               <dt className="text-xs text-subtle">Locked version</dt>

@@ -321,10 +321,11 @@ def test_token_auth_unknown_revoked_removed_member_suspended(world):
     assert acme.delete(f"/v1/runners/{ra.id}", headers=H).status_code == 204
     for r in (ra.http.get("/v1/runner/me"), ra.http.post("/v1/runner/claim", json={"protocol": 1})):
         assert r.status_code == 401 and err(r) == "runner_revoked"
-    # the revoked one is gone from the list; the removed member's stays (unrevoked) until an admin revokes it
-    assert [x["id"] for x in acme.get("/v1/runners").json()["data"]] == [rb.id]
-    assert [x["id"] for x in admin.get("/v1/runners", headers={"X-Tenant": "acme"}).json()["data"]] == [rb.id]
-    assert acme.delete(f"/v1/runners/{rb.id}", headers=H).status_code == 204
+    # both are gone from the list: the revoked one, and the removed member's (A49: removing a member revokes it)
+    assert acme.get("/v1/runners").json()["data"] == []
+    assert admin.get("/v1/runners", headers={"X-Tenant": "acme"}).json()["data"] == []
+    with session_scope() as s:
+        assert s.get(Runner, rb.id).revoked_at is not None
 
 
 def test_token_still_works_after_a_restart(world):
@@ -1097,7 +1098,9 @@ def test_new_columns_default_to_cloud_and_null(world):
         action_id = a.id
         s.expire_all()
         assert s.get(SiteAction, action_id).run_on == "cloud"
-        assert all(x.run_on == "cloud" for x in s.scalars(select(SiteAction)).all())     # the seeded actions too
+        seeded = s.scalars(select(SiteAction)).all()      # the seeded actions too: LinkedIn plan actions are local
+        assert any(x.site_id == "linkedin-com" for x in seeded)
+        assert all(x.run_on == ("local" if x.site_id == "linkedin-com" else "cloud") for x in seeded)
     tenant_id = job_row(job_runner.submit("t1", "connector", {"connector": "X", "action": "Y"})).tenant_id
     with session_scope() as s:
         j = s.scalars(select(Job).where(Job.tenant_id == tenant_id)).one()

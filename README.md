@@ -82,12 +82,37 @@ uv run scraper0 agent pair K7M2Q-9XPTD --server https://scraper0.smalltech.in   
 uv run scraper0 agent run          # opens Chrome on a dedicated profile and takes jobs until Ctrl-C
 uv run scraper0 agent status       # who this machine is paired as, and what the server says (exit 0 ok, 1 not paired, 2 rejected)
 uv run scraper0 agent unpair       # revoke the runner and remove its token; the Chrome profile is kept
+uv run scraper0 agent login linkedin-com   # sign the runner's Chrome profile in to a site, by hand (stop `agent run` first)
 ```
+
+**Updating.** Phase 2 (local plans, sign-in state, stripping tokens on the machine) is in the agent as well as the
+server. A runner started from an older checkout fails plan jobs as `unsupported_job` and does not strip tokens, so
+update the checkout and restart it: `git pull && uv sync`, then `uv run scraper0 agent run` again. The pairing and the
+Chrome profile are kept.
+
+**Signing in (`agent login`).** A local plan for a signed-in site (LinkedIn's `read_profile`, `read_company` and
+`search_people`) reads as the person signed in to the runner's own Chrome profile; the runner never types a password.
+`uv run scraper0 agent login <site_id>` opens that profile's window on the site: if it is already signed in it says
+so, otherwise it opens the site's sign-in page and waits (`--timeout`, default 600 s) while you sign in by hand. It then
+tells scraper0 only the site id and "signed in". Exit codes: 0 signed in; 1 not paired, unknown site or a sign-in
+address that is not on the site; 2 token rejected or server unreachable; 3 browser unavailable (also while
+`agent run` has the profile open); 4 not signed in in time. When a read finds the profile signed out, the job fails
+`runner_needs_login` and `agent run` prints the same hint: sign in in the runner's window, or stop it and run
+`agent login`.
+
+**What leaves your machine.** Only what a job returns, after the runner strips login tokens and session data from it:
+for a plan, the plan's output, whether the sign-in check passed, the final URL and the network calls the plan
+declares; never HTML, screenshots, cookies, request headers or request bodies. Before anything is sent (a result, a
+failure message and its evidence, a progress message) and before any log line is printed, the runner replaces with
+`[redacted]` the values of cookies, `Authorization` and CSRF headers, token-like URL parameters and form fields,
+hidden inputs and meta tags with secret names, bearer tokens, JWTs and LinkedIn's session values, and the exact
+values of the profile's session cookies for the job's site (read on the machine, never sent or stored). The pairing
+token goes only in the `Authorization` header of the runner's own calls to scraper0.
 
 `pair` writes the runner token to `~/.scraper0/agent/config.json` (mode `0600`); the Chrome profile is
 `~/.scraper0/agent/chrome-profile/`. `--home DIR` or `SCRAPER0_AGENT_HOME` moves both, and `SCRAPER0_AGENT_SERVER` sets
 the default `--server` (for a local server: `--server http://localhost:3000`). `run` also takes `--headless`,
-`--browser auto|chrome|chromium`, `--once` and `--long-poll`. A `--home` directory the agent creates is private
+`--browser auto|chrome|chromium`, `--once` and `--long-poll`; `login` takes `--timeout`, `--browser`, `--allow-host`. A `--home` directory the agent creates is private
 (`0700`); one that already exists is used only if it already is, and its mode is never changed.
 
 A page that hangs the browser past the job's deadline fails that job (`job_timeout`); the agent then force-quits the
@@ -123,7 +148,7 @@ src/scraper0/
   api/          FastAPI routes (public, tenant, jobs, admin, v2 sites and actions) + auth
   jobs/         runner (claim/run/progress/cancel), execute (per kind), scheduler, cloud_tasks
   services/     sites, site_runs (learn/refresh/write), site_calls (reads, writes), items (change feed), ai, auth
-  agent/        the local runner (`scraper0 agent`): pairing store, protocol client, Chrome profile, loop
+  agent/        the local runner (`scraper0 agent`): pairing store, protocol client, Chrome profile, loop, plan jobs
   core/         plans (schema + runner), plan_learn, crawler (learning only), recipes (layout rules),
                 json_extract (JSON mapping), fetch (SSRF/robots), render (headless Chromium), llm, signed_urls
   events/       event engine, extractors, classify, dedupe

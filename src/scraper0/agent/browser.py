@@ -25,14 +25,22 @@ import subprocess
 import threading
 import unicodedata
 from pathlib import Path
+from typing import Callable
 from urllib.parse import urlsplit
 
-from scraper0.core.fetch import is_public_url
 from scraper0.core.render import RenderResult, render_in_context
+from scraper0.core.urls import is_public_url, same_site_url
 
 _ERROR_PAGES = ("chrome-error://", "about:blank", "chrome://")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 START_TIMEOUT_S = 90
+PLAN_GRACE_S = 15                 # a plan past its own limit by this much has wedged the browser: kill it (job_timeout)
+COOKIE_READ_S = 10                # reading the profile's cookies for the job's site
+SIGN_IN_OPEN_S = 90               # opening the check page, the 15 s check, and the sign-in page
+SIGN_IN_CHECK_S = 30              # one poll of the window's tabs while a person signs in
+SIGN_IN_FIRST_MS = 15_000         # how long the first check (on check_url) waits for the signed-in sign
+NEEDS_LOGIN = ("{site_id}: this runner's Chrome profile is not signed in. Sign in in the runner's window, or stop the "
+               "runner and run: uv run scraper0 agent login {site_id}")
 CLOSE_WAIT_S = 8                  # how long close() waits for the window to close by itself before it is killed
 KILL_WAIT_S = 5                   # how long a kill waits for the abandoned worker thread to notice
 _PROFILE_LOCKS = ("SingletonLock", "SingletonCookie", "SingletonSocket")      # what a killed Chrome leaves behind
@@ -42,9 +50,9 @@ _ANY_URL = re.compile(r".*", re.S)
 
 class RenderError(Exception):
     """A render that failed, with the runner error code the job is failed with (spec/local-runner.md)."""
-    def __init__(self, code: str, message: str = "", evidence: dict | None = None):
+    def __init__(self, code: str, message: str = "", evidence: dict | None = None, step: str | None = None):
         super().__init__(message or code)
-        self.code, self.message, self.evidence = code, message or code, evidence
+        self.code, self.message, self.evidence, self.step = code, message or code, evidence, step
 
 
 def parse_allow_host(value: str) -> str:
@@ -53,6 +61,24 @@ def parse_allow_host(value: str) -> str:
     if not sep or not host or not port.isdigit() or not 0 < int(port) < 65536 or "/" in host or "@" in host:
         raise ValueError(f"--allow-host takes HOST:PORT (for example 127.0.0.1:8765), not {value!r}")
     return f"{host}:{int(port)}"
+
+
+def guard_allows(url: str, allow_hosts=(), allow=None) -> bool:
+    """The SSRF guard for one URL: http(s), a host, and public as seen from this machine (`allow`, default
+    `core.urls.is_public_url`), unless its exact HOST:PORT is one of `allow_hosts` (the agent's own --allow-host)."""
+    try:
+        p = urlsplit(url)
+        if p.scheme not in _DEFAULT_PORTS or not p.hostname:
+            return False
+        port = p.port or _DEFAULT_PORTS[p.scheme]
+    except ValueError:
+        return False
+    if f"{p.hostname.lower()}:{port}" in set(allow_hosts or ()):
+        return True
+    try:
+        return bool((allow or is_public_url)(url))
+    except Exception:  # noqa: BLE001 — fail closed
+        return False
 
 
 def printable(text) -> str:
@@ -124,6 +150,46 @@ def on_site(requested: str, final: str) -> bool:
     return p1 == p2 or (s1, p1, s2, p2) == ("http", 80, "https", 443)
 
 
+def _origin(url: str) -> str:
+    p = urlsplit(url)
+    return f"{p.scheme}://{p.netloc}"
+
+
+def _cookie_values(cookies) -> list[str]:
+    """Rule 4 of P2.1: the values of the profile's cookies that are session data: a cookie whose name is a secret
+    name, or whose value is at least 16 characters with no whitespace and at least one letter and one digit. A
+    quoted value is kept with and without its quotes. Read on this machine; never sent, logged or stored."""
+    from scraper0.core.redact import is_secret_name
+    out: list[str] = []
+    for c in cookies or []:
+        name, value = str(c.get("name") or ""), str(c.get("value") or "")
+        if not value:
+            continue
+        token_like = (len(value) >= 16 and not any(ch.isspace() for ch in value)
+                      and any(ch.isalpha() for ch in value) and any(ch.isdigit() for ch in value))
+        if not (is_secret_name(name) or token_like):
+            continue
+        out.append(value)
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            out.append(value[1:-1])
+    return list(dict.fromkeys(out))
+
+
+def _running_step(state: dict) -> str | None:
+    """The top-level step a plan run was in: the first one with no outcome yet (else the last goto's)."""
+    runner, plan = state.get("runner"), state.get("plan") or {}
+    if runner is not None:
+        try:
+            done = dict(runner.stats.outcomes)
+            for i, st in enumerate(plan.get("steps") or []):
+                sid = (st.get("id") if isinstance(st, dict) else None) or str(i)
+                if sid not in done:
+                    return sid
+        except Exception:  # noqa: BLE001 — read from another thread while the run goes on
+            pass
+    return state.get("step")
+
+
 def _host_port(url: str) -> str:
     try:
         p = urlsplit(url)
@@ -162,16 +228,41 @@ def _descendants(rows, roots) -> set[int]:
     return seen
 
 
-def profile_pids(profile_dir, rows=None) -> set[int]:
-    """The browser processes running on this profile directory (`--user-data-dir=<it>`), whoever started them."""
-    rows = _processes() if rows is None else rows
-    path = Path(profile_dir)
-    args = {f"--user-data-dir={path}"}
+_USER_DATA_DIR = re.compile(r"--user-data-dir=(.+?)(?= --|$)")
+# macOS: these are symlinks into /private; a path spelt either way is the same directory, existing or not
+_PRIVATE_ALIASES = ("/tmp", "/var", "/etc")
+
+
+def _spellings(path: str) -> set[str]:
+    """The ways a command line can name the directory `path`: as written, resolved, and with or without macOS's
+    `/private` prefix."""
+    out = {path.rstrip("/") or "/"}
     try:
-        args.add(f"--user-data-dir={path.resolve()}")
-    except OSError:
+        out.add(os.path.realpath(path))
+    except (OSError, ValueError):
         pass
-    return {pid for pid, _, cmd in rows if any(cmd.endswith(a) or f"{a} " in cmd for a in args)}
+    for p in list(out):
+        for alias in _PRIVATE_ALIASES:
+            if p == alias or p.startswith(alias + "/"):
+                out.add("/private" + p)
+            elif p == "/private" + alias or p.startswith("/private" + alias + "/"):
+                out.add(p[len("/private"):])
+    return out
+
+
+def profile_pids(profile_dir, rows=None) -> set[int]:
+    """The browser processes running on this profile directory (`--user-data-dir=<it>`), whoever started them,
+    under any spelling of it: as written, resolved through symlinks, or with/without `/private` on macOS."""
+    rows = _processes() if rows is None else rows
+    wanted = _spellings(os.path.abspath(os.fspath(profile_dir)))
+    found = set()
+    for pid, _, cmd in rows:
+        for m in _USER_DATA_DIR.finditer(cmd):
+            given = m.group(1).strip().strip("'\"")
+            if given and _spellings(given) & wanted:
+                found.add(pid)
+                break
+    return found
 
 
 def _kill_pids(pids) -> None:
@@ -250,6 +341,9 @@ class _GuardedContext:
     def pages(self):
         return self._ctx.pages
 
+    def __getattr__(self, name):             # anything else (cookies, route, …) is the real context's
+        return getattr(self._ctx, name)
+
     def new_page(self):
         self._w.opening = True               # the "page" event must not guard this tab a second time
         try:
@@ -278,6 +372,7 @@ class LocalBrowser:
         self._lock = threading.Lock()
         self._w: _Worker | None = None
         self._host_ok: dict[str, bool] = {}
+        self._cookie_cache: dict[str, list[str]] = {}     # site host → its session cookie values (in memory only)
 
     @property
     def _ctx(self):
@@ -298,6 +393,81 @@ class LocalBrowser:
         check_job_url(url)
         return self._call(lambda w: self._render(w, url, block_resources), timeout_s, "job_timeout",
                           f"the render did not finish within {timeout_s:g}s", {"url": url})
+
+    def run_plan(self, plan: dict, input: dict, base_url: str, timeout_s: float = 90,
+                 progress: Callable[[str, dict], object] | None = None):
+        """Run a checked lookup plan in ONE new tab of the profile's window, with the Phase 1 guards, zero AI and
+        login="report" → `agent.plans.PlanRun`. Raises RenderError with the runner code: the plan's own LocalStop
+        (runner_needs_login, url_blocked, off_site_redirect) with its step; job_timeout when the plan ran out of time
+        (or, past timeout_s + 15 s, when it wedged the browser, which is then killed as for renders); plan_failed
+        with the failed step for any other plan error. `progress(message, data)` is called on the browser thread for
+        each step note; when it returns true the run stops at its next step (cancelled)."""
+        state: dict = {"runner": None, "step": None, "url": None, "plan": plan}
+        try:
+            return self._call(lambda w: self._run_plan(w, plan, input, base_url, float(timeout_s), progress, state),
+                              float(timeout_s) + PLAN_GRACE_S, "job_timeout",
+                              f"the plan did not finish within {timeout_s:g}s", {"url": base_url})
+        except RenderError as e:
+            if e.code == "job_timeout" and e.step is None:
+                e.step = _running_step(state)
+                e.evidence = {"url": state.get("url") or base_url}
+            raise
+
+    def cookie_secrets(self, url: str) -> list[str]:
+        """The profile's session cookie values for `url`'s site (rule 4 of P2.1), as exact values for the job's
+        redactor. Read from the open window when there is one (never starts a browser), else the values remembered
+        at the end of the last job on that site. Never sent or logged."""
+        key = _site_key(url)[1] if url else ""
+        fresh: list[str] = []
+        w = self._w
+        if (w is not None and w.ctx is not None and not w.closed and not w.abandoned and w.thread is not None
+                and w.thread.is_alive()):
+            try:
+                fresh = self._call(lambda w: _cookie_values(w.ctx.cookies([url])) if w.ctx is not None else [],
+                                   COOKIE_READ_S, "browser_unavailable", "the profile's cookies could not be read") or []
+            except Exception:  # noqa: BLE001 — the remembered values stand in
+                fresh = []
+        if fresh and key:
+            self._cookie_cache[key] = fresh
+        return list(dict.fromkeys([*self._cookie_cache.get(key, []), *fresh]))
+
+    def sign_in(self, descriptor: dict, timeout_s: float = 600, poll_s: float = 2.0,
+                on_wait: Callable[[], None] | None = None) -> bool:
+        """`agent login`: open a guarded tab at `check_url` and evaluate `logged_in` (up to 15 s). Signed in → True
+        at once (`on_wait` is not called). Otherwise go to `sign_in_url`, bring the window to the front, call
+        `on_wait()`, and every `poll_s` evaluate `logged_in` (no wait) on every tab of the window that is on the site.
+        → True once it passes; False after `timeout_s`, or when every tab of the window was closed. Nothing of the
+        tabs is sent anywhere. Raises RenderError (url_blocked, browser_unavailable)."""
+        sign_in_url, check_url = descriptor.get("sign_in_url"), descriptor.get("check_url")
+        cond = descriptor.get("logged_in")
+        if not isinstance(cond, dict):
+            raise RenderError("invalid_plan", "the sign-in descriptor has no logged_in condition")
+        for u in (check_url, sign_in_url):
+            check_job_url(u)
+        base_url = descriptor.get("base_url") or _origin(check_url)
+        for u in (check_url, sign_in_url):
+            if not self.allowed(u):
+                raise RenderError("url_blocked", "the sign-in address is not a public address as seen from this "
+                                  "machine", {"url": printable(u)})
+        site = {"base_url": str(base_url).rstrip("/")}
+        if self._call(lambda w: self._sign_in_open(w, check_url, sign_in_url, cond, site), SIGN_IN_OPEN_S,
+                      "browser_unavailable", "the sign-in page did not open in time"):
+            return True
+        if on_wait is not None:
+            on_wait()
+        import time
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            time.sleep(min(max(0.05, float(poll_s)), left))
+            state = self._call(lambda w: self._sign_in_poll(w, cond, site), SIGN_IN_CHECK_S, "browser_unavailable",
+                               "the browser stopped answering")
+            if state == "ok":
+                return True
+            if state == "closed":
+                return False
 
     def close(self) -> None:
         """Close the window and stop the worker; a worker that does not stop by itself is killed."""
@@ -321,8 +491,7 @@ class LocalBrowser:
             return False
         key = f"{p.scheme}://{p.hostname.lower()}:{port}"
         if key not in self._host_ok:
-            exempt = f"{p.hostname.lower()}:{port}" in self.allow_hosts
-            self._host_ok[key] = exempt or bool(self._allow(url))
+            self._host_ok[key] = guard_allows(url, self.allow_hosts, self._allow)
         return self._host_ok[key]
 
     # ---------------------------------------------------------------- worker
@@ -547,6 +716,168 @@ class LocalBrowser:
             except Exception:  # noqa: BLE001 — it closed itself
                 pass
 
+    def _remember_cookies(self, ctx, url: str) -> None:
+        try:
+            values = _cookie_values(ctx.cookies([url]))
+        except Exception:  # noqa: BLE001 — the window is gone
+            return
+        if values:
+            self._cookie_cache[_site_key(url)[1]] = values
+
+    def _landing(self, w: _Worker, base_url: str, url: str, page_url: str | None, sid: str | None) -> None:
+        """Where a plan's tab is now must be a public page of the site (LocalStop otherwise)."""
+        from scraper0.core.action_plans import LocalStop
+        if not page_url or page_url.startswith(_ERROR_PAGES):
+            if w.blocked_nav:
+                raise LocalStop("url_blocked", "the page redirected to an address that is not public", step=sid,
+                                evidence={"url": printable(url)})
+            return                                        # a goto that failed: the plan's own error says so
+        if not self.allowed(page_url):
+            raise LocalStop("url_blocked", "the page ended on an address that is not public", step=sid,
+                            evidence={"url": printable(url)})
+        if not on_site(base_url, page_url):
+            raise LocalStop("off_site_redirect",
+                            f"the page left {_host_port(base_url)} and ended on {_host_port(page_url)}, which is "
+                            "another site; nothing of it was returned", step=sid,
+                            evidence={"url": printable(url), "final_url": printable(page_url)})
+
+    def _run_plan(self, w: _Worker, plan: dict, input: dict, base_url: str, timeout_s: float, progress, state: dict):
+        from scraper0.agent.plans import PlanRun
+        from scraper0.core.action_plans import ActionRunner, LocalStop, has_session
+        from scraper0.core.plans import PlanError
+        self._host_ok = {}                # every job resolves names again
+        w.blocked_nav = []
+        site_desc = _host_port(base_url)
+
+        def on_goto(sid: str, url: str) -> None:
+            state["step"], state["url"] = sid, url
+            try:
+                check_job_url(url)
+                same_site_url(url, base_url)
+            except (RenderError, ValueError):
+                raise LocalStop("url_blocked", f"the plan tried to open {printable(url)[:300]}, which is not a page "
+                                f"of {base_url}", step=sid, evidence={"url": printable(url)}) from None
+            if not self.allowed(url):
+                raise LocalStop("url_blocked", f"the plan tried to open {printable(url)[:300]}, which is not a public "
+                                "address as seen from this machine", step=sid, evidence={"url": printable(url)})
+            w.blocked_nav = []
+
+        def after_goto(sid: str, url: str, page_url: str) -> None:
+            state["url"] = page_url or url
+            self._landing(w, base_url, url, page_url, sid)
+
+        runner = None
+
+        def on_progress(message, data=None) -> None:
+            if progress is None:
+                return
+            try:
+                if progress(message, data or {}) and runner is not None:
+                    runner.cancelled = True
+            except Exception:  # noqa: BLE001 — a progress message is never worth a failed plan
+                pass
+
+        ctx = self._ensure_ctx(w)
+        before, routed = [], None
+        try:
+            before = list(ctx.pages)
+            runner = ActionRunner(plan, input, None, ai=None, state=None, progress=on_progress,
+                                  site={"base_url": base_url}, login="report", on_goto=on_goto, after_goto=after_goto,
+                                  deadline_s=timeout_s)
+            state["runner"] = runner
+            handler = self._on_route
+            ctx.route("**/*", handler)
+            routed = handler
+            output = runner.run_in_context(_GuardedContext(self, w, ctx), self.allowed)
+            final = getattr(runner, "final_url", None) or ""
+            self._landing(w, base_url, state.get("url") or base_url, final, None)
+        except LocalStop as e:
+            raise RenderError(e.code, e.message, e.evidence, step=e.step) from None
+        except PlanError as e:
+            where = {"url": printable(getattr(runner, "final_url", None) or state.get("url") or base_url)}
+            if w.abandoned:
+                raise RenderError("job_timeout", f"the plan did not finish within {timeout_s:g}s", where,
+                                  step=_running_step(state)) from None
+            if runner is not None and runner.cancelled:
+                raise RenderError("cancelled", "the job was cancelled while the plan was running") from None
+            if "ran out of time" in str(e):
+                raise RenderError("job_timeout", f"the plan did not finish within {timeout_s:g}s", where,
+                                  step=_running_step(state)) from None
+            if w.blocked_nav:             # a goto the guard refused (or a redirect of it): not a page that failed
+                raise RenderError("url_blocked", "the page redirected to an address that is not public",
+                                  {"url": printable(state.get("url") or base_url)}, step=_running_step(state)) from None
+            step = (runner.stats.failed_step if runner is not None else None) or _running_step(state)
+            raise RenderError("plan_failed", printable(str(e))[:500] or "the plan failed", where, step=step) from None
+        except RenderError:
+            raise
+        except Exception as e:  # noqa: BLE001 — the tab or the window was closed, or Playwright failed
+            if w.abandoned:
+                raise RenderError("job_timeout", f"the plan did not finish within {timeout_s:g}s",
+                                  {"url": printable(state.get("url") or base_url)}, step=_running_step(state)) from None
+            if not self._alive(w, ctx):
+                self._shutdown(w)         # the window is gone: the next job reopens it
+            raise RenderError("plan_failed", f"the plan could not run on {site_desc}: {type(e).__name__}: "
+                              f"{printable(str(e).strip())[:200]}", {"url": printable(state.get("url") or base_url)},
+                              step=_running_step(state)) from None
+        finally:
+            if w.ctx is ctx and not w.abandoned:
+                self._remember_cookies(ctx, base_url)
+                self._tidy(ctx, before, routed)
+        stats = runner.stats.as_dict()
+        calls = [c for c in (getattr(runner, "calls", None) or []) if isinstance(c, dict)]
+        return PlanRun(output=output if isinstance(output, dict) else {},
+                       session="ok" if has_session(plan) else None, final_url=final, calls=calls, stats=stats)
+
+    def _sign_in_open(self, w: _Worker, check_url: str, sign_in_url: str, cond: dict, site: dict) -> bool:
+        from scraper0.core.action_plans import check_condition
+        self._host_ok = {}
+        ctx = self._ensure_ctx(w)
+        ctx.route("**/*", self._on_route)           # the first request of a tab the person opens is guarded too
+        page = _GuardedContext(self, w, ctx).new_page()
+        try:
+            page.goto(check_url, wait_until="domcontentloaded", timeout=30_000)
+        except Exception:  # noqa: BLE001 — a slow or failing page: the check below decides
+            pass
+        try:
+            ok = bool(check_condition(page, cond, site, timeout_ms=SIGN_IN_FIRST_MS))
+        except Exception:  # noqa: BLE001
+            ok = False
+        if ok and on_site(site["base_url"], page.url or ""):
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+        try:
+            page.goto(sign_in_url, wait_until="domcontentloaded", timeout=30_000)
+        except Exception:  # noqa: BLE001 — the person can still sign in from whatever loaded
+            pass
+        try:
+            page.bring_to_front()
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    def _sign_in_poll(self, w: _Worker, cond: dict, site: dict) -> str:
+        """"ok" | "waiting" | "closed" (the window, or every tab of it, was closed)."""
+        from scraper0.core.action_plans import check_condition
+        ctx = w.ctx
+        if ctx is None or w.closed or w.abandoned:
+            return "closed"
+        try:
+            pages = [p for p in ctx.pages if not p.is_closed()]
+        except Exception:  # noqa: BLE001
+            return "closed"
+        if not pages:
+            return "closed"
+        for page in pages:
+            try:
+                if on_site(site["base_url"], page.url or "") and check_condition(page, cond, site, timeout_ms=0):
+                    return "ok"
+            except Exception:  # noqa: BLE001 — a tab navigating while it was checked: the next poll sees it
+                continue
+        return "waiting"
+
     def _render(self, w: _Worker, url: str, block_resources: bool) -> RenderResult:
         self._host_ok = {}                # every job resolves names again
         w.blocked_nav = []
@@ -577,6 +908,7 @@ class LocalBrowser:
                                       f"{str(e).strip()[:200]}", {"url": url}) from None
             finally:
                 if w.ctx is ctx and not w.abandoned:
+                    self._remember_cookies(ctx, url)
                     self._tidy(ctx, before, routed)
         final = res.final_url or ""
         if not final or final.startswith(_ERROR_PAGES):

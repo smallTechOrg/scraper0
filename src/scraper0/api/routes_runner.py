@@ -160,6 +160,26 @@ def fail(job_id: str, request: Request, body: dict | None = Body(None)):
     return {"data": {"status": _call(runners.fail, runner_id, job_id, body.get("error"), body.get("duration_ms"))}}
 
 
+@router.get("/runner/sites/{site_id}/sign-in")
+def sign_in_info(site_id: str, request: Request):
+    """SignIn for `agent login` (P2.4): where the person signs in to a site, and the check of a signed-in page."""
+    _runner_id(request)
+    return {"data": _call(runners.sign_in_for_site, site_id)}
+
+
+@router.post("/runner/sessions/{site_id}")
+def report_session(site_id: str, request: Request, body: dict | None = Body(None)):
+    """`agent login` reports the sign-in state of the runner's profile on a site → the runner's sessions."""
+    runner_id = _runner_id(request)                          # 401 before any check of the body
+    state = (body or {}).get("state")
+    if state not in runners.SESSION_STATES:
+        raise APIError(422, "invalid_input", "state must be \"ok\" or \"logged_out\"")
+    info = _call(runners.sign_in_for_site, site_id)          # 404 site_not_onboarded | sign_in_unknown
+    with session_scope() as s:
+        r = s.get(Runner, runner_id)
+        return {"data": {"sessions": _call(runners.set_session, s, r, info["site_id"], state)}}
+
+
 # ------------------------------------------------------------------ dashboard API
 
 @router.get("/runners")
