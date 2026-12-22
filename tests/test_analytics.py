@@ -54,6 +54,20 @@ def test_attributes_missing_per_run_and_version(app, tenants, everest):
     assert "name" not in g["missing"] and g["dropped"] == {"name": 1}             # required: thrown away
     assert data["attribute_runs"] == {"reporting": 1, "refresh_runs": 1}
     assert sum(d["missing"].get("image", 0) for d in data["daily"]) == 1
+    assert g["runs"] == 1 and g["last_at"]
+
+
+def test_attributes_count_the_latest_run_not_the_sum_of_runs(app, tenants, everest):
+    everest.events[0]["image"] = None
+    key = tenants["acme_key"]
+    read(key)
+    read(key, freshness_hours=0)                                                  # the same items read again
+    everest.events[1]["image"] = None                                             # and now a second one lacks it
+    read(key, freshness_hours=0)
+    data = analytics(tenants["acme"], site_id="teameverest-ngo")
+    g = next(x for x in data["attributes"] if x["action"] == "fetch_events")
+    assert g["runs"] == 3 and g["checked"] == 4 and g["missing"]["image"] == 2    # 4 events, 2 without an image
+    assert sum(d["missing"].get("image", 0) for d in data["daily"]) == 2          # the day shows its latest run too
 
 
 def test_runs_before_attributes_were_recorded_report_nothing(app, tenants, everest):

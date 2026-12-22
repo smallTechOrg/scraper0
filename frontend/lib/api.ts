@@ -533,6 +533,9 @@ export interface AnalyticsAttributes {
   version_label: string;
   label: string;
   entity: string;
+  /** reporting refresh runs in the window; the numbers below are from the latest of them */
+  runs: number;
+  last_at: ISODate;
   checked: number;
   missing: Record<string, number>;
   dropped: Record<string, number>;

@@ -209,8 +209,9 @@ attribute_runs}}`:
   8+ hex characters collapsed), with the latest text, `count`, `first_at`, `last_at`, `recent` (seen in the last 24 h),
   `latest_job_id` and `outcome_unknown`. Learning and repair failures carry the label "Learning and repair".
 - `attributes`: per site, action and version, from the refresh results: `checked` items stored, `missing` (stored without an
-  optional attribute) and `dropped` (thrown away for lacking a required one). `attribute_runs` says how many refresh runs
-  reported this (runs from before it was released did not).
+  optional attribute) and `dropped` (thrown away for lacking a required one), all from the **latest** reporting run in the
+  window (`runs`, `last_at`), because every run reads the same items again. In `daily`, a day shows its latest run.
+  `attribute_runs` says how many refresh runs reported this (runs from before it was released did not).
 
 A refresh job's result now carries `attributes: {checked, missing: {field: n}, dropped: {field: n}}`, written by
 `site_runs.attribute_report` from the entity's fields.

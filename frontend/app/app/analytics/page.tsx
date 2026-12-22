@@ -95,7 +95,7 @@ function ErrorRow({ e }: { e: AnalyticsError }) {
     <div className="border-t border-border px-4 py-3.5 sm:px-5">
       <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
         <div className="min-w-0 flex-1 basis-[28rem]">
-          <div className="whitespace-pre-wrap break-words rounded-md border border-danger/30 bg-danger-soft px-2.5 py-2 font-mono text-[13px] leading-relaxed text-danger-soft-fg">
+          <div className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-md border border-danger/30 bg-danger-soft px-2.5 py-2 font-mono text-[13px] leading-relaxed text-danger-soft-fg">
             {e.message}
           </div>
           <div className="mt-2 flex flex-wrap gap-x-3.5 gap-y-1 text-xs text-muted">
@@ -135,7 +135,7 @@ function AttributeGroup({ g }: { g: AnalyticsAttributes }) {
           {g.site_id}
         </Link>
         <span className="text-xs text-muted">
-          {g.action} · {g.version_label} · {n(g.checked)} {noun} stored
+          {g.action} · {g.version_label} · {n(g.checked)} {noun} stored in the latest run ({timeAgo(g.last_at)}, {n(g.runs)} run{g.runs === 1 ? "" : "s"} reported)
         </span>
       </div>
       <div className="mt-2.5 space-y-2">
@@ -432,7 +432,7 @@ function Body({
       <Card>
         <CardHeader
           title="Attributes missing"
-          description="Runs that succeeded but came back without an attribute the entity defines. A required attribute drops the item. The others are stored without it."
+          description="What the latest successful run of each version stored without an attribute the entity defines. A required attribute drops the item. The others are stored without it."
         />
         {data.attributes.length === 0 ? (
           <EmptyState

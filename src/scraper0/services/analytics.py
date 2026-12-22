@@ -9,8 +9,9 @@ signed in sees the same platform-wide numbers.
 * **Errors** are the exact `jobs.error` text of every failed run, grouped by message (digits and long ids collapsed)
   and site, action and version.
 * **Attributes missing** come from `result.attributes`, which a refresh records from release onwards: how many stored
-  items lacked each optional attribute, and how many were dropped for lacking a required one. Runs before that report
-  nothing; `attribute_runs` says how many runs did.
+  items lacked each optional attribute, and how many were dropped for lacking a required one. The same items are read on
+  every run, so a group shows its latest run in the window (not a sum), and a day shows that day's latest run. Runs before
+  the release report nothing; `attribute_runs` says how many runs did.
 """
 from __future__ import annotations
 
@@ -186,15 +187,15 @@ def build(action: str | None = None, site_ids: list[str] | None = None, version:
             report = res.get("attributes") if isinstance(res.get("attributes"), dict) else None
             if ok and report is not None:
                 attribute_runs += 1
+                # what a site looks like now, not a sum over runs (the same items are read again every run): the latest run
+                # of the version in the window gives the group's numbers, the latest run of each day gives that day's
                 g = attrs.setdefault((site, name, ver), {"site_id": site, "action": name, "version": ver, "label": label,
-                                                         "entity": info.get("entity") or "item", "checked": 0, "missing": {}, "dropped": {}})
-                g["checked"] += int(report.get("checked") or 0)
-                for k, n in (report.get("missing") or {}).items():
-                    _count(g["missing"], k, int(n))
-                    _count(row["missing"], k, int(n))
-                for k, n in (report.get("dropped") or {}).items():
-                    _count(g["dropped"], k, int(n))
-                    _count(row["dropped"], k, int(n))
+                                                         "entity": info.get("entity") or "item", "runs": 0})
+                missing = {k: int(n) for k, n in (report.get("missing") or {}).items()}
+                dropped = {k: int(n) for k, n in (report.get("dropped") or {}).items()}
+                g.update(runs=g["runs"] + 1, checked=int(report.get("checked") or 0), missing=missing, dropped=dropped,
+                         last_at=created_at)
+                row["missing"], row["dropped"] = dict(missing), dict(dropped)
 
     def version_label(site: str, name: str, ver: int | None) -> str:
         return f"v{ver} {impl_of.get((site, name, ver), 'removed')}" if ver is not None else "no version"
@@ -213,7 +214,7 @@ def build(action: str | None = None, site_ids: list[str] | None = None, version:
                     "count": e["count"], "first_at": _iso(e["first_at"]), "last_at": _iso(e["last_at"]),
                     "recent": e["last_at"] >= generated - RECENT, "latest_job_id": e["latest_job_id"],
                     "outcome_unknown": e["unknown_outcome"]} for e in error_rows],
-        "attributes": [{**g, "version_label": version_label(g["site_id"], g["action"], g["version"])}
+        "attributes": [{**g, "last_at": _iso(g["last_at"]), "version_label": version_label(g["site_id"], g["action"], g["version"])}
                        for g in sorted(attrs.values(), key=lambda g: (g["site_id"], g["action"], g["version"] or -1))
                        if g["missing"] or g["dropped"]],
         "attribute_runs": {"reporting": attribute_runs, "refresh_runs": refresh_runs},
