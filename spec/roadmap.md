@@ -38,9 +38,11 @@ scraper0 is already built and is described by the other files in `spec/`.
       page read return content, and the stored jobs hold no `ajax:`, `li_at`, `JSESSIONID` or `csrf` text.
 - [ ] (Phase 4, sales0 repo) A sales0 discovery run on an account set to the scraper0 backend produces the same
       kind of posts as its worker, and reacts to every error row of [sales0-integration.md](sales0-integration.md).
-- [ ] (Phase 5) A post as a LinkedIn company page runs only from an admin-locked write version, only for a page the
-      named person administers; a failure names the step and carries a screenshot; nothing is ever submitted twice
-      for one idempotency key.
+- [ ] (Phase 5) For a LinkedIn company page the named person administers, `list_scheduled_posts` returns its
+      scheduled posts, `schedule_post` schedules one for a given future time and returns its id, and
+      `delete_scheduled_post` removes it by id; a page the person does not administer answers `not_page_admin` with
+      nothing done; writes run only from an admin-locked write version; a failure names the step and carries a
+      screenshot; nothing is ever submitted twice for one idempotency key.
 - [ ] (Phase 6) A failed local action can be repaired into a new draft version, which an admin locks.
 
 ## Out of scope
@@ -1006,36 +1008,85 @@ shows the page loads it spent.
 
 ---
 
-### Phase 5: Posting as a LinkedIn company page for content0, with evidence
+### Phase 5: Scheduled posts on a LinkedIn company page for content0, with evidence
 
-**Goal.** content0 posts to a LinkedIn **company page** through `…/write`, acting as the page, from the runner of a
-person who administers that page, only from an admin-locked write version, with the existing idempotency and
-outcome rules; and reads the page's scheduled posts and does other page-admin operations. Personal posts are not
-planned.
+**Goal.** content0 sees and manages the **scheduled posts** of a LinkedIn **company page**, acting as the page, from
+the runner of a person who administers it: it lists them, schedules a new one for a given future time, and deletes
+one by id. Writes run only from an admin-locked write version, with the existing idempotency and outcome rules.
+The page is configurable per call; smallTech's company page is the first user. Personal posts are not planned
+("Deferred (not planned)").
+
+The user's decision (2026-12-23) fixes the order and the scope: (1) `list_scheduled_posts`, (2) `schedule_post`
+(the main write content0 needs; publishing immediately is secondary), (3) `delete_scheduled_post` (needed to clean
+up test posts). It replaces the earlier `create_company_post`/page-admin outline. Rescheduling or editing a
+scheduled post is not planned until content0 asks for it.
 
 **Capabilities (outline; specified when the phase starts).**
-1. **Local writes.** `site_write` jobs on the runner; `write_records` unchanged. The commit rule crosses the wire:
-   the runner reports `submit_started`, waits for the server's 200, then clicks. Silence, a crash or a timeout after
-   that is 409 `outcome_unknown`; before it, 422 `action_failed`. Never retried, never queued.
-2. **The page and the person.** The caller names the page (company slug or numeric id) and `run_as`; the plan
-   first checks in the page-admin view that the person is an admin of that page (else `not_page_admin`, nothing
-   done). A `list_admin_pages` lookup returns the pages the person administers.
-3. **Shipped plans** as drafts on `linkedin-com`: `create_company_post` (text, optional link, optional image by URL
-   downloaded on the runner through the SSRF guard; a `verify` lookup finds the new post),
-   `list_scheduled_posts` (the page's scheduled posts), and the page-admin operations content0 asks for (for
-   example rescheduling or deleting a scheduled post), each with Phase 3's pace and safety rules.
-4. **Error evidence.** A failed step reports its id, the reason, the quoted page text, a screenshot and a DOM
+1. **The page and the person.** Every call names the page (`page`: the company slug, e.g. `smalltech`, or its
+   numeric id) and `run_as`. Each plan's first steps open the page's admin view and check that the person
+   administers that page with posting rights; otherwise the run stops with `not_page_admin` and nothing is done
+   (for a write, before the commit step, so 422 and no `write_records` outcome). A `list_admin_pages` lookup
+   returns the pages the person administers (`{page_id, slug, name}`), so a caller can choose the page. Slug and
+   numeric id resolve to the same page; the result always carries both.
+2. **`list_scheduled_posts` (lookup, first).** A level-2 plan on `linkedin-com` reading the page's scheduled-posts
+   view: for each post `{post_id, text, scheduled_at, author, media, edit_url}`, where `scheduled_at` is ISO 8601
+   with offset (read in the runner's local time zone and converted on the machine), `author` is the creator the
+   view shows (null when it shows none), `media` is `none | image | video | document | link | other`, and
+   `post_id`/`edit_url` are what the view's edit link carries. Text is read whole (the collector's "see more"
+   rule). Output `{page: {page_id, slug, name}, posts: [...], usage}`; an empty list is a valid result.
+3. **`schedule_post` (write, the main one).** Input `{page, text, scheduled_at, link?, image_url?}`;
+   `scheduled_at` must be in the future and inside the window LinkedIn's scheduler accepts (checked on the server
+   before any job, `invalid_input`, and again on the page). The plan opens the page's composer, types the text,
+   attaches the image (downloaded on the runner through the SSRF guard), sets the date and time in the
+   scheduler, then reaches the **commit step** (the "Schedule" click). A `verify` step re-reads the scheduled list
+   and returns the new post's `{post_id, scheduled_at, edit_url}`; a commit whose verify finds nothing is
+   `outcome_unknown`, never a retry. **Publishing now** (`schedule_post` with `publish_now: true` and no
+   `scheduled_at`) is secondary: the last slice, dropped from the phase if it would delay the rest.
+4. **`delete_scheduled_post` (write).** Input `{page, post_id}`. The plan finds the post in the scheduled list
+   (pre-commit); a post that is not there returns `{deleted: false, already_absent: true}` with nothing clicked, so
+   cleanup is safe to repeat; otherwise the confirm click is the commit step and a verify re-read returns
+   `{deleted: true}`.
+5. **Local writes and their safeguards.** `site_write` jobs on the runner; `write_records` unchanged. The commit
+   handshake crosses the wire: the runner reports `submit_started`, waits for the server's 200, then clicks.
+   Silence, a crash, a safety stop or a timeout after that is 409 `outcome_unknown`; any failure before it is 422
+   `action_failed` (or the 503 safety code, nothing done). Never retried, never queued (A7). `Idempotency-Key` as
+   in [api-v2.md](api-v2.md): a repeated key returns the stored result with `replayed: true`. Only an admin-locked
+   write version runs; locking shows which page and what the plan will commit. A **dry run** of either write runs
+   up to, never into, the commit step on the admin's own runner (the composer is then discarded) and is the
+   version's preview.
+6. **Plan language for writes, pace and safety.** Write plans are level 2 and extend Phase 3's language only with
+   what writes need: typing into the composer and the scheduler fields, a file attach, and one marked `commit`
+   step (no step after it except `verify`). Reads still never type. Every plan carries the LinkedIn `safety`
+   block and obeys the person's call interval, page budget and cool-downs, shared with sales0's reads on the same
+   account; writes also have a small per-person daily cap.
+7. **Error evidence.** A failed step reports its id, the reason, the quoted page text, a screenshot and a DOM
    excerpt (redacted on the machine, capped), stored with the job and shown on the job page.
-5. **Write-lock safeguards.** Locking a local write version shows what it will post as which page, and a dry run
-   that stops before the commit step can be run on the admin's own runner.
 
-**Gate.** The Phase 3 gate, plus browser tests of the plans against a fake company-admin site (success, not an
-admin, failure before commit, failure after commit, a replayed idempotency key); plus a human-run real post to a
-test company page the user administers, deleted afterwards.
+**Slices (outline).** page-admin check and `list_admin_pages` (plan + fixture) · `list_scheduled_posts` (plan,
+fixture view) · write language (`type`, attach, `commit`, `verify`; validator, level 2) · local write transport
+(server: `site_write` local jobs, commit handshake, dry run; agent: write loop) · `schedule_post` (plan) ·
+`delete_scheduled_post` (plan) · error evidence (agent capture + server storage + job page) · lock dialog and
+dry-run button (UI) · `publish_now` (last). The plans depend on the write language and transport; the fixture
+company-admin site (a scheduled-posts view, a composer with scheduler, a delete confirm) is shared by the plan
+slices and built first.
 
-**How the user tests it.** Lock `create_company_post`; dry-run it from the dashboard; post once for real by curl
-with an `Idempotency-Key` and the page's slug; repeat the key and see `replayed: true`; name a page you do not
-administer and see `not_page_admin`; list the page's scheduled posts.
+**Gate.**
+- *Precondition (blocks the live part):* the user's LinkedIn account, signed in on their runner, is an admin of
+  smallTech's company page with the right to create and manage posts. As of 2026-12-23 that access is not granted
+  yet; everything up to the live checks can be built and gated on the fixture meanwhile.
+- *Automated:* the Phase 3 gate, plus browser tests of every plan against the fake company-admin site: list (with
+  and without media, no author shown, empty list), schedule success with verify, not an admin, a past or
+  out-of-window time, failure before commit, failure after commit (`outcome_unknown`), a replayed idempotency key,
+  delete success, delete of an absent id, a dry run that never clicks the commit step, and a safety page mid-write.
+- *Live (human-run, after the precondition):* on smallTech's page, list the scheduled posts; schedule one clearly
+  marked test post several days ahead; see it in the list and on LinkedIn; delete it by id; list again and see it
+  gone. No post is published.
+
+**How the user tests it.** Call `list_admin_pages` and see smallTech's page; call `list_scheduled_posts` with its
+slug and compare with LinkedIn's own scheduled view; lock `schedule_post`, dry-run it from the dashboard and see it
+stop before "Schedule"; schedule a test post by curl with an `Idempotency-Key` and a time days ahead; repeat the key
+and see `replayed: true`; name a page you do not administer and see `not_page_admin`; delete the test post with
+`delete_scheduled_post`, then delete it again and see `already_absent: true`.
 
 ---
 

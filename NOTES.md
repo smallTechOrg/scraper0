@@ -251,3 +251,15 @@ slices, gate and human test: `spec/roadmap.md` "Phase 3"; sales0's contract: `sp
   off-site request from the person's machine) and returns it in `raw_card.copied_url` for sales0 to resolve.
 - **Old agents** are refused level-2 plans at claim (`runner_outdated`), so no checkout can run a LinkedIn plan
   while ignoring its pace and safety rules. Migration `0007_page_budget`.
+
+## Local runner: Phase 5 (content0) re-scoped to scheduled posts (2026-12-23, SMA-187)
+
+Spec only, outline level; Phase 3 untouched. `spec/roadmap.md` "Phase 5", `spec/local-runner.md` "Later phases".
+- **The user's decision:** for content0, in this order: `list_scheduled_posts` (text, scheduled time, author if
+  shown, media, post id / edit link), `schedule_post` (scheduled for a future time; publishing now is secondary),
+  `delete_scheduled_post` (by id; needed to clean up test posts). Replaces the `create_company_post`/page-admin
+  outline. Rescheduling/editing not planned until content0 asks; personal posting stays Deferred.
+- **Page is configurable per call** (`page`: slug or numeric id), checked against the pages the person administers
+  (`not_page_admin` otherwise; `list_admin_pages` lists them). smallTech's page is the first user.
+- **Blocked:** the user's LinkedIn account is not yet an admin of smallTech's page, so the live gate waits on that
+  access (recorded as the Phase 5 gate precondition); the fixture-based build and tests do not.

@@ -1910,15 +1910,27 @@ captcha steps; a LinkedIn safety page is a stop, never something to solve. `comp
 ## Later phases (outline; details land in this file when each phase is specified)
 
 - **sales0 adopts the contract (Phase 4, in the sales0 repo).** [sales0-integration.md](sales0-integration.md).
-- **Company-page posting for content0 (Phase 5).** Writes as a LinkedIn **company page** the signed-in person
-  administers, never as the person. The caller names the page (company slug or numeric id) and the person
-  (`run_as`); the write runs on that person's runner, whose plan first checks, in the page-admin view, that the
-  person is an admin of that page (else `not_page_admin`, nothing done). Only an admin-locked write version runs.
-  The commit rule crosses the wire: the runner posts `progress {"data": {"submit_started": true}}` and waits for its
-  200 before the commit click, so a crash or silence after it is `outcome_unknown` (existing `write_records`
-  semantics). Reads of the page's scheduled posts and other page-admin operations are lookups on the same runner.
-  Failures carry the failed step, the reason, the page text the plan runner already quotes, a screenshot and a DOM
-  excerpt.
+- **Scheduled posts on a LinkedIn company page for content0 (Phase 5).** Acts as a LinkedIn **company page** the
+  signed-in person administers, never as the person; three plans on `linkedin-com`, built in this order (the
+  user's decision, 2026-12-23; [roadmap.md](roadmap.md) "Phase 5" has the fields, slices and gate):
+  1. `list_scheduled_posts` (lookup): the page's scheduled posts, each `{post_id, text, scheduled_at, author,
+     media, edit_url}`.
+  2. `schedule_post` (write): `{page, text, scheduled_at, link?, image_url?}` scheduled for a future time; a
+     `verify` re-read returns the new `post_id`. Publishing now is secondary.
+  3. `delete_scheduled_post` (write): `{page, post_id}`; an id already gone returns `already_absent` with nothing
+     clicked.
+
+  The caller names the page per call (`page`: company slug or numeric id) and the person (`run_as`); smallTech's
+  page is the first user. Each plan first checks, in the page's admin view, that the person administers that page
+  (else `not_page_admin`, nothing done); `list_admin_pages` lists the pages they administer. Only an admin-locked
+  write version runs, and a dry run goes up to, never into, the commit step. The commit rule crosses the wire: the
+  runner posts `progress {"data": {"submit_started": true}}` and waits for its 200 before the commit click, so a
+  crash, a safety stop or silence after it is `outcome_unknown` (existing `write_records` and `Idempotency-Key`
+  semantics); never retried, never queued (A7). The plans are level 2 with the LinkedIn `safety` block and share the
+  person's call interval, page budget and cool-downs with every other caller; write plans add only typing into the
+  composer and scheduler, a file attach, one `commit` step and a `verify` step (reads still never type). Failures
+  carry the failed step, the reason, the page text the plan runner already quotes, a screenshot and a DOM excerpt.
+  Live testing waits on a precondition: the user's LinkedIn account is not yet an admin of smallTech's page.
 - **Learn, repair and queue (Phase 6).** [agent.md](agent.md); [Queuing](#queuing).
 
 ## Security notes
