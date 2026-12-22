@@ -199,7 +199,13 @@ POST /v2/sites/example-com/actions/render_page/read
   `GET /v1/jobs/{id}`), a success adds `usage` (`page_loads`, `scrolls`, `expands`, `menus`), and a failure may
   carry `safety` and `partial`. `pacing` gains `daily_page_loads`. Contract: [local-runner.md](local-runner.md)
   "Phase 3"; for sales0: [sales0-integration.md](sales0-integration.md).
-- Local writes are Phase 5, posting as a LinkedIn company page ([roadmap.md](roadmap.md)).
+- **Local writes** (Phase 5, scheduled posts of a LinkedIn company page): `…/write` on a `local` action adds
+  `run_as`; a call still running at its `timeout_s` (0 included) answers 202 `running` instead of 409, and a replay
+  of the key returns the stored outcome; a failure after the commit click is 409 `outcome_unknown` with a `reason`.
+  `POST …/versions/{n}/dry-run` runs a version up to, never into, its commit step; write failures and dry runs keep
+  evidence at `GET /v1/jobs/{id}/evidence` (and `…/evidence/screenshot`) for 14 days; new codes `not_page_admin`,
+  `identity_mismatch`, `commit_unconfirmed`, `verify_failed` and the 429 `limit: "writes"`. Contract:
+  [local-runner.md](local-runner.md) "Phase 5" (P5.5 to P5.9).
 
 ## Errors (v2 codes)
 

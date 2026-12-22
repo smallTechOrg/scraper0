@@ -264,6 +264,27 @@ Spec only, outline level; Phase 3 untouched. `spec/roadmap.md` "Phase 5", `spec/
 - **Blocked:** the user's LinkedIn account is not yet an admin of smallTech's page, so the live gate waits on that
   access (recorded as the Phase 5 gate precondition); the fixture-based build and tests do not.
 
+## Local runner: Phase 5 specified (2026-12-23, SMA-187)
+
+Spec only; nothing of Phase 5 is built yet. Contract: `spec/local-runner.md` "Phase 5" (P5.1 to P5.16, A75 to
+A93); slices W, F, A, S, L, U, E and the gate: `spec/roadmap.md` "Phase 5".
+- **Four plans:** `list_admin_pages`, `list_scheduled_posts` (lookups), `schedule_post`, `delete_scheduled_post`
+  (the first local writes). Every per-page plan opens `/company/{page}/admin/` first; no admin view or no
+  create-post control → `not_page_admin` (422, nothing done). `publish_now` is deferred.
+- **Level 3, not 2:** a Phase 3 agent would silently ignore the new extract options, so the agent now claims
+  `plan_level: 3` (protocol stays 1).
+- **Commit handshake:** progress `submit_started` → the server stores it and answers `commit: true`; only then the
+  click. Runner `committed: false` → `failed`; after the click, or silence after the handshake → `outcome_unknown`.
+  A local write past its `timeout_s` answers 202 `running` (cloud writes keep 409). Verify happens inside the run.
+- **Dry run:** `POST …/versions/{n}/dry-run` (admin's own runner, or an API key with `run_as`), stored as the
+  version's `preview.dry_run`; locking does not require it.
+- **Limits:** writes share LinkedIn's read limits and add 10 writes a day per person. Scheduler window assumed
+  60 min to 90 days ahead on quarter hours (not checked live).
+- **No migration:** evidence (viewport JPEG ≤ 400 KB, redacted DOM excerpt ≤ 64 KB, page text) is a `job_events`
+  row of type `evidence`, purged at 14 days; `GET /v1/jobs/{id}/evidence[/screenshot]`.
+- **Blocked live:** the account is not yet an admin of smallTech's page; every selector is fixture-proven only
+  (riskiest: the admin redirect, the scheduled-posts view and its row ids, the scheduler fields).
+
 ## 2026-12-23 — Phase 3 live gate (root session)
 - `search_posts` ("looking for AI trainer", past-month, max_posts 5, 2 permalinks), `recent_activity` (a profile and a company) and `company_page_text` (microsoft) all worked first time on a real signed-in account: real posts with author, headline, time and text; 1 page load per call; no `li_at`/`JSESSIONID`/`ajax:`/csrf/`bcookie` in any stored job. The sales0-ported collector (structure anchors, not classes) held up where Phase 2's from-knowledge selectors had not.
 - Every "Copy link to post" capture was an `lnkd.in/p/…` short link. Resolving it adds `rcm=<sharer member id>` in the query: sales0 must keep the path only.

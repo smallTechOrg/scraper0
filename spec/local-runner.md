@@ -9,7 +9,9 @@ to the machine.
 Phases and build slices: [roadmap.md](roadmap.md). AI use (none on the run path): [agent.md](agent.md).
 This file is the contract for **Phase 1** (transport + local render), **Phase 2** ([below](#phase-2-local-plans-sign-in-state-pacing-and-redaction):
 local plans, sign-in state, pacing, redaction), **Phase 3** ([below](#phase-3-linkedin-reads-for-sales0): LinkedIn
-reads for sales0, page budgets, safety stops) and the design the later phases extend. Every choice the intake did
+reads for sales0, page budgets, safety stops), **Phase 5** ([below](#phase-5-scheduled-posts-on-a-linkedin-company-page-content0):
+scheduled posts of a LinkedIn company page for content0, the first local writes) and the design the later phases
+extend. Every choice the intake did
 not make is listed once under [Assumptions](#assumptions) and referred to as (A1), (A2) ….
 
 Phase numbers changed on 2026-12-23 (the user's decisions at the Phase 2 gate): Phase 3 is now LinkedIn reads for
@@ -204,7 +206,7 @@ POST /v2/sites/{site_id}/actions/{name}/read
   `claim_deadline_at = now + runner_claim_timeout_s`. It is **not** dispatched.
 - Result: `job.result = {"data": RenderWire, "runner": {"runner_id", "agent_version", "duration_ms"}}`; the read
   returns `data` as `output`.
-- Writes (`…/write`) on a local action: Phase 5 (company-page posting). Until then no write action can be local.
+- Writes (`…/write`) on a local action: Phase 5 ([Calling a local write](#p55-calling-a-local-write-v2)).
 
 ### The same-site rule
 
@@ -815,7 +817,7 @@ the message and `GENERIC.value` on the evidence, `runners.report_progress` runs 
 ### P2.2 Local action plans
 
 **Which plans can run locally** (A41; `core.action_plans.local_problem(plan) -> str | None`, the reason, or None):
-- `mode` is `lookup` (writes are Phase 5);
+- `mode` is `lookup` (writes have their own rule, `local_write_problem`, Phase 5: P5.4);
 - no step uses AI and no `captcha` step (`uses_ai(plan)` is false): zero tokens on the runner, and a captcha in a
   person's own session is a reason to stop, not to solve;
 - no `auth` fields: credentials are never sent to a runner (A28); the profile is the credential;
@@ -993,7 +995,7 @@ An unknown key, a wrong type or an empty body is 422 `invalid_input`. Rules for 
 |---|---|---|
 | render | (always) | refused: "a render action runs only on a local runner" |
 | plan, mode `lookup` | allowed when the locked version's plan (if any) passes `local_problem` | allowed when the locked version's plan (if any) passes `cloud_problem` |
-| plan, mode `write` | refused (until Phase 5) | (always) |
+| plan, mode `write` | Phase 5: allowed when the locked version's plan (if any) passes `local_write_problem` ([P5.4](#p54-rules-for-local-write-plans)) | allowed when it passes `cloud_problem` |
 | learned list, code | refused: "only lookup plans and render actions can run on a local runner" | (always) |
 
 - **Lock** (`POST …/versions/{n}/lock`) checks the version against the action's current `run_on`: a local action's
@@ -1968,30 +1970,613 @@ The agent's import set (P2.8) also loads none of the new modules' forbidden impo
 `core.collectors` are standard library plus the Playwright page they are given. `local_problem` still refuses AI and
 captcha steps; a LinkedIn safety page is a stop, never something to solve. `complete` still refuses `ai_calls` ≠ 0.
 
+## Phase 5: Scheduled posts on a LinkedIn company page (content0)
+
+Phase 5 lets content0 see and manage the **scheduled posts of a LinkedIn company page**, acting as the page, from
+the runner of a person who administers it. Four plans on `linkedin-com`: `list_admin_pages` and
+`list_scheduled_posts` (lookups), `schedule_post` and `delete_scheduled_post` (the first **local writes**). Around
+them: a small set of plan-language additions for writes (level 3), the commit handshake across the wire, dry runs,
+a daily write cap, and failure evidence with a screenshot. Everything in Phases 1 to 3 stays as written above
+unless this section changes it. **No migration** (P5.12). Build slices and the gate: [roadmap.md](roadmap.md)
+"Phase 5".
+
+The user's decisions (2026-12-23): build in the order list → schedule → delete; the page is configurable per call
+(smallTech's is the first user); posting as a person is not planned; rescheduling and editing are not planned until
+content0 asks; **publishing now is deferred out of Phase 5** (A89). Today the user's account is **not** an admin of
+smallTech's page, so the build is proven on the fixture only (P5.14) and the live gate waits (P5.16).
+
+### P5.1 The four actions
+
+Shipped in `src/scraper0/site_plans/linkedin-com/` and seeded as draft version 1 of `local` actions (P2.7):
+`sites.PLAN_ACTIONS` gains `("https://www.linkedin.com", "list_admin_pages", "admin_page", "list_admin_pages",
+"local")`, `(…, "list_scheduled_posts", "scheduled_post", "list_scheduled_posts", "local")`, `(…, "schedule_post",
+"scheduled_post", "schedule_post", "local")`, `(…, "delete_scheduled_post", "scheduled_post",
+"delete_scheduled_post", "local")`. Seeding asserts `local_problem(plan) is None` for the two lookups and
+`local_write_problem(plan) is None` for the two writes (P5.4). Common to all four: everything "Common to all three"
+of P2.10 and P3.1 says (no auth, URLs from `{site.base_url}`, the same `session` step with its `sign_in` descriptor
+right after the first goto, `domcontentloaded` gotos, no fixed wait over 2 s, `"pace": {"min_ms": 3000, "max_ms":
+9000}`, the P3.5 `safety` block with `http_error: "continue"`), plus the P5.3 `evidence` block. All four are level 3.
+
+| Action (kind) | Input | Output (`page_loads` from `usage.page_loads` on every one) | `run_timeout_s` | page loads (`nav_upper_bound`) |
+|---|---|---|---|---|
+| `list_admin_pages` (lookup) | none (`{}`) | `pages`: `[{"page_id", "slug", "name", "admin_url"}]` (≤ 50; `slug` null when the list does not show it, A77), `count` | 120 | 1 |
+| `list_scheduled_posts` (lookup) | `page` (required); `max_posts` (integer 1–100, default 50) | `page`: `{"page_id", "slug", "name"}`; `posts`: `[ScheduledPost]` (DOM order, ≤ `max_posts`); `count`; `runner_utc_offset` (`"+05:30"`) | 300 | 2 |
+| `schedule_post` (write) | `page` (required); `text` (required, ≤ 3000 characters, P5.3 `text_rules`); `scheduled_at` (required, P5.2); `link` (optional, `http_url`, ≤ 2048); `image_url` (optional, `http_url`, ≤ 2048) | `page`; `post_id`; `scheduled_at` (as LinkedIn shows it back, P5.2); `edit_url` (or null); `text_excerpt` (the post's text as the scheduled list shows it); `verified: true` | 600 | 2 |
+| `delete_scheduled_post` (write) | `page` (required); `post_id` (required, ≤ 200 characters, pattern `^[A-Za-z0-9:_\-.]{1,200}$`) | `page`; `post_id`; `deleted` (bool); `already_absent` (bool) | 300 | 3 |
+
+`ScheduledPost = {"post_id": str, "text": str, "scheduled_at": str | null, "scheduled_text": str | null,
+"author": str | null, "media": "none" | "image" | "video" | "document" | "link" | "other", "edit_url": str | null}`.
+`post_id` is opaque: what the list row carries (a `data-urn`/`componentkey` attribute, else the id in its edit
+link), the same string `delete_scheduled_post` accepts (A92). `text` is the whole text after every "see more" toggle
+of the list was clicked (`click` with `all`, P5.3), whitespace kept per line, "…see more" dropped. `scheduled_at` is
+the parsed time (P5.2) and `scheduled_text` the raw words it was read from (≤ 200 characters). `author` is the
+creator line the view shows ("Created by …" with the prefix dropped), null when it shows none. An empty list is a
+valid result (`posts: []`, `count: 0`).
+
+**`page` input** (every action but `list_admin_pages`): a string of at most 300 characters with `read_company`'s
+`normalize` pattern (P3.1 "Profile and company inputs"), so a slug (`smalltech`), a numeric id (`12345678`), a
+`company/<x>` form, a public company URL or an admin URL (`…/company/12345678/admin/dashboard/` → `12345678`) all
+work. Slug and numeric id name the same page: the plan opens `{site.base_url}/company/{input.page}/admin/`, which
+LinkedIn redirects to `/company/<numeric id>/admin/…` for an admin (A76).
+
+**The page check** (the first four steps of every action but `list_admin_pages`; P5.11 has the anchors):
+`open_admin` goto → `session` → `admin_check`, an `expect` with `"code": "not_page_admin"`: the URL still contains
+`/admin/` **and** a create-post control is visible (an analyst sees the admin view without one) → `page_info`
+extract: `page_id` (from the URL, required), `name` (required), `slug` (from the "View as member" link, else null).
+A failed check stops the run with `not_page_admin` before anything is clicked: for a lookup and for a write it is 422
+`action_failed` with `reason: "not_page_admin"`, the write record ends `failed` (nothing was done: the same
+`Idempotency-Key` may run again), and the job keeps its evidence (P5.9). Message: "this LinkedIn account does not
+administer that page with the right to create posts, or LinkedIn has no such page".
+
+**Error codes added** (runner codes; each reaches `/v2` as the table says, with `job_id`):
+
+| Code | When | `/v2` | Write record |
+|---|---|---|---|
+| `not_page_admin` | the page check failed | 422 `action_failed` | `failed` |
+| `identity_mismatch` | the composer does not show the page as the author (before typing) | 422 `action_failed` | `failed` |
+| `commit_unconfirmed` | the commit handshake got no `commit: true` after its tries (P5.6); nothing clicked | 422 `action_failed` | `failed` |
+| `verify_failed` | after the commit click, the verify step did not find the result (P5.6) | 409 `outcome_unknown` | `outcome_unknown` |
+| any code after the commit click | P5.6 | 409 `outcome_unknown` with `reason` | `outcome_unknown` |
+
+Server refusals added before queueing (no job): 429 `runner_rate_limited` with `limit: "writes"` (P5.8); 422
+`action_failed` `reason: "plan_not_local"` for a write version that fails `local_write_problem`; 422 `invalid_input`
+for a `scheduled_at` outside the window (P5.2) or any other input problem.
+
+### P5.2 Scheduling time and time zones
+
+- **On the server** (`check_inputs(plan, input, None, now=<server time>)`): `scheduled_at` must be an ISO 8601
+  date-time **with an offset** (`Z` or `±HH:MM`; a naive time is `invalid value: give an offset`), seconds 0, and
+  inside the input's `datetime_window` (P5.3). `schedule_post` declares `{"min_ahead_s": 3600, "max_ahead_s":
+  7776000, "step_minutes": 15}`: at least 60 minutes and at most 90 days ahead, on a quarter hour (A78). Refusals are
+  422 `invalid_input` naming the rule: "scheduled_at must be at least 60 minutes ahead (LinkedIn's scheduler)",
+  "… at most 90 days ahead", "… on a quarter hour (:00, :15, :30, :45)". The queued value is canonical UTC,
+  `YYYY-MM-DDTHH:MM:00Z`, so the default idempotency key does not change with the caller's offset.
+- **On the runner** the agent runs `check_inputs` again with `grace_s=900`: the lower bound becomes 45 minutes, so a
+  job claimed a few minutes after a submit at exactly 60 minutes still runs; a time that slipped below it stops with
+  `plan_failed` before anything is typed.
+- **Time zone** (A79): the runner converts with the machine's local zone, which is the zone the runner's Chrome shows
+  LinkedIn in (the persistent context sets no `timezone_id`). The `datetime` step (P5.3) turns `input.scheduled_at`
+  into the local date and time strings typed into LinkedIn's scheduler; extract fields with `datetime` turn the
+  times LinkedIn shows back into ISO 8601 **with the runner's offset** (`2026-12-28T10:00:00+05:30`). A shown time
+  without a year takes the year that puts it at or after the runner's now minus one day. `LocalBrowser(…, tz=…)` and
+  `ActionRunner(…, local_tz=…)` exist for tests only (they set Chrome's `timezone_id` and the conversion zone to the
+  same IANA zone).
+- **On the page:** the scheduler's own refusal (an error under the date or time field) fails the plan's
+  `schedule_ok` expect step: `plan_failed`, 422, before the commit step.
+- `schedule_post`'s output `scheduled_at` is read back from the scheduled list (verify), so it is LinkedIn's own
+  answer; the verify `pick` matches it to the requested instant by the minute (`same_minute`).
+
+### P5.3 Plan language additions (level 3)
+
+All optional and backward compatible (A42 holds). A plan that uses any of them is **level 3**
+(`plan_level(plan) -> 1 | 2 | 3`): only an agent that declares `plan_level: 3` runs it (A75: a level-2 agent would
+silently ignore the new extract options). Steps marked "local only" make `cloud_problem` return "it uses steps that
+run only on a local runner".
+
+| Addition | Meaning |
+|---|---|
+| browser `"do": "type"`, `target`, `value` | Types `value` into the target the way a person does (local only). Click into the target; with `"clear": true` (default) select all (`ControlOrMeta+A`) and `Delete` first; then each line in chunks of 1–6 characters with `page.keyboard.type(chunk, delay=d)`, `d` uniform in `"delay_ms": [lo, hi]` (10 ≤ lo ≤ hi ≤ 300; default `[30, 110]`; × `pace_scale`), a newline typed as `"newline": "enter"` (default) or `"shift_enter"`. `"dismiss": css`: before each newline and at the end, when that element (a mention or hashtag typeahead) is visible, `Escape` is pressed first, so a pending suggestion is never picked (A87). `"check_text": true` (default): afterwards the target's text, whitespace collapsed, must equal the value's, else `PlanError("the field does not hold the typed text")`. `value` is a template whose placeholders may be only `input.*` and `vars.<id>.*` of a `datetime` step, plus at most 20 characters of literal text (`"\n\n{input.link}"`): the text typed comes from the input, never from the page. Paced before (`PACED_DO`), safety-checked after (`CHECKED_DO`); the deadline and cancel are checked between chunks. |
+| `upload` with `"file": {"url", "kind": "image", "max_mb"?: 1–10}` | Local runs: the file is downloaded **on the runner** through `LocalBrowser`'s guard (every hop: `check_job_url` syntax, then the SSRF predicate with the machine's DNS, `--allow-host` honoured), at most `max_mb` (default 5) MB, `Content-Type` one of `image/jpeg`, `image/png`, `image/gif`, `image/webp` **and** matching magic bytes, else `PlanError("the image could not be used: …")`; saved to a temp file under the agent home's `tmp/` (0700) and deleted when the run ends (A88). No cookie, header or credential is sent with the download. |
+| step `{"type": "datetime", "id", "from": "{input.x}", "formats": {"<name>": "<pattern>", …}}` | `vars[id] = {"iso", "utc", "offset", <name>: …}`: the instant in the runner's zone (P5.2) formatted by each pattern. Pattern tokens (`core/when.py`): `YYYY`, `MM`, `M`, `DD`, `D`, `HH`, `H`, `hh`, `h`, `mm`, `A` (AM/PM), `a`, `MMM` (Jan), `MMMM` (January), `ddd` (Mon), `dddd` (Monday), `[literal]`; English names, whatever the machine's locale. Not a page action: no pace. |
+| extract field `"datetime": {"formats": [pattern, …], "regex"?}` | The field's text (after `regex` group 1 when given) parsed with the first matching pattern → ISO 8601 with the runner's offset, else null. Year rule of P5.2. |
+| extract field `"kinds": [{"kind", "css"}, …], "default"` | The first `kind` whose selector matches inside the row (or the target), else `default`. |
+| extract `"max": "{input.x}"` | An `each` extract's `max` may be a template of one integer input, rendered then clamped to 1–100. |
+| extract field `"drop_re": "<regex>"` | Every match is removed from the value, before `whitespace` and `max_chars`. |
+| extract field `regex` with `page` or `attr` | Stated explicitly: `regex` applies to the value read by `page: "url"`, by `css` + `attr`, or by text, whichever the field reads. |
+| browser click `"all": true, "max": 1–60` | Clicks every visible match in DOM order, at most `max`, never an `a[href]` or an element inside one; a quarter pace before each, a safety check after each, `usage.expands` counted; zero matches is not a failure. For "see more" toggles. |
+| step `{"type": "pick", "id", "from": "vars.<list>", "where": {"<field>": "<template>"}, "match"?: {"<field>": "equals" \| "prefix" \| "same_minute"}, "required"?, "absent"?, "max_rows"?, "code"?, "message"?}` | Finds the first row of a list in `vars` whose fields match → `vars[id] = {"found": bool, "absent": bool, "row": {…} \| null}`. Strings are compared whitespace-collapsed and case-folded; `equals` (default); `prefix`: the first `min(len(a), len(b), 120)` characters agree and that is at least `min(20, len(template value))`; `same_minute`: both parse as ISO date-times and are the same instant to the minute. `"required": true` and none found → failure; `"absent": true` and one found → failure; `"max_rows": n` and none found while the list has ≥ n rows → failure ("the list was cut at {n} rows: cannot tell whether it is there"). |
+| expect / pick `"code"` | One of `PLAN_STOP_CODES = ("not_page_admin", "identity_mismatch")`: the failure is `LocalStop(code, message, step, evidence={"url", "title"?})` instead of `plan_failed`. Any other value is a `PlanError` at validation (a plan cannot fake a safety code). |
+| step `{"type": "verify", "id", "steps": [...]}` | Top level, after the commit step, the plan's last step (P5.4). Its inner steps run after the commit click; any failure inside it is `verify_failed` (A82). Allowed inner steps: browser `goto`, `wait_for`, `wait`, `scroll`, `press`, `click` (not `all`), `extract`, `expect`, `pick`, `pace`, `any_of` of those. `_walk` descends into `steps`, so `uses_ai`, `nav_upper_bound` and validation see them. |
+| plan `"dry_run": {"show"?: {"target"?, "fields"}, "discard"?: [steps]}` | What a dry run reads at the commit step (`show`: an extract without `each`, its values under `shown`), and how it leaves the page (`discard`: browser `click`, `press`, `wait_for`, `wait` and `pace` steps only, run best effort). |
+| plan `"evidence": {"scope"?: [css, …], "hide"?: [css, …]}` | Where the failure evidence reads its DOM excerpt and page text (the first visible alternative; default `["[role='dialog']", "main", "body"]`), and what is hidden (`visibility: hidden`) just before the screenshot, e.g. the messaging overlay (P5.9). |
+| output `"default": <JSON value>` and `"type": "count"` | `default`: used when the value is null or missing. `count`: the length of the list the output points at (0 for null); schema `integer`. |
+| input `"datetime_window": {"min_ahead_s", "max_ahead_s", "step_minutes"?}` | For a `string` input: P5.2's rules, checked by `check_inputs(…, now=None, grace_s=0)` (`now` defaults to the current UTC time; `grace_s` lowers only `min_ahead_s`); the value becomes canonical UTC. |
+| input `"http_url": true` | For a `string` input: `core.urls.strict_url` must accept it (`http(s)`, no userinfo, no whitespace or backslash, a valid port), at most `max_length`; it is kept as rebuilt by `strict_url`. No DNS (the runner's guard decides). |
+| input `"text_rules": true` | For a `string` input: `\r\n` and `\r` become `\n`; a C0 or C1 control character other than `\n` and `\t`, or a bidi override or isolate (U+202A–U+202E, U+2066–U+2069), is `invalid value`; a value that is only whitespace counts as missing. |
+
+```python
+# scraper0/core/action_plans.py (additions)
+PLAN_STOP_CODES = ("not_page_admin", "identity_mismatch")
+def plan_level(plan: dict) -> int                       # 3 when any P5.3 addition is used, else as before
+def local_write_problem(plan: dict) -> str | None       # P5.4; None when a write plan can run on a local runner
+def write_summary(plan: dict) -> dict                   # P5.13: {"commit", "types", "attach", "verify", "dry_run"}
+def check_inputs(plan, input, auth, *, now: datetime | None = None, grace_s: int = 0) -> tuple[dict, dict]
+class ActionRunner:
+    def __init__(self, …, dry_run: bool = False, local_tz=None,
+                 on_failure: Callable[[object, str | None, str], dict | None] | None = None): ...
+        # on_commit (existing): local runs call it AFTER the commit target is found and the latch is checked, and
+        #   BEFORE stats.committed is set; anything it raises means nothing was clicked (P5.6)
+        # dry_run: at the commit step, instead of on_commit and the click: dry_run.show, on_failure(page, sid,
+        #   "dry_run") for the capture, dry_run.discard, then the run ends with the dry-run output (P5.7)
+        # on_failure(page, step_id, code) → the capture dict (P5.9), called once, before the tab closes, when a local
+        #   run fails after its first page load (and once at a dry run's stop); its own errors are swallowed
+    committed_click: bool          # True once the commit click was started (stats.committed keeps its meaning)
+    capture: dict | None           # what on_failure returned
+# scraper0/core/when.py (new, standard library only)
+def format_local(instant: datetime, pattern: str, tz) -> str
+def parse_local(text: str, patterns: list[str], tz, now: datetime) -> datetime | None
+def check_window(value: str, window: dict, now: datetime, grace_s: int = 0) -> str      # canonical UTC; ValueError
+def local_zone(): ...          # the machine's zone (datetime.now().astimezone().tzinfo)
+```
+
+`local_problem` (lookups) additionally refuses a `type` step ("a read never types"), a `verify` step and a
+`dry_run` block; it keeps allowing `fill` (SmartOne BLR's `track_issue` must still pass, tested) and keeps its
+message for a write plan ("it is a write plan …", which the existing tests match on "write").
+
+### P5.4 Rules for local write plans
+
+`action_plans.local_write_problem(plan) -> str | None` (the write-side twin of `local_problem`; checked at lock, at
+`PATCH run_on`, at create, at seeding, on the server at call and on the runner at claim):
+- it is an action plan with `mode: "write"`, and it validates;
+- no AI step, no `captcha` step, no `auth` fields;
+- the plan has `safety` and `pace` (a local write never runs unpaced or blind to safety pages);
+- no plan-level `verify` (`{action, input}`): "a local write verifies inside its own run (a verify step)" (A82);
+- exactly one top-level commit step (as today), and it is a `click` with a `target` (no `all`, no `optional`, no
+  `retry`: as today). A `when` is allowed: a commit step skipped by it means nothing was clicked, the run goes on
+  (its `verify` step is skipped too when it carries the same `when`) and succeeds (`delete_scheduled_post` of an
+  absent id);
+- the top-level steps after the commit step are zero or more `pace` steps and then at most one `verify` step, which
+  is the last step; no `verify` step before the commit step;
+- at most one `upload` step, and its `file.kind` is `"image"`;
+- every `type` step's `value` follows the P5.3 placeholder rule; no `type`, `fill`, `select`, `check` or `upload`
+  inside `verify` or `dry_run.discard`;
+- a `session` step with a `logged_in` condition (as `local_problem`).
+
+`sites.run_on_problem` for a plan of mode `write`: `local` allowed when the locked version (if any) passes
+`local_write_problem`; `cloud` allowed when it passes `cloud_problem`. Create: a write plan gets `local` when it is
+sent with `"run_on": "local"` or fails `cloud_problem` (the Phase 5 steps), else `cloud`. P2.3's table row "plan,
+mode `write`: refused (until Phase 5)" is replaced by this.
+
+### P5.5 Calling a local write (`/v2`)
+
+The endpoint is the existing write; a local one adds `run_as` like a read:
+
+```
+POST /v2/sites/linkedin-com/actions/schedule_post/write
+Idempotency-Key: content0-post-8812                       // optional; default sha256(tenant|site|action|canonical input)
+{"input": {"page": "smalltech", "text": "…", "scheduled_at": "2027-01-05T04:30:00Z"},
+ "run_as": "asha@smalltech.in", "timeout_s": 0, "force": false}
+→ 200 {"data": {"status": "succeeded", "output": {…}, "idempotency_key", "job_id", "replayed": bool, "run_as",
+                "usage"?}}
+→ 202 {"data": {"status": "running", "idempotency_key", "job_id", "replayed": bool}}
+→ 409 {"error": {"code": "outcome_unknown", "message", "job_id", "reason", "safety", "partial", "usage", "capture"}}
+→ 422 {"error": {"code": "action_failed", "message", "reason", "job_id", "partial", "usage", "capture"}}
+→ 503 {"error": {"code": <runner or safety code>, "message", "job_id", "safety", "partial", "usage", "capture"}}
+→ 429 runner_rate_limited (limit: cooldown | writes | page_loads | daily | interval) | 404 runner_not_found
+→ 422 invalid_input | action_failed (plan_not_local, no job) | 404 site_not_onboarded | action_not_available
+```
+
+`site_calls.write` branches to `_write_local` when the action's `run_on` is `local`. Checks, in this order, before
+anything is queued:
+1. The body: `input` an object; `auth` refused (A28); `force` a boolean; `timeout_s` 0–600 (default 300);
+   `Idempotency-Key` 1–200 characters; `run_as` a string of at most `MAX_EMAIL_CHARS`.
+2. The locked version passes `local_write_problem` (else 422 `action_failed`, `reason: "plan_not_local"`, no job);
+   `check_inputs(plan, input, None, now=now())` (else 422 `invalid_input`); every `static_goto_urls` URL is on the
+   site (else 422 `invalid_input`).
+3. **Replay first:** the key is the `Idempotency-Key`, else `default_key` of the **canonical** input (the result of
+   `check_inputs`, so `scheduled_at` in UTC and the normalised `page`). The write record for (tenant, site, action,
+   key), when one exists and `force` is false, is
+   reconciled and, unless it is `failed`, answered as stored (`replayed: true`: 200 with the output, 202 while
+   running, 409 for `outcome_unknown`) with no runner, no pacing and no job.
+4. `run_as` → a paired, online runner (404 / 503, as reads; a dashboard call defaults to the signed-in person).
+5. `pacing.reserve(…, page_loads=n)` (429: cool-down, page loads, calls, interval; P3.6).
+6. One transaction: the daily write cap (P5.8; 429 `limit: "writes"`, the reserved page loads refunded), the write
+   record created or reused (`status: running`, `submit_started: false`), and the `site_write` job, input
+   `{"site_id", "site_action", "action", "version", "data": <canonical input>, "run_as", "write_record_id",
+   "idempotency_key", "local": {"type": "plan", "write": {"dry_run": false}, "options": {"timeout_s":
+   <run_timeout_s>}, "base_url", "plan_level": 3, "budget"}}`, `runner_user_id` set, never dispatched. A concurrent
+   call with the same key loses on the unique constraint and answers the other's record (`replayed: true`), its
+   reservation refunded.
+7. `runners.wait_local(job_id, timeout_s)`: a job still running at `timeout_s` (0 included) answers **202
+   `running`** and the record stays `running` (A81; the cloud write's 409-on-timeout is unchanged). A finished job
+   answers from its record and result: `succeeded` → 200; record `outcome_unknown` → 409 with the runner's code as
+   `reason`; record `failed` → the read mapping of `_local_answer` (503 for `UNAVAILABLE_503` with `safety`, 429 for
+   `page_budget`, else 422 `action_failed` with `reason`). Every error body carries `capture` (the P5.9 summary, or
+   null).
+
+`GET /v1/jobs/{id}` follows a local write like a long read. A caller that lost the 202 replays the same key: 202
+while running, then the stored outcome. The contract (`GET …/contract`) of a local write shows `"run_as"`,
+`"timeout_s": 0`, the `Idempotency-Key` header and the job poll (P3.7's rule, applied to writes whose
+`run_timeout_s` is over 60).
+
+### P5.6 The commit handshake and outcomes
+
+The point of no return crosses the wire, so the server always knows whether a click may have happened.
+
+1. The run reaches the commit step: its pace is taken first; the target must be found (a missing one fails
+   cleanly: nothing was clicked); then the latch; then `on_commit()`. Nothing but the latch check separates the
+   server's confirmation from the click (no pace, no wait). In a local write `on_commit` is the agent's handshake:
+   `AgentClient.commit(job_id)` = `POST /v1/runner/jobs/{id}/progress {"message": "submitting", "data":
+   {"submit_started": true}}`, tried up to 3 times within 10 s over a network error or a 5xx.
+2. The server (`runners.report_progress`), for a local `site_write` job that is not a dry run, in one transaction:
+   if the job's cancel flag is set it answers `{"cancel": true, "commit": false}` and changes nothing; else it sets
+   the write record's `submit_started = true` (where `id = write_record_id`, `job_id` = this job, `status =
+   running`), writes the progress event, and answers `{"cancel": false, "commit": true}`. For any other job
+   (`submit_started` sent by a read or a dry run) it answers `"commit": false`. Every progress answer of a write job
+   carries `commit` only when the call sent `submit_started`.
+3. The agent clicks **only** after a 200 with `commit: true`: then `committed_click = True`, `stats.committed =
+   True`, the click. `commit: false` with `cancel: true` → `LocalStop("cancelled")`; no `commit: true` after the
+   tries → `LocalStop("commit_unconfirmed", "the server did not confirm the commit step; nothing was clicked")`; 401,
+   426, 404 or 409 → the job is dropped as today, nothing clicked.
+4. After the click the run ignores the cancel flag (the verify step still runs) and is never retried or re-claimed
+   (one claim per job, as every job).
+
+| What happened | Runner reports | Write record | `/v2` |
+|---|---|---|---|
+| any failure before the handshake (not admin, a safety page, a missing control, the page's own refusal) | `fail`, `committed: false` | `failed` | 422 `action_failed` / 503 safety code / 429 `page_budget` (nothing done; the same key may re-run) |
+| the handshake refused or unanswered | `fail` `cancelled` or `commit_unconfirmed`, `committed: false` | `failed` | 422 |
+| success, verify found the result | `complete` | `succeeded`, output stored | 200 |
+| any failure after the click (verify, a safety page, a timeout, the agent stopped) | `fail`, `committed: true` | `outcome_unknown` | 409 with `reason` (and `safety`: the cool-down is still set) |
+| no report after the handshake (crash, `runner_lost`, revoked) | none | `outcome_unknown` (`submit_started` is true) | 409 |
+| no report before the handshake (`runner_lost`), never claimed (`runner_offline`, `runner_busy`, `runner_outdated`) | none | `failed` | 503 |
+
+The server sets the record in the same session as the job's final `UPDATE`, only when it won: `runners.complete` →
+`succeeded`; `runners.fail` → `outcome_unknown` when the body says `committed: true`, or does not say and
+`submit_started` is true; else `failed`; `runners._expire` → `outcome_unknown` when `submit_started`, else `failed`.
+The runner's word is trusted for `committed: false` because it clicks only after the server's confirmation
+(A80). The job result of a local write adds `"write": {"status", "submit_started", "committed", "verified"}`;
+`site_calls._reconcile` keeps covering records whose job ended without one.
+
+### P5.7 Dry runs
+
+```
+POST /v2/sites/{site_id}/actions/{name}/versions/{n}/dry-run
+{"input": {…}, "run_as"?: "<email>", "timeout_s"?: 25}                 // timeout_s 0–300, default 25
+→ 200 {"data": {"job_id", "version", "run_as", "status": "succeeded", "dry_run": DryRun, "usage"}}
+→ 202 {"data": {"job_id"}}                                           // follow GET /v1/jobs/{id}
+→ 403 forbidden | 404 not_found (no such version) | 422 invalid_input | 422 action_failed (plan_not_local, or the
+  run failed before the commit step, with reason and capture) | 404 runner_not_found | 503 | 429
+```
+
+- **Who** (A83): a tenant admin signed in to the dashboard, on **their own** runner (`run_as` omitted or equal to
+  their email; another person's is 403 `forbidden` "a dry run runs on your own runner"); or an API key of the tenant
+  with `run_as` required (content0 previewing before it schedules). Any version of a local write action, draft or
+  locked: it is how a draft is checked before it is locked.
+- **What runs:** the body checks of P5.5 step 1 that apply (`input`, `auth` refused, `run_as`, `timeout_s` 0–300),
+  then P5.5 steps 2, 4 and 5 against **that** version (no write record, no replay, no write cap), then a
+  `site_write` job with `local.write.dry_run: true` (`RunnerJob.write = {"dry_run": true}`). The runner runs the plan
+  up to the commit step with every rule of a real run (pace, safety, page budget); at the commit step it never calls
+  the handshake and never clicks: it reads `dry_run.show`, captures the evidence (P5.9, with code `dry_run`), runs
+  `dry_run.discard` best effort, closes the tab and completes. A run whose commit step is skipped by its `when`
+  (deleting a post that is already gone) ends normally with the plan's output.
+- **Result:** `DryRun = {"dry_run": true, "stopped_at": "<commit step id>" | null, "would_commit": "<describe() of
+  the commit step>", "shown": {…}, "discarded": bool, "output_so_far": {…}}` (`output_so_far`: the output built
+  leniently from what was gathered, e.g. the `page` object). It is the job's `result.data`; `complete` of a dry run
+  checks `output.dry_run is true` (else `invalid_result`).
+- **The version's preview:** `runners.complete` / `fail` of a dry-run job set `action_versions.preview` (that
+  version) to `{"dry_run": {"ok": bool, "job_id", "at", "by": "<run_as email>", "input": <canonical input, text cut
+  to 500 characters>, "stopped_at", "would_commit", "shown", "discarded", "error": {"code", "message", "step"} |
+  null, "capture": <P5.9 summary> | null}}`, replacing the previous dry run. Locking does **not** require one (the
+  roadmap's human test locks first, then dry-runs); the lock dialog shows it, or warns when there is none (P5.13).
+- Pacing: a dry run counts like a read (interval, calls, page loads), never toward the write cap.
+
+### P5.8 Pacing, page budget and the daily write cap
+
+Writes share everything P3.6 gives a person on a site with every other caller (sales0's reads included): the 20 s
+interval, the calls cap, the page budget (reserved from `nav_upper_bound`, settled from `usage`), the cool-downs and
+the error streak. Plus a **daily write cap** (A84):
+
+```python
+# scraper0/services/pacing.py (additions)
+WRITE_DAILY_CAP = {"linkedin-com": 10}; WRITE_DAILY_DEFAULT = 100
+def check_write_cap(s, user_id: str, site_id: str, at: datetime | None = None) -> None
+    # inside the transaction that inserts the job: SELECT … FOR UPDATE of the (user, site) runner_pacing row (it
+    # exists after reserve), then count today's (Asia/Kolkata) site_write jobs of that runner_user_id whose
+    # input.site_id is the site and whose local.write.dry_run is not true; ≥ cap → SiteError(429,
+    # "runner_rate_limited", "linkedin-com allows 10 writes per person a day: try again after midnight India time",
+    # limit="writes", retry_after_s=<seconds to midnight>)
+```
+
+A write counts when it is queued, whatever its outcome (as `daily_cap`). Not configurable per site in Phase 5. The
+row lock makes the count exact under concurrent submits on Postgres; SQLite has one writer.
+
+### P5.9 Error evidence
+
+For **local write jobs and dry runs only** (reads keep P2.1's "no screenshot, no HTML", A86): when a run fails after
+its first page load, and at a dry run's stop, the agent captures, on the browser thread before the tab closes, within
+5 s (`agent/evidence.py`, called through `ActionRunner.on_failure`):
+
+| Part | What | Cap |
+|---|---|---|
+| `step`, `code`, `message` | the failed step id, the runner code, its message (redacted) | as `fail` |
+| `url`, `title` | the page, redacted | 2048 / 200 characters |
+| `page_text` | visible text of the plan's `evidence.scope` (first visible), whitespace `lines`, `Redactor.text` | 2,000 characters |
+| `dom_excerpt` | `outerHTML` of the same element with `<script>`, `<style>`, `<svg>` and `<noscript>` contents and `data:` URLs removed, then the job's `Redactor.html` (strip on the machine), then cut at a tag boundary | 64 KB UTF-8; `dom_truncated: true` when cut |
+| `screenshot` | the viewport only (never the full page), after `evidence.hide` is applied: JPEG quality 60; over 400 KB, again at quality 35; still over → left out with `screenshot_omitted: "too_large"` | 400 KB raw |
+
+It travels as `"capture": {…, "screenshot": {"mime": "image/jpeg", "data_b64", "width", "height"} | null}` in the
+`fail` body (and in the `complete` body of a dry run), beside `usage`. The server (`runners._clean_capture`) checks
+the types and caps again (a screenshot must start with the JPEG magic bytes), runs `GENERIC.html` on `dom_excerpt`
+and `GENERIC.text` on the texts, and stores it as one `job_events` row of `type: "evidence"` (purged after 14 days by
+the existing `purge_old_events`). The job result gains `"capture": {"event_id", "step", "code", "has_screenshot",
+"screenshot_bytes", "dom_bytes", "text_chars"}`; nothing else of it is in `jobs.result`.
+
+```
+GET /v1/jobs/{job_id}/evidence             (tenant members and API keys, as GET /v1/jobs/{id})
+    → 200 {"data": {"step", "code", "message", "url", "title", "page_text", "dom_excerpt", "dom_truncated",
+                    "screenshot": {"mime", "width", "height", "bytes", "url": "/v1/jobs/{id}/evidence/screenshot"} | null,
+                    "captured_at"}}
+    | 404 not_found ("no evidence for this job, or it is older than 14 days")
+GET /v1/jobs/{job_id}/evidence/screenshot  → 200 image/jpeg (Cache-Control: private, max-age=300;
+                                             X-Content-Type-Options: nosniff) | 404 not_found
+```
+
+`GET /v1/jobs/{id}/events` never streams `evidence` rows. A screenshot cannot be redacted pixel by pixel: tokens are
+never drawn on a page, the window is the runner's own, and `evidence.hide` hides overlays; this is accepted (A86).
+
+### P5.10 Runner protocol and agent changes (protocol stays 1)
+
+```
+POST /v1/runner/claim  {…, "plan_level": 3}           // a level-3 job is never handed to a claim below 3 (runner_outdated)
+RunnerJob (site_write) = {"id", "kind": "site_write", "type": "plan", "site_id", "action", "version", "input",
+                          "plan", "site": {"base_url"}, "options": {"timeout_s"}, "deadline_s", "budget",
+                          "write": {"dry_run": bool}}
+POST /v1/runner/jobs/{id}/progress  {"message": "submitting", "data": {"submit_started": true}}
+     → 200 {"data": {"cancel": bool, "commit": bool}}                                  // P5.6
+POST /v1/runner/jobs/{id}/complete  {"result", "duration_ms", "usage"?, "capture"?}    // capture: dry runs
+POST /v1/runner/jobs/{id}/fail      {"error", "duration_ms", "usage"?, "partial"?, "committed"?: bool, "capture"?}
+```
+
+`runners.PLAN_LEVEL` becomes 3. `complete` of a `site_write` job checks the PlanWire shape as for plans (P2.2) and,
+for a dry run, `output.dry_run is true`. Both bodies keep the 10 MB cap; a capture over 1 MB encoded is dropped by
+the server (the failure still lands).
+
+**Agent** (interfaces the slices build on):
+
+```python
+# scraper0/agent/client.py
+def claim(self, wait_s=0) -> dict | None                       # sends "plan_level": 3
+def commit(self, job_id: str) -> bool                          # the handshake → the answer's "commit"; raises as progress
+def complete(self, job_id, result, duration_ms, usage=None, capture=None) -> None
+def fail(self, job_id, code, message, step=None, evidence=None, duration_ms=0, usage=None, partial=None,
+         committed: bool | None = None, capture=None) -> None
+# scraper0/agent/plans.py
+def check_plan_job(job) -> tuple[dict, dict, str]              # a site_write job: local_write_problem, and
+                                                               # check_inputs(…, grace_s=900); else as before
+# scraper0/agent/browser.py
+class LocalBrowser:
+    def __init__(self, …, tz: str | None = None)               # tests only (P5.2)
+    def run_plan(self, plan, input, base_url, timeout_s=90, progress=None, budget=None, should_stop=None,
+                 write: dict | None = None) -> PlanRun
+        # write = {"dry_run": bool, "on_commit": Callable[[], None]}: dry_run → ActionRunner(dry_run=True);
+        # on_commit → ActionRunner.on_commit; the image download of an upload step goes through this browser's guard;
+        # on_failure → agent.evidence.capture(page, plan.evidence, redactor). RenderError gains .committed (bool)
+        # and .capture (dict | None); PlanRun gains .capture (a dry run's)
+# scraper0/agent/evidence.py (new; standard library + the Playwright page it is given)
+def capture(page, spec: dict | None, redactor, step: str | None, code: str, message: str) -> dict
+```
+
+`loop._handle` sends a `plan` job of kind `site_write` to `_handle_write`, which is `_handle_plan` plus: the
+handshake as `on_commit` (it runs on the browser thread and blocks it until answered; the heartbeat thread keeps
+beating), `committed` and `capture` on `fail`, `capture` on a dry run's `complete`, and a cancel seen after the
+commit click is not reported as `cancelled` (the run's real end is). The `agent_job_done` line gains `committed`.
+`--pace-scale` applies to writes as to reads (only for `--allow-host` sites).
+
+### P5.11 Shipped plans: steps and anchors
+
+Every target lists its alternatives in this order: `data-testid` / `componentkey`, ARIA role and name or
+`aria-label`, visible text, `href` shapes, and generated-class selectors last (real LinkedIn has generated class
+names and often no `h1`, A52). The JSON files are the place to adjust them (an edited file is the next draft on the
+next start; an admin locks it). Shapes below are written for the generator; the exact selector strings are in the
+files and are proven against the fixture (P5.14).
+
+- **Page check** (`list_scheduled_posts`, `schedule_post`, `delete_scheduled_post`): `open_admin` goto
+  `{site.base_url}/company/{input.page}/admin/` (`encode`) → `session` → `admin_check` expect, `code:
+  "not_page_admin"`, `timeout_ms` 15000: `all` of `url_contains: "/admin/"` and visible any of `[data-testid*='admin']
+  [data-testid*='create']`, role button name "Create", role button name "Start a post", text "Start a post" →
+  `page_info` extract in `main` (else `body`): `page_id` `{"page": "url", "regex": "/company/(\\d+)/admin",
+  "required": true}`; `name` css [`[data-testid*='org-name']`, `[aria-label='Page name']`, `main h1`, `main h2`]
+  `whitespace: collapse`, `max_chars` 200, required; `slug` css [`a[href*='viewAsMember']`,
+  `a[href*='/company/'][href$='/']:not([href*='/admin'])`] `attr: "href"`, regex `/company/([^/?#]+)/`.
+- **list_admin_pages**: `open` goto `{site.base_url}/feed/` → `session` → `find` any_of: (1) expect visible
+  `aside a[href*='/company/'][href*='/admin']` (5 s), then `rail_pages` extract in `aside`, `each`
+  `a[href*='/company/'][href*='/admin']` (`max` 50); (2) click the "Me" nav button (aria-label containing "Me", else
+  text "Me"), wait_for `[role='menu']`, then `menu_pages` extract in `[role='menu']` with the same `each`; (3)
+  expect visible the global nav (no pages found: nothing read). Row fields: `admin_url` (href, `url: true`),
+  `page_id` (href, regex `/company/(\\d+)/admin`, required), `name` (text, collapse, required), `slug` (href, regex
+  `/company/([^/\\d][^/?#]*)/`: null for the numeric admin links LinkedIn shows today, A77). Output `pages`
+  `first_of` [`vars.rail_pages`, `vars.menu_pages`] with `"default": []`, `count` the same `first_of` with `"type":
+  "count"` (P5.3).
+- **list_scheduled_posts**: page check → `open_scheduled` goto
+  `{site.base_url}/company/{vars.page_info.page_id}/admin/page-posts/scheduled/` (`encode`) → `loaded` wait_for any
+  of the list (`[aria-label*='Scheduled posts' i] [role='listitem']`, `[data-testid*='scheduled'] li`) or the empty
+  marker (text "No scheduled posts") (15 s) → `scroll` (optional, `px [600, 1200]`, `times` 2) → `expand` click
+  `all` (`max` 40) on "see more" toggles in the list (role button name "see more", text "…see more") → `posts`
+  extract `each` row (`max` `{input.max_posts}`): `post_id` css [`[data-urn]` attr `data-urn`, `[componentkey]` attr
+  `componentkey`, `a[href*='/feed/update/']` attr `href` regex `(urn:li:[a-zA-Z]+:\\d+)`] required; `text` css
+  [`[data-testid*='post-text']`, `[dir='ltr']`, `.break-words`] `whitespace: lines`, `drop_re`
+  `(?:…|\\.\\.\\.)\\s*see more\\s*$`, `max_chars` 3000; `scheduled_text` regex `(Scheduled for [^\\n]+)`;
+  `scheduled_at` same text with `datetime`: regex `Scheduled for (.+)`, formats [`ddd, MMM D, YYYY [at] h:mm A`,
+  `MMM D, YYYY, h:mm A`, `ddd, MMM D [at] h:mm A`, `MMM D [at] h:mm A`]; `author` regex `Created by ([^\\n]+)`;
+  `media` `kinds` [image `img[alt*='image' i], [data-testid*='image']`; video `video, [data-testid*='video']`;
+  document `[data-testid*='document'], iframe[title*='document' i]`; link `article a[href^='http']:not([href*='linkedin.com'])`;
+  other `[data-testid*='media']`], default `none`; `edit_url` css `a[href*='edit']` href `url: true`.
+- **schedule_post**: page check → `when` datetime from `{input.scheduled_at}`, formats `date` `MM/DD/YYYY`, `time`
+  `h:mm A` → `open_composer` any_of [click role button name "Start a post"; click role button name "Create" then
+  click role menuitem name "Start a post"] → `composer` wait_for `[role='dialog']` holding a
+  `[contenteditable='true'][role='textbox']` → `identity` expect `code: "identity_mismatch"`: `text_contains`
+  `{vars.page_info.name}` in the dialog → `type_text` type into the dialog's textbox (alternatives
+  `[role='textbox'][aria-label*='Text editor' i]`, `[contenteditable='true'][role='textbox']`, `.ql-editor`), value
+  `{input.text}`, `dismiss` `[role='listbox']`, `check_text` → `type_link` (when `input.link`) type, `clear:
+  false`, value `\n\n{input.link}`, `check_text: false` → `attach` (when `input.image_url`): click role button
+  aria-label "Add media" → upload into `input[type='file']` (state attached) `file: {"url": "{input.image_url}",
+  "kind": "image"}` → wait_for the preview → click role button name "Next" (optional: some flows have none) →
+  `open_schedule` click `[aria-label='Schedule post']` / role button name "Schedule post" → `date` type into
+  `input[aria-label='Date']` / label "Date", value `{vars.when.date}` → `time` type into `input[aria-label='Time']` /
+  label "Time", value `{vars.when.time}`, then press `Enter` → `schedule_ok` expect hidden any of the scheduler's
+  error texts ("in the future", "at least", "up to 3 months") (message "LinkedIn's scheduler refused that time") →
+  `next` click role button name "Next" → `ready` expect visible text "Scheduled for" in the dialog → `commit`
+  click role button name "Schedule" (exact) in the dialog, `"commit": true` → `rest` pace → `verify`: wait_for
+  (optional, 10 s) text "scheduled" → goto the scheduled list (as above) → `loaded` → `expand` → `posts` → `mine`
+  pick from `vars.posts` where `text` `{input.text}` (`prefix`) and `scheduled_at` `{input.scheduled_at}`
+  (`same_minute`), `required`, message "the post was submitted but is not in the scheduled list". `dry_run.show`:
+  in the dialog, `identity` (the author line), `text` (the textbox text, 500 characters), `scheduled` (the
+  "Scheduled for …" line); `dry_run.discard`: press `Escape`, click role button name "Discard" (optional, 3 s),
+  click aria-label "Dismiss" (optional). Output `post_id` etc. from `vars.mine.row.*`, `verified` value true.
+- **delete_scheduled_post**: page check → `open_scheduled` → `loaded` → `posts` extract (as list, `max` 100) →
+  `target` pick `post_id` `{input.post_id}` (`equals`), `max_rows` 100 (not `required`) → `menu` (when
+  `{"var": "target.row"}`) click the row's menu `[data-urn='{input.post_id}'] button[aria-label*='more' i]` /
+  `[componentkey='{input.post_id}'] button[aria-label*='more' i]` → `delete_item` click role menuitem name "Delete"
+  → `confirm` wait_for `[role='alertdialog'], [role='dialog']` with text "Delete" → `commit` click role button
+  name "Delete" (exact) in that dialog, `"commit": true` → `rest` pace → `verify`: goto the scheduled list →
+  `loaded` → `posts` → `gone` pick `post_id` `{input.post_id}`, `absent: true`; every step from `menu` to `verify`
+  carries `when: {"var": "target.row"}`; message
+  "the delete was submitted but the post is still listed". Output `deleted` from `vars.target.found`,
+  `already_absent` from `vars.target.absent`. An absent id therefore clicks nothing and succeeds (A92);
+  `dry_run.discard`: click role button name "Cancel".
+
+### P5.12 Server changes in one place (no migration)
+
+- **No migration** (A85): evidence is a `job_events` row (`type` is a free `String(32)`), the dry-run preview lives
+  in `action_versions.preview` (JSON), the write cap is counted from `jobs`, write records are unchanged. `alembic
+  check` stays clean and the head stays `0007`.
+- `site_calls`: `write` → `_write_local` (P5.5); `dry_run(tenant_id, site_id, name, version, body, caller_email,
+  caller_is_admin)` (P5.7); `_local_answer` gains the write mapping and `capture`.
+- `runners`: `PLAN_LEVEL = 3`; `_runner_job` adds `write` for `site_write` jobs; `report_progress` → `(cancel,
+  commit)` (P5.6; the route returns `commit` only when asked); `complete(…, capture=None)`, `fail(…, committed=None,
+  capture=None)` finalize the write record or the dry-run preview in the same session; `_expire` finalizes write
+  records; `_clean_capture` and the evidence event (P5.9).
+- `pacing`: `WRITE_DAILY_CAP`, `check_write_cap` (P5.8).
+- `sites`: the four `PLAN_ACTIONS`, seeding with `local_write_problem` for writes, `run_on_problem` and
+  `_lock_problem` for local writes (P5.4), `version_public` adds `write_summary` for a write plan, the contract of a
+  local write (P5.5).
+- `routes_v2`: `POST …/versions/{n}/dry-run` (session tenant admin or API key: `require_admin(p,
+  allow_service=True)`); `write` passes `caller_email` and sets `Retry-After` like `read`.
+- `routes_runner`: `progress` returns `commit`; `complete` and `fail` pass `capture` (and `committed`).
+- `routes_jobs`: the two evidence endpoints; `job_events` skips `evidence` rows.
+
+### P5.13 Dashboard
+
+- **Lock dialog** (site page action panel, a local write action): above the existing text, "This version writes on
+  LinkedIn **as a company page**, from the runner of the person each call names (`run_as`), on the page each call
+  names (`page`); that person must administer it." Then `write_summary`: what it commits ("clicks **Schedule** in
+  the post composer", the commit step's `describe()`), what it types (each `type` step: target and which input), what
+  it attaches, and that it verifies by re-reading the scheduled list. Then the version's last dry run: ok or failed,
+  when, by whom, the `shown` values (identity, text, scheduled line), a link to its job; or a warning "this version
+  was never dry-run: run one first".
+- **Dry run** button on each version row of a local write action (tenant admins): a form with one field per input
+  (as "Test your runner"; `scheduled_at` as a `datetime-local` field sent with the browser's offset), on their own
+  runner, `timeout_s: 25` then job polling (A36). Shows `stopped_at`, `would_commit`, `shown`, the screenshot, and
+  on failure the error code and message.
+- **Job page** (`/app/jobs/{id}`): for a job whose result has `capture`, a **Failure evidence** card (title
+  "Dry-run snapshot" for a dry run): step, code and message, the quoted page text, the screenshot
+  (`<img src="/v1/jobs/{id}/evidence/screenshot">`), the DOM excerpt in a collapsed `<pre>` (shown as text, never
+  rendered as HTML), and "kept 14 days" (a 404 shows "evidence expired"). For a local write: the write status
+  (`succeeded` / `outcome_unknown` / `failed`) and "the commit click happened: yes / no".
+- `/app/runners` **Add local runner** modal adds one sentence: "Your workspace can also schedule and delete posts on
+  LinkedIn company pages you administer, through this runner." **Test your runner** lists local **lookups** only
+  (a write is dry-run from its site page, A93);
+  friendly texts for `not_page_admin`, `identity_mismatch`, `commit_unconfirmed`, `verify_failed`, `outcome_unknown`
+  ("it may have been scheduled: check the page's scheduled posts before trying again") and `limit: "writes"`.
+- `lib/api.ts`: `dryRun(site, action, version, body)`, `jobEvidence(id)`, the `DryRun`, `Capture`,
+  `WriteSummary` and preview types, `commit`/`write` result fields. The "Queue while offline" switch and the
+  "Failures and repair" card stay labelled stubs.
+
+### P5.14 The fake LinkedIn company-admin site
+
+`tests/fake_linkedin.py` dispatches the admin routes to a new `tests/fake_linkedin_admin.py` (the page builders and
+the pages' state), written from scratch in LinkedIn's style (generated-looking class names, no `h1`, anchors on
+`data-testid`, `componentkey`/`data-urn`, ARIA roles and labels, visible text and hrefs). Nothing is downloaded.
+
+- **State and knobs** (`FakeLinkedIn` attributes, also `POST /__control/pages` with JSON): `pages` = `{page_id:
+  {"slug", "name", "role": "super_admin" | "content_admin" | "analyst" | None}}`, default smallTech-like `{"90001":
+  {"slug": "smalltech-test", "name": "SmallTech Test", "role": "content_admin"}, "90002": {"slug": "othercorp",
+  "name": "OtherCorp", "role": None}, "90003": {"slug": "viewonly", "name": "ViewOnly", "role": "analyst"}}`;
+  `scheduled[page_id]` = seeded posts (one with an image, one with a video, one with a link card, one with a
+  document, one with no "Created by" line, one with a long text behind "…see more"); `admin_layout` `"a"` (the first
+  alternatives) or `"b"` (only later alternatives, to prove the fallbacks); `admin_rail` (true: pages in the feed's
+  aside; false: only in the Me menu); `tz` (the zone the pages show and read times in; default the machine's).
+- **Routes:** `/feed/` gains the pages aside; the Me button opens a `[role='menu']` with the same links.
+  `/company/<slug|id>/admin/` → 302 `/company/<id>/admin/dashboard/` for an admin or an analyst (an analyst's view has
+  no create control); 302 `/company/<slug>/` (the public page) for `role: None` and for an unknown page.
+  `/company/<id>/admin/page-posts/scheduled/` the list (or "No scheduled posts"); the composer dialog (identity line
+  with the page name, the contenteditable textbox, a `@`-typeahead `[role='listbox']` that inserts "@Mention Person"
+  when Enter is pressed while it is open, "Add media" with an `input[type=file]` and a media editor with "Next", the
+  clock button, the scheduler dialog with `Date` (`MM/DD/YYYY`) and `Time` (`h:mm A`, quarter hours) fields that show
+  LinkedIn-like errors for a time under 1 hour or over 3 months ahead, "Next", the "Scheduled for …" line and the
+  "Schedule" button); the delete confirm dialog; "Dismiss" → "Discard post?" with "Discard" and "Save as draft".
+  Scheduling is `POST /voyager/api/scheduled-posts` from the page (stores a post `urn:li:share:7<n>` and answers);
+  deleting is `DELETE /voyager/api/scheduled-posts/<urn>`. `/__assets/test.png` (a valid small PNG),
+  `/__assets/not-image.txt` (`text/plain`), `/__assets/fake.png` (`image/png` with HTML bytes), `/__assets/big.png`
+  (6 MB) serve the image tests.
+- **Failure knobs** (`fail(stage, kind)`, `POST /__control/fail`): before commit: `no_schedule_button` (the composer
+  never shows "Schedule"), `time_rejected` (the scheduler always shows its error), `identity_personal` (the composer
+  shows the person, not the page); after commit: `server_500` (the POST stores nothing and answers 500; the dialog
+  shows "Something went wrong"), `hang` (the POST stores the post and never answers within 60 s), `hidden` (stored
+  but left out of the list, so verify fails), `rate_limit` (the POST answers 429: the latch, `site_rate_limited`
+  after the click). `safety("captcha")` and `safety("checkpoint")` of Phase 3 also hit the admin pages; a new
+  `safety("captcha_on_composer")` shows the captcha iframe when the composer opens (a safety page mid-write, before
+  commit).
+- **Inspection:** `scheduled_posts(page_id)`, `commits()` (every schedule/delete POST or DELETE received),
+  `discards()` and `drafts()` (composer closes), `clicks()` gains the labels `commit_schedule`, `commit_delete`,
+  `open_composer`, `discard`, `mention_picked`; `reset()` restores the defaults.
+
+### P5.15 Zero AI, proved
+
+`core/when.py` and `agent/evidence.py` are standard library (plus the Playwright page they are given); the agent's
+import-set test (P2.8) adds `scraper0.agent.evidence` and still forbids every module it forbade. `local_write_problem`
+refuses AI and captcha steps like `local_problem`; `complete` still refuses `stats.ai_calls` ≠ 0 for every local job,
+writes and dry runs included. No step of the four plans can call AI, and no LLM key is needed by any Phase 5 path or
+test.
+
+### P5.16 Riskiest selectors and the live gate
+
+Written from knowledge of LinkedIn, proven only on the fixture (A91). Most likely to need a live pass, in order:
+1. **The admin URL redirect and the create-post control** (`admin_check`): whether `/company/<slug>/admin/` lands on
+   `/company/<id>/admin/…`, and which control marks posting rights.
+2. **The scheduled-posts view**: its URL (`/admin/page-posts/scheduled/`, or a "Scheduled" filter, or only the
+   composer's "View all scheduled posts" modal), the row container, and where a row carries its id (`data-urn`,
+   `componentkey`, an edit link): `post_id` is the riskiest field.
+3. **The scheduler dialog**: the date field's format (it may follow the account's language), the time field (a
+   typed combobox or a pick list), and the "Next" / "Schedule" labels.
+4. **The pages list** of `list_admin_pages` (the feed aside versus the Me menu) and whether it shows slugs.
+5. **The composer's identity line** for a page, the "Add media" flow, and whether closing a composer leaves a draft
+   (A90).
+6. The shown-time formats `scheduled_at` is parsed from, and the delete menu's labels.
+
+**The human live gate** (after the precondition: the user's account administers smallTech's page with the right to
+create and manage posts; nothing is published, ever):
+1. `list_admin_pages` → smallTech's page is listed (note whether `slug` is filled).
+2. `list_scheduled_posts` with its slug, then with its numeric id → the same page object and the same posts as
+   LinkedIn's own scheduled view.
+3. Lock `schedule_post`; **dry run** it from the dashboard with a clearly marked text ("scraper0 test post, please
+   ignore") and a time 10 days ahead → it stops before "Schedule": the snapshot shows the page as author, the text
+   and the "Scheduled for …" line; LinkedIn's scheduled view and drafts show nothing new (A90).
+4. Schedule that one test post by curl with an `Idempotency-Key`, `timeout_s: 0`, a time 10 days ahead → 202, then
+   the job `succeeded` with `post_id`; repeat the key → `replayed: true`, no second post.
+5. `list_scheduled_posts` and LinkedIn's own view → the test post is there at the right local time.
+6. `delete_scheduled_post` with its `post_id` → `deleted: true`; again → `already_absent: true`, nothing clicked.
+7. `list_scheduled_posts` → it is gone, and the other scheduled posts are untouched.
+8. `list_scheduled_posts` naming a page the account does not administer → 422 `not_page_admin` with a screenshot on
+   the job page.
+9. Every job of steps 1 to 8: `GET /v1/jobs/{id}` and `…/evidence` contain no `li_at`, `JSESSIONID`, `ajax:` or
+   csrf value.
+
 ## Later phases (outline; details land in this file when each phase is specified)
 
 - **sales0 adopts the contract (Phase 4, in the sales0 repo).** [sales0-integration.md](sales0-integration.md).
-- **Scheduled posts on a LinkedIn company page for content0 (Phase 5).** Acts as a LinkedIn **company page** the
-  signed-in person administers, never as the person; three plans on `linkedin-com`, built in this order (the
-  user's decision, 2026-12-23; [roadmap.md](roadmap.md) "Phase 5" has the fields, slices and gate):
-  1. `list_scheduled_posts` (lookup): the page's scheduled posts, each `{post_id, text, scheduled_at, author,
-     media, edit_url}`.
-  2. `schedule_post` (write): `{page, text, scheduled_at, link?, image_url?}` scheduled for a future time; a
-     `verify` re-read returns the new `post_id`. Publishing now is secondary.
-  3. `delete_scheduled_post` (write): `{page, post_id}`; an id already gone returns `already_absent` with nothing
-     clicked.
-
-  The caller names the page per call (`page`: company slug or numeric id) and the person (`run_as`); smallTech's
-  page is the first user. Each plan first checks, in the page's admin view, that the person administers that page
-  (else `not_page_admin`, nothing done); `list_admin_pages` lists the pages they administer. Only an admin-locked
-  write version runs, and a dry run goes up to, never into, the commit step. The commit rule crosses the wire: the
-  runner posts `progress {"data": {"submit_started": true}}` and waits for its 200 before the commit click, so a
-  crash, a safety stop or silence after it is `outcome_unknown` (existing `write_records` and `Idempotency-Key`
-  semantics); never retried, never queued (A7). The plans are level 2 with the LinkedIn `safety` block and share the
-  person's call interval, page budget and cool-downs with every other caller; write plans add only typing into the
-  composer and scheduler, a file attach, one `commit` step and a `verify` step (reads still never type). Failures
-  carry the failed step, the reason, the page text the plan runner already quotes, a screenshot and a DOM excerpt.
-  Live testing waits on a precondition: the user's LinkedIn account is not yet an admin of smallTech's page.
+- **Scheduled posts on a LinkedIn company page for content0 (Phase 5):** specified above,
+  [Phase 5](#phase-5-scheduled-posts-on-a-linkedin-company-page-content0).
 - **Learn, repair and queue (Phase 6).** [agent.md](agent.md); [Queuing](#queuing).
 
 ## Security notes
@@ -2029,6 +2614,14 @@ captcha steps; a LinkedIn safety page is a stop, never something to solve. `comp
   hooks are in-page, so a page script could in principle bypass them (an accepted limit, P3.3). It stops at the first
   LinkedIn safety page and the server pauses that person's reads (P3.5, P3.6). The page budget, the call interval,
   the in-call pace and the cool-downs hold for every caller of a person's account together.
+- From Phase 5 a plan can **write** as a LinkedIn company page the person administers: type text that comes only
+  from the call's input, attach one image downloaded on the machine through the SSRF guard, and click one commit
+  control, only after the server has recorded that the click is about to happen (P5.6). A write runs only from an
+  admin-locked version; a dry run of any version never clicks the commit control. Writes are capped at 10 a day per
+  person on LinkedIn on top of the read limits. Write failures and dry runs carry a viewport screenshot and a
+  redacted DOM excerpt, kept 14 days; a screenshot cannot be redacted pixel by pixel (A86). An API key of the
+  tenant can schedule and delete posts on any page a paired member administers: pairing a runner lets the workspace
+  act as that person's pages, and the pairing modal says so.
 
 ## Assumptions
 
@@ -2188,3 +2781,45 @@ company page text and keeps the Phase 2 reads; "the runner caps page loads"; pos
 > **Assumed (A73):** `GET /v1/runners` shows each runner's page loads today and any active cool-down per site (`Runner.pacing`), visible to every member and API key of the tenant like `sessions` (A27): it shows how much a person's account was used, not what was read.
 
 > **Assumed (A74):** No new cloud resource: page budgets, cool-downs and streaks are columns of `runner_pacing` (migration `0007_page_budget`), outputs live in `jobs.result` as before.
+
+Phase 5 (A75 on). The user decided (2026-12-23): list, then schedule, then delete scheduled posts of a configurable
+company page; smallTech's page first; no personal posting; publishing now secondary. The account is not yet an
+admin of smallTech's page, so Phase 5 is built and gated on the fixture.
+
+> **Assumed (A75):** The Phase 5 plan-language additions make a plan **level 3**, not level 2 as the roadmap outline said: a Phase 3 agent validates unknown extract-field options without complaint and would run `list_scheduled_posts` while silently ignoring `datetime`, `kinds` and `drop_re`. The agent declares `plan_level: 3`; a level-3 job claimed below it fails `runner_outdated` (P3.8's rule); the protocol stays 1 (A53, A65).
+
+> **Assumed (A76):** "Administers the page with posting rights" means: `/company/{page}/admin/` stays an admin view (LinkedIn redirects a slug to `/company/<numeric id>/admin/…`) and shows a create-post control; otherwise `not_page_admin` (422 `action_failed`, nothing done, the write record `failed`). An analyst (admin view, no create control) and an unknown page get the same answer. The page's numeric id comes from that URL, its slug from the "View as member" link (null when absent).
+
+> **Assumed (A77):** `list_admin_pages` reads the pages the feed's side rail lists, else the "Me" menu, one page load; LinkedIn's admin links carry numeric ids, so `slug` is usually null there (each per-page action returns both). Reading every page's slug would cost one page load per page.
+
+> **Assumed (A78):** LinkedIn's scheduler window is taken as **at least 60 minutes and at most 90 days ahead, on quarter hours** (from public knowledge of its "up to 3 months" limit and its 15-minute time list; not checked live). The server enforces it (422 `invalid_input`), the runner re-checks with a 15-minute grace on the lower bound, and the page's own refusal is a clean pre-commit failure. All three numbers are plan input settings (`datetime_window`), changeable by a new draft.
+
+> **Assumed (A79):** The runner converts times in the machine's local zone, which is the zone its Chrome shows LinkedIn in; inputs need an explicit offset and are queued as UTC; read-back times carry the runner's offset; a shown time without a year takes the year that is not more than one day in the past. Date and time are typed as `MM/DD/YYYY` and `h:mm A` (English), set in the plan.
+
+> **Assumed (A80):** The commit handshake is a `progress` call with `{"submit_started": true}` answered `{"commit": true}` only after the write record's `submit_started` is stored (and never when the job's cancel flag is set); the runner tries 3 times within 10 s, clicks only on that answer, and otherwise fails `commit_unconfirmed` with nothing clicked. The runner's `committed: false` is trusted (it clicks only after the confirmation); silence after the handshake is `outcome_unknown`; a cancel after the click is ignored.
+
+> **Assumed (A81):** A local write whose `timeout_s` passes (or is 0) answers 202 `running` and keeps its record `running`, instead of the cloud write's 409 `outcome_unknown` on timeout: the server sees the runner's heartbeats and handshake, so "still running" is known, and a call can take up to 10 minutes. A replay of the key returns the stored state.
+
+> **Assumed (A82):** A local write verifies inside its own run (a `verify` step re-reading the scheduled list), not with another action's job (the cloud `verify: {action, input}` is refused for local writes): a second job would cost another claim, interval and page budget and could be refused. A commit whose verify does not find the result is `outcome_unknown` (`verify_failed`), never retried.
+
+> **Assumed (A83):** A dry run is `POST …/versions/{n}/dry-run`, by a tenant admin in the dashboard on their own runner, or by an API key naming `run_as`; it runs any version up to the commit step, never calls the handshake or clicks, discards the composer, counts like a read (not toward the write cap), and stores its outcome as the version's `preview.dry_run`. Locking does not require one (the roadmap's human test locks first); the lock dialog warns when there is none.
+
+> **Assumed (A84):** Writes share the person's LinkedIn interval (20 s), calls cap, page budget, cool-downs and error streak with every reader, and add a daily cap of **10 writes per person on LinkedIn** (100 elsewhere), counted when queued, dry runs excluded, not configurable in Phase 5, exact under concurrency through a row lock on `runner_pacing`. content0 schedules a few posts a week; 10 leaves room for test posts and cleanup.
+
+> **Assumed (A85):** No migration in Phase 5: evidence is a `job_events` row of type `evidence` (purged at 14 days like every event), the dry-run preview is `action_versions.preview`, the write cap is counted from `jobs`, and `write_records` is unchanged. No bucket (A17 kept).
+
+> **Assumed (A86):** Screenshots and DOM excerpts are captured only for local write jobs and dry runs (reads keep "no screenshot, no HTML"): a viewport JPEG ≤ 400 KB, a DOM excerpt ≤ 64 KB with scripts and styles removed and `Redactor.html` applied on the machine and again on the server, page text ≤ 2,000 characters. Pixels cannot be redacted; tokens are never drawn, overlays named in `evidence.hide` are hidden first, and the window is the runner's own: accepted.
+
+> **Assumed (A87):** Post text is typed with the keyboard in small jittered chunks (30–110 ms a character), newlines as Enter, a mention or hashtag typeahead dismissed with Escape before each newline, so `@name` and `#tag` stay plain text (no tagging in Phase 5); at most 3000 characters (LinkedIn's limit), control and bidi-override characters refused; the typed text is checked against the input before scheduling. A `link` is typed on its own line after the text and LinkedIn draws its preview; with an image as well, LinkedIn shows the image.
+
+> **Assumed (A88):** One image per post, downloaded on the runner (not by the server) through the same SSRF guard as pages, ≤ 5 MB, JPEG/PNG/GIF/WebP by content type and magic bytes, no cookies sent, deleted after the run. The download shows the image host the person's IP address; callers should use their own storage.
+
+> **Assumed (A89):** Publishing now (`publish_now`) is deferred out of Phase 5 (roadmap "Deferred (not planned)"): content0 needs scheduling; a later plan can reuse the composer steps with "Post" as the commit.
+
+> **Assumed (A90):** Closing the composer after a dry run ("Dismiss" → "Discard") leaves no draft on LinkedIn; if the live gate shows a draft, the plan's `dry_run.discard` is adjusted, never the commit rule.
+
+> **Assumed (A91):** The four plans' selectors and URLs (the admin view, the scheduled-posts view, the composer, the scheduler, the delete menu) are written from knowledge of LinkedIn and proven only on a synthetic fixture (A52's method); P5.16 lists the riskiest, which the live gate checks once the account administers smallTech's page.
+
+> **Assumed (A92):** A scheduled post's `post_id` is opaque, whatever the list row carries (a `data-urn`/`componentkey`, else the id in its edit link). Deleting an id that is not listed succeeds with `already_absent: true` and clicks nothing, so cleanup is safe to repeat; a list cut at 100 rows refuses (`plan_failed`) rather than claim an id is absent.
+
+> **Assumed (A93):** The runners page's **Test your runner** card lists lookups only; local writes are tried through a dry run on their site page, and called for real only through `/v2` with an `Idempotency-Key`.
