@@ -717,7 +717,8 @@ when it is exactly `[redacted]` (a value that merely starts with the marker is r
 1. **Secret names** (`is_secret_name`, case-insensitive; a leading `__Secure-` or `__Host-` is ignored):
    - the exact names `cookie`, `set-cookie`, `authorization`, `proxy-authorization`, `li_at`, `li_rm`, `li_a`,
      `liap`, `bcookie`, `bscookie`, `lidc`, `jsessionid`, `phpsessid`, `asp.net_sessionid`, `connect.sid`, `sid`,
-     `ssid`, `hsid`, `apisid`, `sapisid`, `sessid`, `sidstring`, `_csrf`, `authenticity_token`, `x-li-identity`;
+     `ssid`, `hsid`, `apisid`, `sapisid`, `sessid`, `sidstring`, `_csrf`, `authenticity_token`, `x-li-identity`,
+     `li-identity`, `x-li-pem-metadata`, `x-restli-csrf`, `x-li-session`, `li_theme_set`;
    - any name whose letters and digits, joined and lower-cased, contain `csrf`, `xsrf`, `token`, `secret`,
      `password`, `passwd`, `sessionid`, `apikey`, `accesskey`, `privatekey`, `authorization`, `authenticity`,
      `jsessionid` or `cookie` (so `csrfToken`, `loginCsrfParam`, `x-csrf-token`, `access_token`, `apiKey`);
@@ -733,9 +734,24 @@ when it is exactly `[redacted]` (a value that merely starts with the marker is r
    - `name=value` (cookie strings, inline scripts: `csrfToken = "…"`);
    - JSON-style `"name": "value"` with the quotes written as `"`, `\"`, `&quot;`, `&#34;`, `&#x22;` or `\u0022`
      (inline JSON and LinkedIn's `<code>` data blobs);
-   - `name: value` in free text when the value is token-shaped (8 or more characters of the token alphabet
-     `[A-Za-z0-9+/=_.:~-]`), e.g. a header dump in a failure message; ordinary prose such as `Password: tips` is
-     not touched.
+   - `name: value` in free text (a header dump in a failure message), with two strengths. Names are compared
+     normalised: a leading `__Secure-`/`__Host-` dropped, camelCase split with `_`, lower-cased, `-`, `.` and
+     space written `_` (`csrfToken` = `csrf_token`, `X-Li-Identity` = `x_li_identity`).
+     - A **strong** name loses ANY non-empty value (here, and in `name=value` and JSON/JS pairs as above): `token`,
+       `authorization`, `proxy_authorization`, `cookie`, `set_cookie`, `session`, `sessionid`, `session_id`,
+       `password`, `passwd`, `secret`, `api_key`, `apikey`, `access_token`, `refresh_token`, `id_token`, `li_at`,
+       `jsessionid`, `li_rm`, `bcookie`, `bscookie`, `x_li_identity`, every exact name of rule 1 (normalised); any
+       name ending `_token`, `_secret`, `_password`, `_passwd`, `_apikey`, `_api_key`, `_sessionid` or
+       `_session_id`; any name containing `csrf` or `xsrf`.
+     - A **weak** label is any other secret name (`auth`, `otp`, `sig`, `signature`, `bearer`, `pwd`, …), or a
+       strong name that is an ordinary word (`token`, `session`, `password`, `passwd`, `secret`, `cookie`,
+       `authorization`) with another word before it on the line (`My session: …`). It loses only a token-shaped
+       value: 8 or more characters of `[A-Za-z0-9+/=_.:~%-]` AND (a digit, or one of `+/=_~%`, or 20 or more
+       characters, or a lower-case letter directly followed by an upper-case one), a trailing `.` or `:` not
+       counted. A value that already contains `[redacted]` is replaced whole.
+   - `Authorization: <Scheme> <credentials>` (also `Proxy-Authorization`) anywhere in a line keeps the scheme word
+     and replaces the credentials; a `Cookie:`/`Set-Cookie:`/`Authorization:` header line loses everything after
+     the colon (an authorization scheme word is kept).
 4. **Exact values**: every string in `secrets` of at least `MIN_SECRET_CHARS` characters, wherever it appears,
    also percent-encoded (upper- and lowercase hex), with JSON `\/` escaping, and as HTML numeric entities (a
    base64-encoded copy is not searched for; accepted limit, A40). For a job the agent passes the render's
@@ -743,19 +759,27 @@ when it is exactly `[redacted]` (a value that merely starts with the marker is r
    cookies whose name is a secret name, or whose value is at least 16 characters with no whitespace and at least
    one letter and one digit; quoted values are added with and without their quotes). These values are read on the
    machine and never sent, logged or stored.
-5. **URLs** (`url()`, and every `http(s)://…` run inside free text, also JSON-escaped as `https:\/\/…`): userinfo
-   is removed (`https:\/\/u:pw@host` too); a `;jsessionid=…` path parameter is removed, keeping the query; each
+5. **URLs** (`url()`, and every `http(s)://…`/`ws(s)://…` run inside free text, also JSON-escaped as
+   `https:\/\/…`; a run ends at whitespace or a quote in any spelling: `"`, `\"`, `&quot;`, `&#34;`, `\u0022`):
+   userinfo is removed at every occurrence (`wss://u:pw@host`, protocol-relative `//u:pw@host`,
+   `https:\/\/u:pw@host`); a `;jsessionid=…` path parameter gets `[redacted]`, keeping the query and fragment; each
    query and fragment parameter with a secret name gets `[redacted]` as its value; then rules 2–4 apply to the rest. Evidence URLs,
    progress messages, final URLs and captured call URLs all go through this.
 6. **HTML** (`html()`): in every `<input>` tag of `type="hidden"`, the `value` is replaced when its `name` or `id`
    is a secret name, or when the value matches rule 2, or when it is a token-like run of 16 or more
    `[A-Za-z0-9+/=_:.-]` characters; in every `<meta>` tag whose `name`, `property` or `http-equiv` is a secret
-   name (`csrf-token`, `_csrf`), the `content` is replaced; then `text()` runs on the whole document.
+   name (`csrf-token`, `_csrf`), the `content` is replaced; in every `<textarea>` whose `name` or `id` is a secret
+   name (`<textarea name=csrf>`), the content is replaced; then `text()` runs on the whole document.
 7. **Structured data** (`value()`, used for bodies that parse as JSON, plan output, evidence): a key that is a
    secret name gets `[redacted]` whatever its value (object, list or scalar); other strings go through `url()` when
    they start with `http://` or `https://`, else `text()`.
 8. **Headers** (`headers()`): a header with a secret name is dropped (as `clean_headers` does); other string
    values go through `text()`, non-string values through `value()`; input that is not a mapping returns `{}`.
+9. **Hostile input**: every pass runs in linear time (no backtracking blow-up on crafted pages). Tags are read
+   quote-aware (a `>` inside a quoted attribute does not end the tag) and at most 65,536 characters long: a longer
+   tag is `[redacted]` through its `>`, and an unterminated `<input`/`<meta`/`<textarea` is `[redacted]` to the end
+   of the string. A harmless pair's value is searched for pairs inside it at most 4 levels deep (deeper:
+   `[redacted]`). A string still changing after 6 passes becomes `[redacted]`.
 
 `Redactor` never raises (`headers()` included): a string it fails to process becomes `[redacted]` (fail closed).
 It is idempotent (`r.text(r.text(x)) == r.text(x)`) and leaves text with no secret in it byte for byte unchanged.
@@ -1459,7 +1483,7 @@ Phase 2 (A38 on).
 
 > **Assumed (A39):** A local plan returns only its extract output, the session flag, the redacted final URL and the network calls it declares in `capture` (default none): no HTML, no screenshot, no headers, no request bodies. A render action is refused, at create and at call (`signed_in_site`, no job), on a site that has a sign-in, defined as: any version of any plan action of the site has a `session` step. This also covers SmartOne BLR, whose report plan logs in.
 
-> **Assumed (A40):** Redaction is best effort pattern matching that errs toward removing data: secret names, value shapes, name-value pairs, hidden inputs and meta tags, plus the exact values of the profile's session cookies (also percent-encoded, `\/`-escaped and as HTML numeric entities; a base64-encoded copy is not searched for, an accepted limit). It is thorough for known token forms but not a proof that no private value can ever pass. LinkedIn's value shapes (`ajax:<digits>` for JSESSIONID and CSRF, `AQ[A-Z]…` for `li_at` and similar blobs) come from public knowledge, not from inspecting a live session. Redacting a harmless value that happens to match is accepted.
+> **Assumed (A40):** Redaction is best effort pattern matching that errs toward removing data: secret names, value shapes, name-value pairs, hidden inputs and meta tags, plus the exact values of the profile's session cookies (also percent-encoded, `\/`-escaped and as HTML numeric entities; a base64-encoded copy is not searched for, an accepted limit). It is thorough for known token forms but not a proof that no private value can ever pass. LinkedIn's value shapes (`ajax:<digits>` for JSESSIONID and CSRF, `AQ[A-Z]…` for `li_at` and similar blobs) come from public knowledge, not from inspecting a live session. Redacting a harmless value that happens to match is accepted, e.g. `Session: Keynote` → `Session: [redacted]`, `Password: tips` → `Password: [redacted]` (strong names lose any value), the value of a `session_redirect=` pair, and long all-caps words starting `AQ` followed by a capital (the `li_at` shape). Accepted gaps: double-encoded query values (only one level of percent-decoding is searched), secret-looking path segments (only `;name=value` path parameters are), and base64-encoded copies of exact values.
 
 > **Assumed (A41):** A plan can run locally only when it is a lookup with no AI or captcha step, no `auth` fields and no `upload` step (`local_problem`); a plan whose session has a `sign_in` descriptor and no `login` steps can run only locally (`cloud_problem`). Both are checked at lock and at `PATCH`, and again on the server at call and on the runner at claim.
 

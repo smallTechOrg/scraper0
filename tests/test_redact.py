@@ -112,7 +112,7 @@ def test_bare_name_colon_value_in_prose():
     s = "My password: tips for a strong one. Our session: Q&A with the team."
     assert GENERIC.text(s) == s
     assert GENERIC.text("Password: tips for a strong one. Session: Q&A with the team.") == (
-        "Password: [redacted] for a strong one. Session: [redacted]&A with the team.")
+        "Password: [redacted] for a strong one. Session: [redacted] with the team.")   # the whole run goes
 
 
 # ------------------------------------------------------------------ rule 4: exact values
@@ -722,3 +722,142 @@ def test_idempotent_on_random_input():
         for fn in fns:
             once = fn(s)
             assert fn(once) == once, (fn.__name__, s, once)
+
+
+# ------------------------------------------------------------------ final audit of slice R: strong values whole
+
+@pytest.mark.parametrize("s,want", [
+    ("password: p@ssw0rd!", "password: [redacted]"),
+    ("password:\tp@ss", "password:\t[redacted]"),
+    ("password: p\\@ss", "password: [redacted]"),
+    ("password: #abc123", "password: [redacted]"),
+    ("secret: *abc*", "secret: [redacted]"),
+    ("secret: (abc)", "secret: [redacted]"),
+    ("token: !abc", "token: [redacted]"),
+    ("password: пароль123", "password: [redacted]"),
+    ("secret: été123", "secret: [redacted]"),
+    ("token: 'unterminated", "token: [redacted]"),
+    ("(session: abc)", "(session: [redacted])"),                    # an unbalanced closer stays
+    ("x \"password: abc\" y", "x \"password: [redacted]\" y"),        # a closing quote stays
+    ("token: abc, next", "token: [redacted], next"),
+    ('{"token":12345,"x":1}', '{"token":[redacted],"x":1}'),          # JSON: the value ends at `,`
+    ('{"csrfToken":"abc","x":1}', '{"csrfToken":"[redacted]","x":1}'),
+    ("<td>password: abc</td>", "<td>password: [redacted]</td>"),      # a tag after the value stays
+])
+def test_strong_colon_value_goes_whole(s, want):
+    out = GENERIC.text(s)
+    assert out == want
+    assert GENERIC.text(out) == out
+
+
+@pytest.mark.parametrize("s,want", [
+    ("password=(abc)", "password=[redacted]"),
+    ("password={abc}", "password=[redacted]"),
+    ("token=[abc]", "token=[redacted]"),
+    ("password=<abc>", "password=[redacted]"),
+    ("password=(a b)", "password=[redacted] b)"),                     # through the next whitespace
+    ("token=`a b` x", "token=`[redacted]` x"),
+    ("password=p&ss", "password=[redacted]"),
+    ("token=abc&page=2", "token=[redacted]&page=2"),                  # query-string splitting kept
+    ("token=abc&amp;page=2", "token=[redacted]&amp;page=2"),
+    ("a=1&amp;b=2&amp;c=3&amp;d=4&amp;e=5&amp;f=6", "a=1&amp;b=2&amp;c=3&amp;d=4&amp;e=5&amp;f=6"),
+])
+def test_strong_pair_value_starting_with_bracket_or_holding_amp(s, want):
+    out = GENERIC.text(s)
+    assert out == want
+    assert GENERIC.text(out) == out
+
+
+@pytest.mark.parametrize("s,want", [
+    ("csrf-token=&#97;bc", "csrf-token=[redacted]"),
+    ("token: &#97;bc123", "token: [redacted]"),
+    ("token: a&amp;b", "token: [redacted]"),
+    ("csrf=a&amp;b", "csrf=[redacted]"),
+    ("csrf=a&#x62;c", "csrf=[redacted]"),
+    ("csrf=a&lt;b", "csrf=[redacted]"),
+    ("csrf=a&quot;b", "csrf=[redacted]&quot;b"),                      # a quote entity still ends the value
+    ("Auth: &#65;bcdefgh1", "Auth: [redacted]"),                      # weak name, entity inside a token
+])
+def test_entity_split_values_go_whole(s, want):
+    out = GENERIC.text(s)
+    assert out == want
+    assert GENERIC.text(out) == out
+
+
+@pytest.mark.parametrize("s,want", [
+    ("PassWord: hunter", "PassWord: [redacted]"),
+    ("PASSWORD: hunter", "PASSWORD: [redacted]"),
+    ("pass_word: hunter", "pass_word: [redacted]"),
+    ("SECRET_KEY: abcdefgh", "SECRET_KEY: [redacted]"),
+    ("secret_key: s3cr", "secret_key: [redacted]"),
+    ("secretKey: x", "secretKey: [redacted]"),
+    ("x_li_identity: abc", "x_li_identity: [redacted]"),
+    ("X_LI_IDENTITY=abc", "X_LI_IDENTITY=[redacted]"),
+    ("{ token : `abc` }", "{ token : `[redacted]` }"),
+    ("{ token : `a b c` }", "{ token : `[redacted]` }"),
+    ("curl -H 'Authorization: Token abc' x", "curl -H 'Authorization: Token [redacted]' x"),
+    ('curl -H "Authorization: Bearer abcdefgh1" x', 'curl -H "Authorization: Bearer [redacted]" x'),
+])
+def test_strong_names_normalised_and_quoted_forms(s, want):
+    out = GENERIC.text(s)
+    assert out == want
+    assert GENERIC.text(out) == out
+
+
+def test_x_li_identity_spellings_are_secret_names():
+    for n in ("x_li_identity", "X_LI_IDENTITY", "x.li.identity", "x-li-identity"):
+        assert is_secret_name(n), n
+
+
+@pytest.mark.parametrize("s", [
+    "ajax&colon;5739216180428870563", "ajax:&#53;739216180428870563", "ajax:&#x35;&#x37;39216180428870563",
+    "ajax&#58;&#53;&#55;&#51;&#57;&#50;&#49;", "AJAX&COLON;5739216180428870563",
+])
+def test_ajax_shape_with_entities(s):
+    out = GENERIC.text(s)
+    assert out == MARK
+    assert GENERIC.text(out) == out
+
+
+@pytest.mark.parametrize("prose", [
+    "My password: Use a strong passphrase", "Secretary: Jane", "Note: (see above)", "ratio: 3:4",
+])
+def test_final_audit_keeps_prose(prose):
+    assert GENERIC.text(prose) == prose
+
+
+@pytest.mark.parametrize("s", [
+    "password: " + "p@ss!" * 200000, "password=" + "(" * 1000000, "token=" + "&a" * 500000,
+    "token=" + "&amp;" * 200000, "token: " + "&#97;" * 200000, "x: " + "\"" * 1000000,
+    "token: \"" * 140000, "{\"token\":" * 100000, "ajax&colon;" * 90000, "a=" + "&aaaa" * 200000 + "=",
+])
+def test_final_audit_megabyte_inputs_are_linear(s):
+    for fn in (GENERIC.text, GENERIC.html):
+        out = _timed(fn, s)
+        assert _timed(fn, out) == out
+
+
+@pytest.mark.parametrize("s,want", [
+    ('{"name":"li_at","value":"short"}', '{"name":"li_at","value":"[redacted]"}'),
+    ('{"name":"JSESSIONID","value":"\\"ajax:1234\\""}', '{"name":"JSESSIONID","value":"[redacted]"}'),
+    ('{"name": "lang", "value": "v=2&en"}', '{"name": "lang", "value": "v=2&en"}'),
+    ("__Secure-3PSID: abc", "__Secure-3PSID: [redacted]"),
+    ("__Secure-1PSIDTS=abc", "__Secure-1PSIDTS=[redacted]"),
+])
+def test_cookie_export_and_numbered_sid_names(s, want):
+    out = GENERIC.text(s)
+    assert out == want
+    assert GENERIC.text(out) == out
+
+
+@pytest.mark.parametrize("s,want_head", [
+    ("password: x" + ";" * 1000000, "password: [redacted];;"),
+    ("password: x" + ")" * 1000000, "password: [redacted]))"),
+    ("password: x" + "&quot;" * 150000, "password: [redacted]&quot;"),
+    ("x (password: " + "a)" * 300000, "x (password: [redacted])"),
+])
+def test_strong_value_trailing_trim_is_linear(s, want_head):
+    for fn in (GENERIC.text, GENERIC.html):
+        out = _timed(fn, s)
+        assert out.startswith(want_head)
+        assert _timed(fn, out) == out

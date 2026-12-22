@@ -9,12 +9,17 @@ leaves text that has no secret in it byte for byte unchanged.
 Rules (spec/local-runner.md, P2.1). The binding decision is STRIP ON THE MACHINE: when in doubt, redact.
 1. secret names (is_secret_name);
 2. value shapes anywhere: `Bearer <token>`, `Basic <base64 user:pass>`, JWTs, LinkedIn's `ajax:<digits>` (also
-   `ajax%3A`, `ajax&#58;`, `ajax&#x3a;`, `ajax\\u003a`) and `AQ[A-Z]…` (li_at-style) blobs;
+   `ajax%3A`, `ajax&#58;`, `ajax&#x3a;`, `ajax&colon;`, `ajax\\u003a`, digits as numeric entities) and `AQ[A-Z]…`
+   (li_at-style) blobs;
 3. `name=value` pairs, JSON-style `"name": "value"` pairs (quotes as `"`, `\\"`, `&quot;`, `&#34;`, `&#x22;`,
    `\\u0022`, single quotes alike), `name%3Dvalue` (URL-encoded, in free text) and `name: token` (header-dump
-   style: a STRONG name (_is_strong_name) loses any non-empty value, a weak one only a token-shaped value, see
-   _is_token) with a secret name: the WHOLE value goes, even when part of it was already
-   replaced; `Cookie:`/`Set-Cookie:`/`Authorization:` header lines lose everything after the colon (an
+   style: a STRONG name (_is_strong_name) loses its whole non-space run, or its quoted string, whatever the
+   characters; a weak one only a token-shaped value, see _is_token), JS template literals and cookie exports
+   (`{"name":"li_at","value":"…"}`) with a secret name: the WHOLE value goes, even when part of it was already
+   replaced; entities that are not quotes (`&#97;`, `&amp;`) are part of a value, and an unquoted `name=value`
+   runs through a bracketed part (`password=(abc)`) and over a `&` that starts no new `name=` (`password=p&ss`;
+   `token=abc&page=2` stays two pairs; `;` and `,` still end it, so `password=p;ss` keeps `;ss`, accepted);
+   `Cookie:`/`Set-Cookie:`/`Authorization:` header lines lose everything after the colon (an
    authorization scheme word is kept). A harmless value is searched for pairs inside it, at most _MAX_DEPTH levels
    deep (deeper: MARK);
 4. exact values (cookie values, raw_secret_values) of at least MIN_SECRET_CHARS, also percent-encoded (either hex
@@ -49,6 +54,9 @@ _EXACT_NAMES = frozenset({
     "apisid", "sapisid", "sessid", "sidstring", "_csrf", "authenticity_token", "x-li-identity", "li-identity",
     "x-li-pem-metadata", "x-restli-csrf", "x-li-session", "li_theme_set",
 })
+# exact names compared with `-` `_` `.` and space as one `_` (`x_li_identity` = `x-li-identity`)
+_EXACT_NORM = frozenset(re.sub(r"[-_. ]+", "_", n) for n in _EXACT_NAMES)
+_NUM_SID = re.compile(r"\d*p?sid(?:cc|ts)?")              # `__Secure-3PSID`, `__Secure-1PSIDTS`, `3PSIDCC`
 _NAME_PARTS = ("csrf", "xsrf", "token", "secret", "password", "passwd", "sessionid", "apikey", "accesskey",
                "privatekey", "authorization", "authenticity", "jsessionid", "cookie")
 _NAME_WORDS = frozenset({"auth", "session", "sid", "pwd", "otp", "bearer", "signature", "sig"})
@@ -67,7 +75,7 @@ def is_secret_name(name: str) -> bool:
     if not name:
         return False
     low = name.lower()
-    if low in _EXACT_NAMES:
+    if low in _EXACT_NAMES or _WORD_SPLIT.sub("_", low) in _EXACT_NORM or _NUM_SID.fullmatch(low):
         return True
     joined = _NOT_ALNUM.sub("", low)
     if any(part in joined for part in _NAME_PARTS):
@@ -81,7 +89,8 @@ def is_secret_name(name: str) -> bool:
 _BEARER = re.compile(r"\b(bearer)(\s+)([A-Za-z0-9\-._~+/]{8,}=*)", re.I)
 _BASIC = re.compile(r"\b(basic)(\s+)([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9+/=])", re.I)
 _JWT = re.compile(r"eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*")
-_AJAX = re.compile(r"ajax(?::|%3a|&#0*58;|&#x0*3a;|\\u003a)\d{6,}", re.I)
+# the colon also as `&colon;`, the digits also as numeric entities (`ajax:&#53;739…`)
+_AJAX = re.compile(r"ajax(?::|%3a|&#0*58;|&#x0*3a;|&colon;|\\u003a)(?:\d|&#0*(?:4[89]|5[0-7]);|&#x0*3[0-9];){6,}", re.I)
 # li_at and its relatives (`AQE…`, `AQF…`, `AQH…`); not inside a longer run of the same alphabet (a base64 image)
 _LI_AT = re.compile(r"(?<![A-Za-z0-9_-])AQ[A-Z][A-Za-z0-9_-]{30,}")
 
@@ -134,15 +143,25 @@ _ENT_Q = r"(?i:&quot;|&#0*34;|&#x0*22;|\\u0022|&#0*39;|&#x0*27;|&apos;)"
 # What may follow `&` / `\` inside an unquoted run without ending it: not a quote in another spelling.
 _AMP_OK = r"&(?!(?i:quot;|#0*34;|#x0*22;|#0*39;|#x0*27;|apos;))"
 _BSL_OK = r"\\(?![\"']|(?i:u00(?:22|27)))"
+# An entity that is not a quote (`&#97;`, `&#x62;`, `&lt;`): part of a value, not its end.
+_ENT_VALUE = (r"&#(?!0*3[49];)[0-9]{1,7};|&#[xX](?!0*2[27];)[0-9a-fA-F]{1,6};"
+              r"|&(?!(?i:quot|apos|amp);)[A-Za-z]{2,10};")
+# `&` or `&amp;` inside an unquoted `name=value`, unless a `name=` follows (query-string splitting is kept) or it
+# is a quote entity: `password=p&ss` is one value, `token=abc&page=2` two pairs.
+_AMP_IN_VALUE = (r"&(?:amp;(?![A-Za-z_$][\w.\-$]{0,99}=)"
+                 r"|(?!amp;|(?i:quot;|apos;|#0*3[49];|#x0*2[27];))(?![A-Za-z_$][\w.\-$]{0,99}=))")
 # name=value: cookie strings, query strings in text, inline scripts (`csrfToken = "…"`). Not `==`, `<=`, `!=`.
 # An unquoted value runs over MARK too, so a value that only BEGINS with MARK is still caught whole.
 _PAIR = re.compile(
     r"(?<![A-Za-z0-9_.\-$])([A-Za-z_$][A-Za-z0-9_.\-$]*)(\s*)(?<![=!<>])=(?!=)(\s*)"
     r"((?P<eq>" + _ENT_Q + r")(?:(?!(?P=eq))[^\n<])*(?P=eq)"
     r"|\\\"(?:[^\"\\\n]|\\(?!\"))*\\\"|\"(?:[^\"\\\n]|\\.)*\""
-    r"|'(?:[^'\\\n]|\\.)*'"
-    # unquoted; a quoted part right after an inner `=` belongs to it (`cookie=bcookie="v=2&x"`)
-    r"|(?:[^\s;&,\"'<>()\[\]{}\\]++|" + _BSL_OK + r"|" + _MARK_RE + r"|(?<==)\"[^\"\n<]{0,4096}\")++)"
+    r"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\\n]|\\.)*`"
+    # unquoted; a quoted part right after an inner `=` belongs to it (`cookie=bcookie="v=2&x"`); a bracketed part
+    # runs through its closing bracket or the next whitespace / `;` / `&` (`password=(abc)`); entities and a lone
+    # `&` that starts no new pair belong to it (`csrf=&#97;bc`, `password=p&ss`)
+    r"|(?:[^\s;&,\"'<>()\[\]{}\\]++|" + _BSL_OK + r"|" + _MARK_RE + r"|(?<==)\"[^\"\n<]{0,4096}\""
+    r"|(?:[(\[{]|(?<=[=\s])<)[^\s;&()\[\]{}<>\"']*+[)\]}>]?|" + _ENT_VALUE + r"|" + _AMP_IN_VALUE + r")++)"
 )
 # name%3Dvalue (URL-encoded, in free text): `csrfToken%3Dabc`, `%3FcsrfToken%3Dabc%26x%3D1`
 _ENC_PAIR = re.compile(
@@ -158,16 +177,28 @@ _JSON_PAIRS = (
     # also JavaScript object literals: `{csrfToken: "…"}`, `{'csrfToken': '…'}` (the value must be quoted, so a
     # bare `Name: value` in prose is left to the token rule below)
     re.compile(r"((?<![\w$\"'])([A-Za-z_$][\w$]{0,99})\s*:\s*\")" + _JSON_VALUE + r"(\")"),
-    re.compile(r"((?<![\w$\"'])'?([A-Za-z_$][\w.$\-]{0,99})'?\s*:\s*')((?:[^'\\\n]|\\.)*)(')"),
+    re.compile(r"((?<![\w$\"'.\-])'?([A-Za-z_$][\w.$\-]{0,99})'?\s*:\s*')((?:[^'\\\n]|\\.)*)(')"),
+    # a cookie export: `{"name":"JSESSIONID","value":"…"}` (the name is the cookie's, the value its value)
+    re.compile(r"(\"name\"\s*:\s*\"([^\"\\\n]{1,100})\"\s*,\s*\"value\"\s*:\s*\")" + _JSON_VALUE + r"(\")"),
+    # JavaScript template literal: `{token: `…`}`
+    re.compile(r"((?<![\w$\"'`.\-])['\"`]?([A-Za-z_$][\w.$\-]{0,99})['\"`]?\s*:\s*`)((?:[^`\\\n]|\\.)*)(`)"),
     re.compile(r"(\\\"([\w.$@:\- ]{1,100})\\\"\s*:\s*\\\")((?:[^\"\\\n]|\\(?!\"))*)(\\\")"),
     re.compile(r"((?P<q>" + _ENT_Q + r")([\w.$@:\- ]{1,100})(?P=q)\s*:\s*(?P=q))((?:(?!(?P=q))[^\n<])*)((?P=q))"),
 )
 # `window["csrfToken"] = "…"`: a bracketed, quoted property name.
 _BRACKET_PAIR = re.compile(r"""(\[\s*(["'])([\w.$\-]{1,100})\2\s*\]\s*=\s*)(["'])((?:(?!\4)[^\\\n]|\\.)*)(\4)""")
-# `name: token` in free text (header dumps, logs): a secret name, then 8+ characters of a token alphabet.
-_COLON_PAIR = re.compile(
-    r"(?<![\w$.\-])([\"']?)([A-Za-z_$][\w.\-$]{0,99})\1([ \t]*:[ \t]*)((?:[A-Za-z0-9+/=_.:~%\-]+|" + _MARK_RE + r")+)"
-)
+# `name: value` in free text (header dumps, logs): the name and separator; the value is read by _colon_pairs.
+_COLON_HEAD = re.compile(r"(?<![\w$.\-])([\"']?)([A-Za-z_$][\w.\-$]{0,99})\1([ \t]*:[ \t]*)")
+# a WEAK name's value: a run of the token alphabet (entities that are not quotes count as part of it)
+_WEAK_VALUE = re.compile(r"(?:[A-Za-z0-9+/=_.:~%\-]++|" + _MARK_RE + r"|" + _ENT_VALUE + r")++")
+# a STRONG name's value: everything up to whitespace or a tag (`<td>password: x</td>`)
+_STRONG_VALUE = re.compile(r"(?:[^\s<]++|<(?![A-Za-z/!?]))++")
+_JSON_STRONG_VALUE = re.compile(r"(?:" + _MARK_RE + r"|[^\s,}\]<])++")              # after a quoted name (`"token":123,`): JSON grammar
+_COLON_QUOTES = ("\\u0022", "\\u0027", '\\"', '"', "'", "`")
+_ENT_QUOTE_AT = re.compile(r"&quot;|&apos;|&#0*3[49];|&#x0*2[27];", re.I)
+_MAX_QUOTED = 4096                   # a quoted strong value is searched for its closing quote this far
+_CLOSERS = {")": "(", "]": "[", "}": "{"}
+_TRAIL_QUOTE = re.compile(r"(?:&quot;|&apos;|&#0?3[49];|&#x0?2[27];|\\u00(?:22|27))\Z", re.I)
 # Header lines in a dump: everything after the colon goes (an Authorization scheme word is kept).
 _HEADER_LINE = re.compile(
     r"(?im)^([ \t>*<-]*)(set-cookie|cookie|proxy-authorization|authorization|x-li-identity)([ \t]*:[ \t]*)([^\r\n]+)"
@@ -175,7 +206,7 @@ _HEADER_LINE = re.compile(
 _SCHEME = re.compile(r"[A-Za-z][\w-]*[ \t]+")
 _QUERY_TAIL = re.compile(r"[?#][^=\s?#]*=")
 
-_QUOTES = ("&quot;", "&#x22;", "&#34;", "\\u0022", "&#x27;", "&#39;", "&apos;", '\\"', '"', "'")
+_QUOTES = ("&quot;", "&#x22;", "&#34;", "\\u0022", "&#x27;", "&#39;", "&apos;", '\\"', '"', "'", "`")
 
 
 def _quote_of(value: str) -> tuple[str, str]:
@@ -270,11 +301,13 @@ def _is_token(core: str) -> bool:
 _STRONG_NAMES = frozenset({
     "token", "authorization", "proxy_authorization", "cookie", "set_cookie", "session", "sessionid", "session_id",
     "password", "passwd", "secret", "api_key", "apikey", "access_token", "refresh_token", "id_token", "li_at",
-    "jsessionid", "li_rm", "bcookie", "bscookie", "x_li_identity",
+    "jsessionid", "li_rm", "bcookie", "bscookie", "x_li_identity", "secret_key", "secretkey",
 })
 _STRONG_SUFFIXES = ("_token", "_secret", "_password", "_passwd", "_apikey", "_api_key", "_sessionid", "_session_id")
 # Strong names that are also ordinary English words: weak when the label has another word before them.
 _PLAIN_WORD_NAMES = frozenset({"token", "session", "password", "passwd", "secret", "cookie", "authorization"})
+# The same names compared with every separator dropped (`PassWord` = `pass_word` = `password`).
+_STRONG_JOINED_SUFFIXES = ("token", "secret", "password", "passwd", "apikey", "sessionid")
 _SEP = re.compile(r"[-. ]+")
 # `Authorization: <scheme> <credentials>` anywhere in a line: the scheme word stays, the credentials go.
 _AFTER_SCHEME = re.compile(r"[ \t]+\S")
@@ -283,9 +316,10 @@ _AUTH_INLINE = re.compile(r"(?i)(?<![\w$.\-])((?:proxy-)?authorization[ \t]*:[ \
 
 def _auth_inline_sub(m: re.Match) -> str:
     cred = m.group(2)
-    core = cred.rstrip(".,;)")
+    core = cred.rstrip(".,;)'\"`")             # a closing quote stays (`-H 'Authorization: Token x'`)
     return m.group(0) if core == MARK else m.group(1) + MARK + cred[len(core):]
-_WORD_BEFORE = re.compile(r"[A-Za-z0-9][ \t]+\Z")
+# a word (or a MARK that replaced one, so a second pass decides the same) right before the label
+_WORD_BEFORE = re.compile(r"(?:[A-Za-z0-9]|" + _MARK_RE + r")[ \t]+\Z")
 
 
 @functools.lru_cache(maxsize=4096)
@@ -294,6 +328,12 @@ def _norm_name(name: str) -> str:
 
 
 _STRONG_NAMES = _STRONG_NAMES | frozenset(_norm_name(n) for n in _EXACT_NAMES)
+_STRONG_JOINED = frozenset(_NOT_ALNUM.sub("", n) for n in _STRONG_NAMES)
+
+
+@functools.lru_cache(maxsize=4096)
+def _joined_name(name: str) -> str:
+    return _NOT_ALNUM.sub("", _norm_name(name))
 
 
 @functools.lru_cache(maxsize=4096)
@@ -302,27 +342,107 @@ def _is_strong_name(name: str) -> bool:
     n = _norm_name(name)
     if not n:
         return False
-    if n in _STRONG_NAMES or n.endswith(_STRONG_SUFFIXES):
+    if n in _STRONG_NAMES or n.endswith(_STRONG_SUFFIXES) or n.startswith("secret_"):
         return True
     joined = _NOT_ALNUM.sub("", n)
+    if joined in _STRONG_JOINED or joined.endswith(_STRONG_JOINED_SUFFIXES) or _NUM_SID.fullmatch(joined):
+        return True
     return "csrf" in joined or "xsrf" in joined
 
 
-def _colon_sub(m: re.Match) -> str:
-    value = m.group(4)
-    core = value.rstrip(".:")
-    name = m.group(2)
-    if not core or core == MARK or not is_secret_name(name):
-        return m.group(0)
+def _strong_core(value: str) -> str:
+    """An unquoted strong value without what closes its context: a trailing `.` `:` `,` `;`, a closing bracket
+    whose opener is not in the value (`(session: x)`), a quote (any spelling) the value did not open with.
+    Linear: an index moves left; each step looks at a bounded tail only."""
+    openers = {c for c in "([{" if c in value}
+    lead = value[:8].lower()
+    end = len(value)
+    while end:
+        last = value[end - 1]
+        t = _TRAIL_QUOTE.search(value, max(0, end - 8), end) if last in ";27" else None
+        if t is not None:                                   # an entity / `\u0022` quote
+            if t.start() == 0 or lead.startswith(t.group().lower()):
+                break
+            end = t.start()
+        elif last in ".:,;":
+            end -= 1
+        elif last in _CLOSERS and _CLOSERS[last] not in openers:
+            end -= 1
+        elif last in "\"'`" and value[:1] != last:
+            end -= 1
+            if end and value[end - 1] == "\\":
+                end -= 1
+        else:
+            break
+    return value[:end]
+
+
+def _open_quote(s: str, i: int) -> str:
+    """The quote (any spelling) that opens a value at s[i], or ""."""
+    for q in _COLON_QUOTES:
+        if s.startswith(q, i):
+            return q
+    m = _ENT_QUOTE_AT.match(s, i)
+    return m.group() if m is not None else ""
+
+
+def _colon_value(s: str, m: re.Match) -> tuple[str, int] | None:
+    """(replacement of m's whole span plus value, end of the value) for a `name: value` to redact, else None."""
+    name, i = m.group(2), m.end()
+    if i >= len(s) or not is_secret_name(name):
+        return None
     strong = _is_strong_name(name)
-    if strong and not m.group(1) and _norm_name(name) in _PLAIN_WORD_NAMES:
+    if strong and not m.group(1) and _joined_name(name) in _PLAIN_WORD_NAMES:
         # `My session: Introduction to AI`: the label is several words, so the name is a word in prose
-        strong = _WORD_BEFORE.search(m.string, max(0, m.start() - 64), m.start()) is None
-    if not strong and MARK not in core and not _is_token(core):
-        return m.group(0)
-    if strong and _norm_name(name).endswith("authorization") and _AFTER_SCHEME.match(m.string, m.end()):
-        return m.group(0)                       # `Authorization: Bearer x`: the scheme word stays, _AUTH_INLINE
-    return m.group(1) + name + m.group(1) + m.group(3) + MARK + value[len(core):]
+        strong = _WORD_BEFORE.search(s, max(0, m.start() - 64), m.start()) is None
+    head = s[m.start():i]
+    if not strong:
+        v = _WEAK_VALUE.match(s, i)
+        if v is None:
+            return None
+        core = v.group().rstrip(".:")
+        if not core or core == MARK or (MARK not in core and not _is_token(core)):
+            return None
+        return head + MARK, i + len(core)
+    q = _open_quote(s, i)
+    if q:                                       # a quoted value: inside the quotes, when they close on the line
+        close = s.lower().find(q.lower(), i + len(q), min(len(s), i + len(q) + _MAX_QUOTED)) if q.startswith("&") \
+            else s.find(q, i + len(q), min(len(s), i + len(q) + _MAX_QUOTED))
+        if close >= 0 and "\n" not in s[i:close]:
+            inner = s[i + len(q):close]
+            if not inner.strip() or inner == MARK:
+                return None
+            return head + q + MARK + s[close:close + len(q)], close + len(q)
+    v = (_JSON_STRONG_VALUE if m.group(1) else _STRONG_VALUE).match(s, i)
+    if v is None:
+        return None
+    core = _strong_core(v.group())
+    if not core or core == MARK:
+        return None
+    if _joined_name(name).endswith("authorization") and _AFTER_SCHEME.match(s, i + len(v.group())):
+        return None                             # `Authorization: Bearer x`: the scheme word stays, _AUTH_INLINE
+    return head + MARK, i + len(core)
+
+
+def _colon_pairs(s: str) -> str:
+    """The `name: value` rule over s, left to right; a value that is kept is searched for further pairs."""
+    out: list[str] = []
+    pos = i = 0
+    while True:
+        m = _COLON_HEAD.search(s, i)
+        if m is None:
+            break
+        got = _colon_value(s, m)
+        if got is None:
+            i = m.end()
+            continue
+        out.append(s[pos:m.start()])
+        out.append(got[0])
+        pos = i = got[1]
+    if not out:
+        return s
+    out.append(s[pos:])
+    return "".join(out)
 
 
 def _header_line_sub(m: re.Match) -> str:
@@ -348,7 +468,7 @@ def _pairs(s: str, depth: int = 0) -> str:
     if ":" in s:
         for rx in _JSON_PAIRS:
             s = rx.sub(_json_sub, s)
-        s = _COLON_PAIR.sub(_colon_sub, s)
+        s = _colon_pairs(s)
         if "uthorization" in s or "UTHORIZATION" in s:
             s = _AUTH_INLINE.sub(_auth_inline_sub, s)
         s = _HEADER_LINE.sub(_header_line_sub, s)
