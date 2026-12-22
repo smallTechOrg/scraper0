@@ -67,6 +67,11 @@ def cookie_secrets(browser, url: str | None) -> list[str]:
         return []
 
 
+def _clipped(e: BaseException, red, n: int = 300) -> str:
+    """An unexpected exception as a job error message: redacted with the job's redactor first, then cut."""
+    return printable(red.text(f"{type(e).__name__}: {e}") or "")[:n]
+
+
 class _Heartbeat:
     """Posts `progress` every `interval_s` on its own thread while a job runs, and remembers what it was told.
     A plan's step notes (`note`) are posted by this thread too, as soon as they come: the browser thread that
@@ -315,9 +320,10 @@ def _handle_render(client: AgentClient, browser, job: dict, heartbeat_s: float, 
         except KeyboardInterrupt:
             raise
         except Exception as e:  # noqa: BLE001 — a job must always get an answer
-            result, error = None, RenderError("render_failed", f"{type(e).__name__}: {printable(str(e)[:300])}",
-                                              {"url": printable(url)})
+            result, error = None, e
         after = Redactor([*secrets, *cookie_secrets(browser, url)])     # and the cookies the page set meanwhile
+        if result is None and not isinstance(error, RenderError):     # redacted by the job's redactor, then cut
+            error = RenderError("render_failed", _clipped(error, after), {"url": printable(url)})
         if result is None:
             return None, error, after
         try:
@@ -350,9 +356,10 @@ def _handle_plan(client: AgentClient, browser, job: dict, heartbeat_s: float, t0
         except KeyboardInterrupt:
             raise
         except Exception as e:  # noqa: BLE001 — a job must always get an answer
-            result, error = None, RenderError("plan_failed", f"{type(e).__name__}: {printable(str(e)[:300])}",
-                                              {"url": base_url})
+            result, error = None, e
         after = Redactor([*secrets, *cookie_secrets(browser, base_url)])   # and the cookies set during the run
+        if result is None and not isinstance(error, RenderError):     # redacted by the job's redactor, then cut
+            error = RenderError("plan_failed", _clipped(error, after), {"url": base_url})
         if result is None:
             return None, error, after
         try:

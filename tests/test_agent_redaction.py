@@ -305,3 +305,84 @@ def test_a_render_result_that_cannot_be_encoded_fails_the_job_instead_of_crashin
     assert job["status"] == "failed", job
     assert job["error"]["code"] == "render_failed" and job["error"]["message"] == loop.UNSENDABLE
     assert EXACT not in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ redact before cut (final audit)
+
+@pytest.mark.parametrize("kind", ["render", "plan"])
+def test_an_unexpected_exception_is_redacted_by_the_job_s_redactor_before_it_is_cut(server, capsys, kind):
+    """The cookie value straddles the 300-character cut: cut first, its head would no longer be recognised."""
+    pad = "x" * (300 - len("ValueError: ") - 6)
+    boom = ValueError(pad + " " + EXACT + " and more")
+    if kind == "render":
+        server.add_job(render_job(url=LEAKY_URL))
+        browser = LeakyBrowser(render_error=boom)
+    else:
+        server.add_job(plan_job(base_url=SITE))
+        browser = LeakyBrowser(plan_error=boom)
+    loop.run_once(client_for(server), browser)
+    err = capsys.readouterr().err
+    got = server.jobs["job1"]["error"]
+    assert got["code"] == f"{kind}_failed"
+    assert got["message"] == ("ValueError: " + pad + " " + MARK)[:300]
+    everything = b"\n".join(server.raw)
+    assert EXACT[:5].encode() not in everything and EXACT[:5] not in err
+
+
+def test_an_unexpected_exception_without_secrets_keeps_its_text(server, capsys):
+    server.add_job(plan_job(base_url=SITE))
+    loop.run_once(client_for(server), LeakyBrowser(plan_error=ValueError("the tab crashed")))
+    assert server.jobs["job1"]["error"]["message"] == "ValueError: the tab crashed"
+
+
+def test_browser_clip_redacts_then_cuts():
+    secret = "Zq9Wm4Tx8Lp2Rv6Ny3Bk"
+    text = "y" * 180 + " password: " + secret
+    assert browser_mod.clip(text, 200) == ("y" * 180 + " password: " + MARK)[:200]
+    assert "Zq9" not in browser_mod.clip(text, 200)
+    exact = "x" * 195 + secret                          # an exact cookie value, cut at 200 if it were cut first
+    assert browser_mod.clip(exact, 200, [secret]) == "x" * 195 + MARK[:5]
+    assert browser_mod.clip("line one\nline two", 200) == "line one?line two"        # printable after redaction
+    assert browser_mod.clip("", 200) == ""
+
+
+def test_browser_site_secrets_reads_the_cache_and_the_window():
+    b = browser_mod.LocalBrowser.__new__(browser_mod.LocalBrowser)
+    b._cookie_cache = {browser_mod._site_key(SITE)[1]: [EXACT]}
+
+    class Ctx:
+        def cookies(self, urls):
+            return [{"name": "li_at", "value": LI_AT}]
+
+    class DeadCtx:
+        def cookies(self, urls):
+            raise RuntimeError("Target closed")
+    assert b._site_secrets(Ctx(), SITE) == [EXACT, LI_AT]
+    assert b._site_secrets(DeadCtx(), SITE) == [EXACT]
+    assert b._site_secrets(None, SITE) == [EXACT]
+
+
+# ------------------------------------------------------------------ an unexpected error in the CLI
+
+def test_an_unexpected_cli_error_is_one_redacted_line(home, monkeypatch, capsys):
+    monkeypatch.delenv(agent_cli.DEBUG_ENV, raising=False)
+
+    def boom(args):
+        raise RuntimeError(f"it broke\n  at li_at={LI_AT}\n  password: {PASSWORD}")
+    monkeypatch.setattr(agent_cli, "cmd_status", boom)             # the parser binds it when main builds it
+    code = agent_cli.main(["status", "--home", str(home)])
+    out, err = capsys.readouterr()
+    assert code == 1
+    assert err == (f"error: RuntimeError: it broke at li_at={MARK} password: {MARK} "
+                   f"(set {agent_cli.DEBUG_ENV}=1 for the full traceback)\n")
+    assert "Traceback" not in err and LI_AT not in err and PASSWORD not in err
+
+
+def test_the_debug_env_var_lets_the_traceback_through(home, monkeypatch):
+    monkeypatch.setenv(agent_cli.DEBUG_ENV, "1")
+
+    def boom(args):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(agent_cli, "cmd_status", boom)
+    with pytest.raises(RuntimeError, match="boom"):
+        agent_cli.main(["status", "--home", str(home)])

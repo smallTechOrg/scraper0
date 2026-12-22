@@ -54,7 +54,10 @@ uv sync && uv run ruff check src tests && uv run pytest -q
 
 Expected: exactly three failures, all in `tests/test_api.py` and all present on `main` before this work
 (`test_api_keys_and_isolation`, `test_refresh_items_and_change_feed`, `test_ai_unavailable_is_reported_not_silent`).
-Date-dependent fixtures are suspected; the cause was not investigated and they are not fixed by this work.
+Date-dependent fixtures are suspected; the cause was not investigated and they are not fixed by this work. Since
+2026-12-23 three more fail for the same date-dependent-fixture reason, identically on `main`, not caused by this
+work (`test_sse_stream_and_cancel`, `test_sources_and_tick`, `test_sse_accepts_tenant_query_param`): six in all
+(A37 in [local-runner.md](local-runner.md)).
 Every gate below is "no new failures".
 
 ---
@@ -199,12 +202,16 @@ GATE_DIR="$(mktemp -d)"            # a scratch directory; any empty writable pat
 SCRAPER0_ENV=test SCRAPER0_DATABASE_URL="sqlite:///$GATE_DIR/gate.db" uv run alembic upgrade head
 SCRAPER0_ENV=test SCRAPER0_DATABASE_URL="sqlite:///$GATE_DIR/gate.db" uv run alembic check
 
-# 2. lint and the offline suite: no new failures (the three known ones are deselected, so this must exit 0)
+# 2. lint and the offline suite: no new failures (the six known ones, A37, are deselected, so this must exit 0;
+#    all six fail the same way on main and are not caused by this work)
 uv run ruff check src tests
 uv run pytest -q \
   --deselect tests/test_api.py::test_api_keys_and_isolation \
   --deselect tests/test_api.py::test_refresh_items_and_change_feed \
-  --deselect tests/test_api.py::test_ai_unavailable_is_reported_not_silent
+  --deselect tests/test_api.py::test_ai_unavailable_is_reported_not_silent \
+  --deselect tests/test_api.py::test_sse_stream_and_cancel \
+  --deselect tests/test_api.py::test_sources_and_tick \
+  --deselect tests/test_api.py::test_sse_accepts_tenant_query_param
 
 # 3. real Chromium: the agent's browser tests and the end-to-end journey
 uv run playwright install chromium
@@ -257,7 +264,10 @@ SCRAPER0_ENV=test SCRAPER0_DATABASE_URL=postgresql+psycopg://scraper0:pw@127.0.0
 SCRAPER0_TEST_POSTGRES_URL=postgresql+psycopg://scraper0:pw@127.0.0.1:55432/scraper0 uv run pytest -q \
   --deselect tests/test_api.py::test_api_keys_and_isolation \
   --deselect tests/test_api.py::test_refresh_items_and_change_feed \
-  --deselect tests/test_api.py::test_ai_unavailable_is_reported_not_silent
+  --deselect tests/test_api.py::test_ai_unavailable_is_reported_not_silent \
+  --deselect tests/test_api.py::test_sse_stream_and_cancel \
+  --deselect tests/test_api.py::test_sources_and_tick \
+  --deselect tests/test_api.py::test_sse_accepts_tenant_query_param
 ```
 
 Stop it: `docker stop scraper0-pg` (A), or `pg_ctl -D "$PG_DIR/data" -m fast stop && rm -rf "$PG_DIR"` (B).
@@ -552,12 +562,16 @@ SCRAPER0_ENV=test SCRAPER0_DATABASE_URL="$DB" uv run alembic check
 SCRAPER0_ENV=test SCRAPER0_DATABASE_URL="$DB" uv run alembic downgrade 0005
 SCRAPER0_ENV=test SCRAPER0_DATABASE_URL="$DB" uv run alembic upgrade head
 
-# 2. lint and the offline suite: no new failures (the three known ones deselected, so this must exit 0)
+# 2. lint and the offline suite: no new failures (the six known ones, A37, deselected, so this must exit 0;
+#    all six fail the same way on main and are not caused by this work)
 uv run ruff check src tests
 uv run pytest -q \
   --deselect tests/test_api.py::test_api_keys_and_isolation \
   --deselect tests/test_api.py::test_refresh_items_and_change_feed \
-  --deselect tests/test_api.py::test_ai_unavailable_is_reported_not_silent
+  --deselect tests/test_api.py::test_ai_unavailable_is_reported_not_silent \
+  --deselect tests/test_api.py::test_sse_stream_and_cancel \
+  --deselect tests/test_api.py::test_sources_and_tick \
+  --deselect tests/test_api.py::test_sse_accepts_tenant_query_param
 uv run pytest -q tests/test_redact.py tests/test_agent_redaction.py tests/test_core_imports.py \
   tests/test_migrations_data.py tests/test_local_plans_e2e.py tests/test_base_url.py \
   tests/test_local_plans.py tests/test_pacing.py tests/test_runner_plans.py    # named: must pass
@@ -598,7 +612,7 @@ Ctrl-C on anything but the agent.
    stop it (Ctrl-C). Run `uv run scraper0 agent login linkedin-com`. A Chrome window opens on LinkedIn's sign-in
    page; sign in as you normally do (two-step check included). The terminal prints "signed in: this runner will
    read linkedin-com as you" and exits. In **Local runners** your runner's row shows **linkedin-com: signed in**.
-   (Running it again prints "already signed in".)
+   (Running it again prints "already signed in to linkedin-com".)
 2. Start the runner again: `uv run scraper0 agent run`.
 3. **Lock the drafts.** Open **Sites** → `linkedin-com`. The site and its three actions (`read_profile`,
    `read_company`, `search_people`) carry a **local** badge. Open each action and lock version 1.

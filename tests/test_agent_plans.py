@@ -310,7 +310,8 @@ def test_login_when_already_signed_in_reports_ok_and_exits_0(cli, monkeypatch):
     paired_login(cli)
     code, out, err = cli("login", "fixture-test", "--headless", "--timeout", "30")
     assert code == 0, err
-    assert "signed in: this runner will read fixture-test as you" in out and "Sign in to" not in out
+    assert out.strip().splitlines()[-1] == "already signed in to fixture-test: this runner will read fixture-test as you"
+    assert "Sign in to" not in out
     assert cli.server.sessions == {"fixture-test": {"state": "ok"}}
     body = cli.server.bodies("/v1/runner/sessions/fixture-test")
     assert body == [{"state": "ok"}]                                   # only a site id and a state are sent
@@ -324,6 +325,8 @@ def test_login_waits_for_the_person_then_reports_ok(cli, monkeypatch):
     code, out, err = cli("login", "fixture-test")
     assert code == 0, err
     assert "Sign in to fixture-test in the Chrome window that opened (waiting up to 10 min)" in out
+    assert out.strip().splitlines()[-1] == "signed in: this runner will read fixture-test as you"
+    assert "already signed in" not in out
     assert made["waited"] and cli.server.sessions == {"fixture-test": {"state": "ok"}}
 
 

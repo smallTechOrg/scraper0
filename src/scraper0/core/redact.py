@@ -188,7 +188,9 @@ _JSON_PAIRS = (
 # `window["csrfToken"] = "…"`: a bracketed, quoted property name.
 _BRACKET_PAIR = re.compile(r"""(\[\s*(["'])([\w.$\-]{1,100})\2\s*\]\s*=\s*)(["'])((?:(?!\4)[^\\\n]|\\.)*)(\4)""")
 # `name: value` in free text (header dumps, logs): the name and separator; the value is read by _colon_pairs.
-_COLON_HEAD = re.compile(r"(?<![\w$.\-])([\"']?)([A-Za-z_$][\w.\-$]{0,99})\1([ \t]*:[ \t]*)")
+# The separator is `:` or a full-width `：`, with any non-newline whitespace around it (`inner_text` turns `&nbsp;`
+# into `\xa0`; `\u2003`, `\u3000`, … count too). Possessive: each run is followed by something it cannot hold.
+_COLON_HEAD = re.compile(r"(?<![\w$.\-])([\"']?)([A-Za-z_$][\w.\-$]{0,99})\1([^\S\r\n]*+[:\uff1a][^\S\r\n]*+)")
 # a WEAK name's value: a run of the token alphabet (entities that are not quotes count as part of it)
 _WEAK_VALUE = re.compile(r"(?:[A-Za-z0-9+/=_.:~%\-]++|" + _MARK_RE + r"|" + _ENT_VALUE + r")++")
 # a STRONG name's value: everything up to whitespace or a tag (`<td>password: x</td>`)
@@ -201,9 +203,9 @@ _CLOSERS = {")": "(", "]": "[", "}": "{"}
 _TRAIL_QUOTE = re.compile(r"(?:&quot;|&apos;|&#0?3[49];|&#x0?2[27];|\\u00(?:22|27))\Z", re.I)
 # Header lines in a dump: everything after the colon goes (an Authorization scheme word is kept).
 _HEADER_LINE = re.compile(
-    r"(?im)^([ \t>*<-]*)(set-cookie|cookie|proxy-authorization|authorization|x-li-identity)([ \t]*:[ \t]*)([^\r\n]+)"
+    r"(?im)^([ \t>*<-]*)(set-cookie|cookie|proxy-authorization|authorization|x-li-identity)([^\S\r\n]*[:\uff1a][^\S\r\n]*)([^\r\n]+)"
 )
-_SCHEME = re.compile(r"[A-Za-z][\w-]*[ \t]+")
+_SCHEME = re.compile(r"[A-Za-z][\w-]*[^\S\r\n]+")
 _QUERY_TAIL = re.compile(r"[?#][^=\s?#]*=")
 
 _QUOTES = ("&quot;", "&#x22;", "&#34;", "\\u0022", "&#x27;", "&#39;", "&apos;", '\\"', '"', "'", "`")
@@ -310,8 +312,9 @@ _PLAIN_WORD_NAMES = frozenset({"token", "session", "password", "passwd", "secret
 _STRONG_JOINED_SUFFIXES = ("token", "secret", "password", "passwd", "apikey", "sessionid")
 _SEP = re.compile(r"[-. ]+")
 # `Authorization: <scheme> <credentials>` anywhere in a line: the scheme word stays, the credentials go.
-_AFTER_SCHEME = re.compile(r"[ \t]+\S")
-_AUTH_INLINE = re.compile(r"(?i)(?<![\w$.\-])((?:proxy-)?authorization[ \t]*:[ \t]*[A-Za-z][\w-]*[ \t]+)(\S+)")
+_AFTER_SCHEME = re.compile(r"[^\S\r\n]+\S")
+_AUTH_INLINE = re.compile(
+    r"(?i)(?<![\w$.\-])((?:proxy-)?authorization[^\S\r\n]*+[:\uff1a][^\S\r\n]*+[A-Za-z][\w-]*[^\S\r\n]+)(\S+)")
 
 
 def _auth_inline_sub(m: re.Match) -> str:
@@ -319,7 +322,7 @@ def _auth_inline_sub(m: re.Match) -> str:
     core = cred.rstrip(".,;)'\"`")             # a closing quote stays (`-H 'Authorization: Token x'`)
     return m.group(0) if core == MARK else m.group(1) + MARK + cred[len(core):]
 # a word (or a MARK that replaced one, so a second pass decides the same) right before the label
-_WORD_BEFORE = re.compile(r"(?:[A-Za-z0-9]|" + _MARK_RE + r")[ \t]+\Z")
+_WORD_BEFORE = re.compile(r"(?:[A-Za-z0-9]|" + _MARK_RE + r")[^\S\r\n]+\Z")
 
 
 @functools.lru_cache(maxsize=4096)
@@ -465,7 +468,7 @@ def _pairs(s: str, depth: int = 0) -> str:
             s = _BRACKET_PAIR.sub(_bracket_sub, s)
     if "%3" in s:
         s = _ENC_PAIR.sub(_enc_pair_sub, s)
-    if ":" in s:
+    if ":" in s or "\uff1a" in s:
         for rx in _JSON_PAIRS:
             s = rx.sub(_json_sub, s)
         s = _colon_pairs(s)

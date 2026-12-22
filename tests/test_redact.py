@@ -861,3 +861,43 @@ def test_strong_value_trailing_trim_is_linear(s, want_head):
         out = _timed(fn, s)
         assert out.startswith(want_head)
         assert _timed(fn, out) == out
+
+
+# R-1: `inner_text` turns `&nbsp;` into `\xa0`; any non-newline whitespace and a full-width colon separate too.
+@pytest.mark.parametrize("s,want", [
+    ("password:\xa0p@ssw0rd", "password:\xa0[redacted]"),
+    ("token:\xa0abcdef123456", "token:\xa0[redacted]"),
+    ("csrf-token:\u2003abc123def456", "csrf-token:\u2003[redacted]"),
+    ("password:\u3000hunter", "password:\u3000[redacted]"),
+    ("password\uff1ap@ss", "password\uff1a[redacted]"),
+    ("password\uff1a p@ss", "password\uff1a [redacted]"),
+    ("password\xa0:\xa0p@ss rest", "password\xa0:\xa0[redacted] rest"),
+    ("Password: p@ss\xa0next", "Password: [redacted]\xa0next"),
+    ("password:\u2003p@ss\u2003next", "password:\u2003[redacted]\u2003next"),
+    ("Authorization:\xa0Bearer\xa0xyz123secret", "Authorization:\xa0Bearer\xa0[redacted]"),
+    ("authorization\uff1aBearer abc", "authorization\uff1aBearer [redacted]"),
+    ("Cookie:\xa0li_at=AQEDAxyz; JSESSIONID=ajax:123", "Cookie:\xa0[redacted]"),
+    ("x-li-identity\uff1a abcdef", "x-li-identity\uff1a [redacted]"),
+])
+def test_colon_rule_unicode_separators(s, want):
+    for fn in (GENERIC.text, GENERIC.html):
+        out = fn(s)
+        assert out == want
+        assert fn(out) == out
+
+
+@pytest.mark.parametrize("s", [
+    "My session:\xa0Introduction to AI", "password:\npass", "Note\uff1a see above", "ratio:\xa03:4",
+])
+def test_colon_rule_unicode_separators_keep_prose(s):
+    assert GENERIC.text(s) == s
+
+
+@pytest.mark.parametrize("s", [
+    "password:" + "\xa0" * 1000000, "password\uff1a" * 200000, "a" + "\xa0" * 1000000 + ":",
+    "token:\u3000" * 150000, "Authorization:\xa0Bearer" + "\xa0" * 500000,
+])
+def test_colon_rule_unicode_separators_linear(s):
+    for fn in (GENERIC.text, GENERIC.html):
+        out = _timed(fn, s)
+        assert _timed(fn, out) == out

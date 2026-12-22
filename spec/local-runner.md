@@ -736,7 +736,8 @@ when it is exactly `[redacted]` (a value that merely starts with the marker is r
      (inline JSON and LinkedIn's `<code>` data blobs);
    - `name: value` in free text (a header dump in a failure message), with two strengths. Names are compared
      normalised: a leading `__Secure-`/`__Host-` dropped, camelCase split with `_`, lower-cased, `-`, `.` and
-     space written `_` (`csrfToken` = `csrf_token`, `X-Li-Identity` = `x_li_identity`).
+     space written `_` (`csrfToken` = `csrf_token`, `X-Li-Identity` = `x_li_identity`). The colon may also be the
+     full-width `：`, with any whitespace but a newline (a no-break space included) around it.
      - A **strong** name loses ANY non-empty value (here, and in `name=value` and JSON/JS pairs as above): `token`,
        `authorization`, `proxy_authorization`, `cookie`, `set_cookie`, `session`, `sessionid`, `session_id`,
        `password`, `passwd`, `secret`, `api_key`, `apikey`, `access_token`, `refresh_token`, `id_token`, `li_at`,
@@ -797,8 +798,12 @@ file outside its home, and `agent login` sends only a site id and a state).
 | every body `AgentClient.progress`, `.complete` and `.fail` send | inside `AgentClient` (the door) | `GENERIC`, a second pass whatever the caller did |
 | every stderr line (`agent_claimed url=…`, `agent_job_done`, hints) | `agent.loop.emit` and `agent.cli` messages | `GENERIC` |
 
+An agent error text is redacted first and cut to length after (a cut never hides half a secret from the rules).
+An uncaught agent crash prints one redacted line to stderr.
+
 The server makes a third, cheap pass (defence in depth, small fields only): `runners.fail` runs `GENERIC.text` on
-the message and `GENERIC.value` on the evidence, and `runners.complete` of a plan job runs `GENERIC.value` on
+the message and `GENERIC.value` on the evidence, `runners.report_progress` runs `GENERIC.text` on the message and
+`GENERIC.value` on the data before storing them, and `runners.complete` of a plan job runs `GENERIC.value` on
 `output` and `calls`. Render HTML is not re-scanned on the server.
 
 ### P2.2 Local action plans
@@ -876,13 +881,16 @@ POST /v2/sites/linkedin-com/actions/read_profile/read
 ```
 
 The server's checks, in this order, before anything is queued (`site_calls._read_local`):
-1. `timeout_s`, `input` an object, `auth` refused, `run_as` a string (as Phase 1).
+1. `timeout_s`, `input` an object, `run_as` a string, `auth` refused (as Phase 1).
 2. For a plan: the locked plan passes `local_problem` (else 422 `action_failed`, `reason: "plan_not_local"`, no
    job: a version locked before the rule existed); `check_inputs(plan, input, None)` (else 422 `invalid_input`);
    every URL of `static_goto_urls` is a page of the site by `same_site_url` (else 422 `invalid_input`: "the input
    makes the plan open a page outside {base_url}"). For a render action: `signed_in_site` refusal, then the URL and
    options as in Phase 1.
-3. `run_as` → a paired, online runner (404 `runner_not_found` | 503 `runner_offline`).
+3. `run_as` at most `MAX_EMAIL_CHARS` of valid text, and present (or the dashboard caller's email); this runs
+   after the plan/render checks (`_local_plan`/`_local_render`), so when both are wrong the 422 `invalid_input`
+   is the same and only its message differs. Then `run_as` → a paired, online runner (404 `runner_not_found` |
+   503 `runner_offline`).
 4. Pacing: `pacing.reserve` ([Pacing](#p25-pacing)) → 429 `runner_rate_limited`.
 5. Queue and wait (as Phase 1).
 
@@ -1102,13 +1110,21 @@ def reserve(user_id: str, site_id: str, limits: Limits, at: datetime | None = No
 `reserve`:
 1. In its own short session, insert the `(user_id, site_id)` row if it is missing (an `IntegrityError` from a
    concurrent insert is ignored).
-2. One statement: `UPDATE runner_pacing SET last_job_at = :at, day = :today, day_count = CASE WHEN day = :today
-   THEN day_count + 1 ELSE 1 END WHERE user_id = :u AND site_id = :s AND (last_job_at IS NULL OR last_job_at <=
-   :at - min_interval) AND (day <> :today OR day_count < :cap)`. One row changed → allowed. The interval clause is
-   left out when the minimum interval is 0 (a submit whose clock reading is older than a concurrent winner's is not
-   refused for a limit that does not exist). `last_job_at`, `day` and `day_count` never move backwards: each `SET`
-   keeps the stored value when it is later than this reservation's, so a reservation with an earlier clock reading
-   (one that raced a winner across midnight) counts toward the stored day.
+2. One statement:
+   ```sql
+   UPDATE runner_pacing
+   SET last_job_at = CASE WHEN last_job_at IS NOT NULL AND last_job_at > :at THEN last_job_at ELSE :at END,
+       day         = CASE WHEN day > :today THEN day ELSE :today END,
+       day_count   = CASE WHEN day >= :today THEN day_count + 1 ELSE 1 END
+   WHERE user_id = :u AND site_id = :s
+     AND (day < :today OR day_count < :cap)
+     AND (last_job_at IS NULL OR last_job_at <= :at - min_interval)
+   ```
+   One row changed → allowed. The interval clause is left out when the minimum interval is 0 (a submit whose clock
+   reading is older than a concurrent winner's is not refused for a limit that does not exist). The `CASE`s mean
+   "never earlier": `last_job_at` and `day` keep the stored value when it is later than this reservation's, so a
+   reservation with an earlier clock reading (one that raced a winner across midnight) counts toward the stored day
+   and never resets it. Days are ISO dates compared as text; `""` (a new row) is earlier than any day.
 3. No row changed → read the row and refuse: `limit: "interval"` with `retry_after_s = ceil(last_job_at +
    min_interval − at)` (at least 1), or `limit: "daily"` with the seconds to the next midnight in Asia/Kolkata;
    when both hold, `daily`. Logs `local_call_refused` with `code=runner_rate_limited`, `user_id`, `limit` and
@@ -1235,8 +1251,10 @@ check of seed URLs, which are pages) calls `parse_base_url(url, page=True)`: rul
 may carry `//` or another address in its query.
 
 The dashboard forms that take a base URL (`/app/runners` "Set up a test action" and "Onboard a site") send the
-typed string trimmed and otherwise unchanged, adding `https://` only when no scheme was typed, so the server's
-check sees the mistake as typed.
+typed string trimmed and otherwise unchanged, adding `https://` only when no scheme was typed, so every
+doubled-address mistake reaches the server's check as typed. "Onboard a site" (`normaliseUrl`) also refuses on the
+client, before the server sees it, an address that does not parse, a scheme other than `http`/`https`, and a host
+without a dot (`localhost:5001`).
 
 Must still pass (tested): `https://www.teameverest.ngo`, `https://mybharat.gov.in`, `https://www.ivolunteer.in`,
 `https://www.smartoneblr.com`, `https://www.linkedin.com` (the seeds); `https://example.com`,
@@ -1475,7 +1493,7 @@ A31 and A33 are superseded by Phase 2 (A49, A50); A32 and A34 remain open for th
 
 > **Assumed (A36):** `/app/runners`: the "Set up a test action" form is also shown below the test form for admins once a local action exists (the human test adds the `127.0.0.1` demo site with it); the test card sends `timeout_s: 25` and polls the job on 202, because the dashboard proxy cuts requests at 30 s. The human test needs Zer0 sign-in settings.
 
-> **Assumed (A37):** Three tests in `tests/test_api.py` fail on `main` before this work (date-dependent fixtures suspected, not investigated). They are not fixed here; every gate deselects exactly those three ([roadmap.md](roadmap.md)).
+> **Assumed (A37):** Three tests in `tests/test_api.py` fail on `main` before this work (date-dependent fixtures suspected, not investigated). On 2026-12-23 three more started failing for the same date-dependent-fixture reason, identically on `main`, not caused by this work: `test_sse_stream_and_cancel`, `test_sources_and_tick`, `test_sse_accepts_tenant_query_param`. None is fixed here; every gate deselects exactly those six ([roadmap.md](roadmap.md)).
 
 Phase 2 (A38 on).
 

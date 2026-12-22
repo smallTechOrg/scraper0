@@ -87,6 +87,14 @@ def printable(text) -> str:
     return "".join(c if c.isprintable() else "?" for c in clean)
 
 
+def clip(text, n: int, secrets=()) -> str:
+    """An error text as it may leave this machine: redacted first (the generic rules and the exact `secrets`, e.g.
+    the profile's cookie values), then made printable, then cut to `n` characters. Cutting first could leave part
+    of a secret that no rule recognises any more."""
+    from scraper0.core.redact import Redactor
+    return printable(Redactor(list(secrets or ())).text(str(text)) or "")[:n]
+
+
 def page_title(html: str | None) -> str | None:
     """The page's title out of rendered HTML (failure evidence: URL and title), or None."""
     m = _TITLE.search((html or "")[:200_000])
@@ -532,7 +540,7 @@ class LocalBrowser:
                 except RenderError as e:
                     box["error"] = e
                 except Exception as e:  # noqa: BLE001 — a job must always get an answer
-                    box["error"] = RenderError("render_failed", f"{type(e).__name__}: {str(e)[:300]}")
+                    box["error"] = RenderError("render_failed", f"{type(e).__name__}: {clip(e, 300)}")
                 finally:
                     done.set()
                 if w.abandoned:
@@ -580,14 +588,14 @@ class LocalBrowser:
         try:
             from playwright.sync_api import sync_playwright
         except Exception as e:  # noqa: BLE001
-            raise RenderError("browser_unavailable", f"playwright is not installed: {str(e)[:200]}") from None
+            raise RenderError("browser_unavailable", f"playwright is not installed: {clip(e, 200)}") from None
         self.profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         me = os.getpid()
         children_before = {pid for pid, ppid, _ in _processes() if ppid == me}
         try:
             w.pw = sync_playwright().start()
         except Exception as e:  # noqa: BLE001
-            raise RenderError("browser_unavailable", f"playwright could not start: {str(e)[:200]}") from None
+            raise RenderError("browser_unavailable", f"playwright could not start: {clip(e, 200)}") from None
         channels = {"auto": ["chrome", "chromium"], "chrome": ["chrome"], "chromium": ["chromium"]}[self.browser]
         errors = []
         for channel in channels:
@@ -716,6 +724,16 @@ class LocalBrowser:
             except Exception:  # noqa: BLE001 — it closed itself
                 pass
 
+    def _site_secrets(self, ctx, url: str) -> list[str]:
+        """The site's cookie values for redacting an error text on the worker thread: those remembered from the last
+        job, and those of the open window when it still answers."""
+        values = list(self._cookie_cache.get(_site_key(url)[1], [])) if url else []
+        try:
+            values += _cookie_values(ctx.cookies([url]))
+        except Exception:  # noqa: BLE001 — the window is gone: the remembered values and the generic rules
+            pass
+        return values
+
     def _remember_cookies(self, ctx, url: str) -> None:
         try:
             values = _cookie_values(ctx.cookies([url]))
@@ -807,17 +825,21 @@ class LocalBrowser:
                 raise RenderError("url_blocked", "the page redirected to an address that is not public",
                                   {"url": printable(state.get("url") or base_url)}, step=_running_step(state)) from None
             step = (runner.stats.failed_step if runner is not None else None) or _running_step(state)
-            raise RenderError("plan_failed", printable(str(e))[:500] or "the plan failed", where, step=step) from None
+            raise RenderError("plan_failed", clip(e, 500, self._site_secrets(ctx, base_url)) or "the plan failed", where,
+                              step=step) from None
         except RenderError:
             raise
         except Exception as e:  # noqa: BLE001 — the tab or the window was closed, or Playwright failed
             if w.abandoned:
                 raise RenderError("job_timeout", f"the plan did not finish within {timeout_s:g}s",
                                   {"url": printable(state.get("url") or base_url)}, step=_running_step(state)) from None
-            if not self._alive(w, ctx):
+            alive = self._alive(w, ctx)
+            secrets = self._site_secrets(ctx if alive else None, base_url)
+            if not alive:
                 self._shutdown(w)         # the window is gone: the next job reopens it
             raise RenderError("plan_failed", f"the plan could not run on {site_desc}: {type(e).__name__}: "
-                              f"{printable(str(e).strip())[:200]}", {"url": printable(state.get("url") or base_url)},
+                              f"{clip(str(e).strip(), 200, secrets)}",
+                              {"url": printable(state.get("url") or base_url)},
                               step=_running_step(state)) from None
         finally:
             if w.ctx is ctx and not w.abandoned:
@@ -901,11 +923,12 @@ class LocalBrowser:
                     raise RenderError("render_failed", "the browser was stopped while the page was rendering",
                                       {"url": url}) from None
                 alive = self._alive(w, ctx)
+                secrets = self._site_secrets(ctx if alive else None, url)
                 if not alive:
                     self._shutdown(w)         # the window is gone: reopen it (once for this job, else for the next)
                 if alive or attempt == 2:
                     raise RenderError("render_failed", f"the page could not be read: {type(e).__name__}: "
-                                      f"{str(e).strip()[:200]}", {"url": url}) from None
+                                      f"{clip(str(e).strip(), 200, secrets)}", {"url": url}) from None
             finally:
                 if w.ctx is ctx and not w.abandoned:
                     self._remember_cookies(ctx, url)

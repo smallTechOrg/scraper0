@@ -34,6 +34,9 @@ def _client(server_url: str, token: str | None = None) -> AgentClient:
     return AgentClient(server_url, token, http=HTTP_FACTORY() if HTTP_FACTORY else None)
 
 
+DEBUG_ENV = "SCRAPER0_AGENT_DEBUG"           # set to 1: an unexpected error raises with its traceback
+
+
 def _err(message: str) -> None:
     print(GENERIC.text(str(message)) or "", file=sys.stderr, flush=True)
 
@@ -343,7 +346,10 @@ def cmd_login(args) -> int:
                 return EXIT_NO_BROWSER
             minutes = max(1, round(float(args.timeout) / 60))
 
+            waited = []
+
             def waiting():
+                waited.append(True)
                 print(f"Sign in to {site_id} in the Chrome window that opened (waiting up to {minutes} min)…",
                       flush=True)
             try:
@@ -368,7 +374,10 @@ def cmd_login(args) -> int:
             _err(f"signed in, but the server was not told ({getattr(e, 'code', None) or type(e).__name__}); "
                  "the next read will report it")
             return EXIT_REJECTED
-        print(f"signed in: this runner will read {site_id} as you")
+        if waited:
+            print(f"signed in: this runner will read {site_id} as you")
+        else:                                 # the profile was signed in already: no window was waited on
+            print(f"already signed in to {site_id}: this runner will read {site_id} as you")
         return EXIT_OK
     finally:
         client.close()
@@ -449,3 +458,14 @@ def main(argv: list[str] | None = None, configure_logging: bool = False) -> int:
         return 1
     except KeyboardInterrupt:
         return 0
+    except Exception as e:  # noqa: BLE001 — a traceback can hold page text or a secret: one redacted line instead
+        if os.environ.get(DEBUG_ENV, "").strip().lower() in ("1", "true", "yes"):
+            raise
+        _err(f"error: {_one_line(e)} (set {DEBUG_ENV}=1 for the full traceback)")
+        return 1
+
+
+def _one_line(e: BaseException, n: int = 300) -> str:
+    """An unexpected exception as one line: redacted (GENERIC) before it is cut, whitespace runs folded."""
+    text = GENERIC.text(f"{type(e).__name__}: {e}") or type(e).__name__
+    return " ".join(text.split())[:n]

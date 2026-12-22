@@ -609,6 +609,12 @@ def report_progress(runner_id: str, job_id: str, message: str | None, data: dict
     for k, v in (data if isinstance(data, dict) else {}).items():
         check_text(data=k)
         check_text(data=v)
+    # defence in depth (P2.1): the agent strips on the machine; what it sent passes the generic rules again here,
+    # before anything is stored or cut
+    if isinstance(message, str):
+        message = GENERIC.text(message)
+    if isinstance(data, dict):
+        data = GENERIC.value(data)
     with session_scope() as s:
         j = _own_running(s, runner_id, job_id)
         values: dict = {"heartbeat_at": now()}

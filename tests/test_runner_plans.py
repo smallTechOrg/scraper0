@@ -505,3 +505,43 @@ def test_set_session_service(asha):
     rows = select(Runner.id)
     with session_scope() as s:
         assert len(s.execute(rows).all()) == 1
+
+
+# ------------------------------------------------------------------ progress: the server's own redaction pass
+
+def test_progress_message_and_data_pass_the_generic_rules_before_they_are_stored(asha):
+    from test_runners import events
+    job_id = submit_plan(asha)
+    asha.claim()
+    r = asha.http.post(f"/v1/runner/jobs/{job_id}/progress", json={
+        "message": "step top: token: abcdef123456 password=hunter2 done",
+        "data": {"csrf": CSRF, "note": "password:\xa0pw1 x", "pages": 2, "where": f"{BASE}/in/x?csrfToken=abc"}})
+    assert r.status_code == 200 and r.json()["data"] == {"cancel": False}
+    progress = job_row(job_id).progress
+    assert progress == {"message": "step top: token: [redacted] password=[redacted] done", "csrf": "[redacted]",
+                        "note": "password:\xa0[redacted] x", "pages": 2,
+                        "where": f"{BASE}/in/x?csrfToken=[redacted]"}
+    assert events(job_id, "progress")[-1] == progress
+    blob = json.dumps(progress)
+    for leaked in ("abcdef123456", "hunter2", CSRF, "pw1", "csrfToken=abc"):
+        assert leaked not in blob
+
+
+def test_progress_message_is_redacted_before_it_is_cut(asha):
+    job_id = submit_plan(asha)
+    asha.claim()
+    secret = "Zq9" * 20                          # a strong value straddling the 300-character cut
+    message = "x" * 279 + " password: " + secret
+    assert asha.http.post(f"/v1/runner/jobs/{job_id}/progress", json={"message": message}).status_code == 200
+    stored = job_row(job_id).progress["message"]
+    assert stored == "x" * 279 + " password: [redacted]"
+    assert "Zq9" not in stored
+
+
+def test_progress_without_secrets_is_stored_as_sent(asha):
+    job_id = submit_plan(asha)
+    asha.claim()
+    r = asha.http.post(f"/v1/runner/jobs/{job_id}/progress", json={"message": "step top: reading the profile",
+                                                                    "data": {"pages": 1, "step": "top"}})
+    assert r.status_code == 200
+    assert job_row(job_id).progress == {"message": "step top: reading the profile", "pages": 1, "step": "top"}

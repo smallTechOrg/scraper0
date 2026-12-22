@@ -368,6 +368,10 @@ function AddRunnerModal({
             Run {paired ? "it" : "both"} from the root of a checkout of scraper0. A Chrome window opens on a profile used only by
             the runner.
           </p>
+          <p className="text-xs text-subtle">
+            Update the checkout first: <Cmd>git pull && uv sync</Cmd>. An older runner cannot run site reads and does not
+            strip login data on the machine.
+          </p>
         </div>
         {state}
         {error && <Alert>{error}</Alert>}
