@@ -25,7 +25,7 @@ import structlog
 from sqlalchemy import case, false, select, update
 from sqlalchemy.exc import IntegrityError
 
-from scraper0.db.models import RunnerPacing, Site, now
+from scraper0.db.models import Job, RunnerPacing, Site, now
 from scraper0.db.session import session_scope
 from scraper0.services.sites import SiteError
 
@@ -253,6 +253,57 @@ def reserve(user_id: str, site_id: str, limits: Limits, at: datetime | None = No
     # no site, action or email in this log line (spec/local-runner.md "Logging"); the user id is not an email
     log.info("local_call_refused", code="runner_rate_limited", user_id=user_id, limit=limit, retry_after_s=wait)
     raise SiteError(429, "runner_rate_limited", message, retry_after_s=wait, limit=limit, **extra)
+
+
+# ------------------------------------------------------------------ the daily write cap (P5.8)
+
+WRITE_DAILY_CAP = {"linkedin-com": 10}
+WRITE_DAILY_DEFAULT = 100
+
+
+def write_cap(site_id: str) -> int:
+    return WRITE_DAILY_CAP.get(site_id, WRITE_DAILY_DEFAULT)
+
+
+def _day_bounds(at: datetime) -> tuple[datetime, datetime]:
+    """The UTC instants that start and end the Asia/Kolkata calendar day of `at`."""
+    local = _utc(at).astimezone(KOLKATA)
+    start = datetime.combine(local.date(), datetime.min.time(), tzinfo=KOLKATA)
+    return start.astimezone(timezone.utc), (start + timedelta(days=1)).astimezone(timezone.utc)
+
+
+def _is_dry_run(inp) -> bool:
+    local = inp.get("local") if isinstance(inp, dict) else None
+    write = local.get("write") if isinstance(local, dict) else None
+    return isinstance(write, dict) and write.get("dry_run") is True
+
+
+def writes_today(s, user_id: str, site_id: str, at: datetime | None = None) -> int:
+    """Today's (Asia/Kolkata) local site_write jobs of this person on this site, dry runs not counted."""
+    start, end = _day_bounds(at or now())
+    rows = s.scalars(select(Job.input).where(Job.kind == "site_write", Job.runner_user_id == user_id,
+                                             Job.created_at >= start, Job.created_at < end))
+    return sum(1 for inp in rows if isinstance(inp, dict) and inp.get("site_id") == site_id
+               and not _is_dry_run(inp))
+
+
+def check_write_cap(s, user_id: str, site_id: str, at: datetime | None = None) -> None:
+    """Inside the transaction that inserts the write job (P5.8): the (person, site) pacing row is locked first, by a
+    no-op UPDATE (a row lock on Postgres, the write lock on SQLite, so the count below is exact under concurrent
+    submits), then today's writes are counted; at the cap → SiteError(429, "runner_rate_limited", limit="writes",
+    retry_after_s=<seconds to midnight India time>). It must be the first statement of its session (SQLite)."""
+    at = _utc(at or now())
+    P = RunnerPacing
+    s.execute(update(P).where(*_where(user_id, site_id)).values(error_streak=P.error_streak)
+              .execution_options(synchronize_session=False))
+    s.execute(select(P.user_id).where(*_where(user_id, site_id)).with_for_update())
+    cap = write_cap(site_id)
+    if writes_today(s, user_id, site_id, at) < cap:
+        return
+    wait = seconds_to_midnight(at)
+    log.info("local_call_refused", code="runner_rate_limited", user_id=user_id, limit="writes", retry_after_s=wait)
+    raise SiteError(429, "runner_rate_limited", f"{site_id} allows {cap} writes per person a day: try again after "
+                                                "midnight India time", retry_after_s=wait, limit="writes")
 
 
 # ------------------------------------------------------------------ settle, cool-downs, the error streak

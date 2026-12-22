@@ -4,7 +4,15 @@ line, header and body exactly as the agent sent it) so a test can assert what we
 
 Phase 3 (P3.8): a job added with `plan_level` 2 is failed at claim as `runner_outdated` when the claim declares a
 lower `plan_level` (missing = 1), and the claim goes on to the next job; `complete` and `fail` keep `usage`, `fail`
-keeps `partial`, and a `fail` body over 10 MB is refused (413 payload_too_large) before it is read."""
+keeps `partial`, and a `fail` body over 10 MB is refused (413 payload_too_large) before it is read.
+
+Phase 5 (P5.6, P5.10): a `progress` call with `data.submit_started` is the commit handshake. It answers
+`{"cancel", "commit"}` (`commit` only then), by the knobs: `commit_mode` "ok" (commit true unless the job is
+cancelled: then `{"cancel": true, "commit": false}`), "refuse" (commit false) or "cancel" (the job is cancelled and
+the answer is `{"cancel": true, "commit": false}`); `commit_drop` drops that many answers (the request is recorded,
+then the connection fails); `commit_never` drops every one (a read timeout). Every handshake request is in
+`handshakes` (job id, in order) and every confirmation in `commits`. `fail` keeps `committed` and `capture`,
+`complete` keeps `capture`; a capture over 1 MB encoded is dropped (`capture_dropped`), the report still lands."""
 from __future__ import annotations
 
 import json
@@ -16,6 +24,7 @@ BASE_URL = "https://scraper0.test"
 TOKEN = "s0r_faketoken0123456789abcdefghij"
 CODE = "K7M2Q-9XPTD"
 MAX_FAIL_BODY = 10_000_000
+MAX_CAPTURE = 1_000_000
 SETTINGS = {"poll_interval_s": 3, "heartbeat_interval_s": 10, "online_window_s": 45, "protocol": 1}
 TENANT = {"id": "t1", "slug": "smalltech", "name": "smallTech"}
 ACCOUNT = {"email": "asha@smalltech.in", "name": "Asha"}
@@ -59,6 +68,51 @@ def plan_job(job_id: str = "job1", handle: str = "williamhgates", plan: dict | N
     return job
 
 
+WRITE_PLAN = {
+    "plan_version": 1, "kind": "action", "mode": "write", "name": "schedule a note",
+    "run_timeout_s": 300,
+    "pace": {"min_ms": 3000, "max_ms": 9000},
+    "safety": {"session_cookie": "li_at", "same_site": "domain", "http_error": "continue"},
+    "evidence": {"scope": ["[role='dialog']", "main", "body"], "hide": ["#msg-overlay"]},
+    "inputs": {
+        "text": {"type": "string", "required": True, "max_length": 3000, "text_rules": True},
+        "scheduled_at": {"type": "string", "required": True, "max_length": 40,
+                         "datetime_window": {"min_ahead_s": 3600, "max_ahead_s": 7776000, "step_minutes": 15}},
+    },
+    "steps": [
+        {"id": "open", "type": "browser", "do": "goto", "url": "{site.base_url}/notes/new"},
+        {"id": "session", "type": "session", "key": "fixture",
+         "sign_in": {"url": "{site.base_url}/login", "check_url": "{site.base_url}/feed/"},
+         "logged_in": {"visible": [{"css": "#me"}], "timeout_ms": 3000}},
+        {"id": "write", "type": "browser", "do": "type", "target": {"css": "#editor"}, "value": "{input.text}"},
+        {"id": "submit", "type": "browser", "do": "click", "target": {"css": "#schedule"}, "commit": True},
+        {"id": "check", "type": "verify", "steps": [
+            {"id": "listed", "type": "browser", "do": "wait_for", "target": {"css": "#done"}}]},
+    ],
+    "dry_run": {"show": {"fields": {"text": {"css": "#editor"}}}, "discard": [
+        {"id": "discard", "type": "browser", "do": "press", "key": "Escape"}]},
+    "output": {"scheduled": {"from": "input.scheduled_at"}},
+}
+
+
+def write_job(job_id: str = "job1", text: str = "Hello from smallTech", scheduled_at: str | None = None,
+              plan: dict | None = WRITE_PLAN, dry_run: bool = False, base_url: str = "https://fixture.test",
+              **over) -> dict:
+    """A RunnerJob of kind site_write (spec/local-runner.md P5.10). `scheduled_at` defaults to 10 days ahead on a
+    quarter hour, in UTC."""
+    if scheduled_at is None:
+        from datetime import UTC, datetime, timedelta
+        at = (datetime.now(UTC) + timedelta(days=10)).replace(second=0, microsecond=0)
+        at = at.replace(minute=at.minute - at.minute % 15)
+        scheduled_at = at.strftime("%Y-%m-%dT%H:%M:00Z")
+    job = {"id": job_id, "kind": "site_write", "type": "plan", "site_id": "fixture-test", "action": "schedule_note",
+           "version": 1, "input": {"text": text, "scheduled_at": scheduled_at}, "plan": plan,
+           "site": {"base_url": base_url}, "options": {"timeout_s": 300}, "deadline_s": 345,
+           "budget": {"page_loads": 3}, "write": {"dry_run": dry_run}}
+    job.update(over)
+    return job
+
+
 def _err(status: int, code: str, message: str = "") -> httpx.Response:
     return httpx.Response(status, json={"error": {"code": code, "message": message or code}})
 
@@ -80,6 +134,12 @@ class FakeRunnerServer:
         self.raw: list[bytes] = []              # every request as sent: method, path, query, headers and body bytes
         self.sign_ins: dict[str, dict] = {}     # site id → SignIn (GET /v1/runner/sites/{id}/sign-in)
         self.sessions: dict[str, dict] = {}     # site id → {"state"} (POST /v1/runner/sessions/{id})
+        self.commit_mode = "ok"                 # P5.6: "ok" | "refuse" | "cancel"
+        self.commit_drop = 0                    # this many next handshake answers are lost (connection error)
+        self.commit_never = False               # no handshake is ever answered (a read timeout)
+        self.handshakes: list[str] = []         # job ids, one per handshake request received
+        self.commits: list[str] = []            # job ids the server confirmed (commit: true)
+        self.events: list[tuple[str, str]] = []     # (job id, "handshake" | "commit") in order, for tests
 
     # ---------------------------------------------------------------- test helpers
     def paired(self) -> FakeRunnerServer:
@@ -91,7 +151,9 @@ class FakeRunnerServer:
         job = job or render_job()
         self.queue.append(job)
         self.jobs[job["id"]] = {"status": "queued", "cancel": False, "result": None, "error": None, "progress": [],
-                                "plan_level": int(plan_level), "usage": None, "partial": None}
+                                "plan_level": int(plan_level), "usage": None, "partial": None,
+                                "committed": None, "capture": None, "capture_dropped": False,
+                                "submit_started": False}
         return job
 
     def http(self) -> httpx.Client:
@@ -199,15 +261,53 @@ class FakeRunnerServer:
                 return _err(409, "job_not_running", "the job already ended")
             if parts[4] == "progress":
                 job["progress"].append(body)
+                if isinstance(body.get("data"), dict) and body["data"].get("submit_started") is True:
+                    return self._handshake(parts[3], job, request)
                 return httpx.Response(200, json={"data": {"cancel": job["cancel"]}})
             if parts[4] == "complete":
                 job["status"], job["result"] = "succeeded", body.get("result")
                 job["usage"] = body.get("usage")
+                self._keep_capture(job, body)
                 return httpx.Response(200, json={"data": {"status": "succeeded"}})
             if parts[4] == "fail":
                 error = body.get("error") or {}
                 job["error"] = error
                 job["usage"], job["partial"] = body.get("usage"), body.get("partial")
+                job["committed"] = body.get("committed")
+                self._keep_capture(job, body)
                 job["status"] = "cancelled" if error.get("code") == "cancelled" and job["cancel"] else "failed"
                 return httpx.Response(200, json={"data": {"status": job["status"]}})
         return _err(404, "not_found", "no such route")
+
+    def _handshake(self, job_id: str, job: dict, request: httpx.Request) -> httpx.Response:
+        """P5.6 step 2, with the knobs of the class docstring."""
+        self.handshakes.append(job_id)
+        self.events.append((job_id, "handshake"))
+        if self.commit_never:
+            raise httpx.ReadTimeout("no answer", request=request)
+        if self.commit_mode == "cancel":
+            job["cancel"] = True
+        if job["cancel"]:
+            answer = {"cancel": True, "commit": False}
+        elif self.commit_mode == "refuse":
+            answer = {"cancel": False, "commit": False}
+        else:
+            answer = {"cancel": False, "commit": True}
+            job["submit_started"] = True
+            if job_id not in self.commits:
+                self.commits.append(job_id)
+                self.events.append((job_id, "commit"))
+        if self.commit_drop > 0:
+            self.commit_drop -= 1
+            raise httpx.ConnectError("connection reset", request=request)
+        return httpx.Response(200, json={"data": answer})
+
+    @staticmethod
+    def _keep_capture(job: dict, body: dict) -> None:
+        cap = body.get("capture")
+        if cap is None:
+            return
+        if len(json.dumps(cap).encode()) > MAX_CAPTURE:
+            job["capture"], job["capture_dropped"] = None, True
+        else:
+            job["capture"] = cap

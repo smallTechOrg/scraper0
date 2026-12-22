@@ -186,14 +186,18 @@ def progress(job_id: str, request: Request, body: dict | None = Body(None)):
     if data is not None and not isinstance(data, dict):
         raise APIError(422, "invalid_input", "data must be an object")
     runner_id = _runner_id(request)
-    return {"data": {"cancel": _call(runners.report_progress, runner_id, job_id, message, data)}}
+    cancel, commit = _call(runners.report_progress, runner_id, job_id, message, data)
+    out = {"cancel": cancel}
+    if commit is not None:          # only when the call sent submit_started: the commit handshake (P5.6)
+        out["commit"] = commit
+    return {"data": out}
 
 
 @router.post("/runner/jobs/{job_id}/complete")
 def complete(job_id: str, authed: tuple[str, dict] = Depends(_authed_result)):
     runner_id, body = authed
     status = _call(runners.complete, runner_id, job_id, body.get("result"), body.get("duration_ms"),
-                   body.get("usage"))
+                   body.get("usage"), body.get("capture"))
     return {"data": {"status": status}}
 
 
@@ -208,8 +212,10 @@ def fail(job_id: str, authed: tuple[str, dict] = Depends(_authed_failure)):
     """Read like `complete` (P3.8): the token is authenticated before any of the body is read, and the body (it may
     carry a partial output) is capped at 10 MB."""
     runner_id, body = authed
+    committed = body.get("committed")
     return {"data": {"status": _call(runners.fail, runner_id, job_id, body.get("error"), body.get("duration_ms"),
-                                     body.get("usage"), body.get("partial"))}}
+                                     body.get("usage"), body.get("partial"),
+                                     committed if isinstance(committed, bool) else None, body.get("capture"))}}
 
 
 @router.get("/runner/sites/{site_id}/sign-in")

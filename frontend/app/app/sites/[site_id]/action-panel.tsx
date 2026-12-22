@@ -1,7 +1,8 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useConfirm } from "@/components/confirm";
+import { Modal } from "@/components/modal";
 import { ItemsTable, StoredItemsTable } from "@/components/items-table";
 import { hasRecipe, RecipeView } from "@/components/recipe-view";
 import { useSession } from "@/components/session";
@@ -34,20 +35,32 @@ import {
   StatusBadge,
   Table,
   Td,
+  Textarea,
   Th,
 } from "@/components/ui";
 import {
+  api,
   ApiError,
+  dryRunPreview,
   errorMessage,
+  hasFriendlyV2Message,
+  itemPreview,
+  RUNNER_REASONS,
   sitesApi,
+  TERMINAL_STATUSES,
   type Action,
   type ActionContract,
   type ActionVersion,
+  type Capture,
+  type DryRun,
+  type DryRunPreview,
   type ItemSort,
   type Job,
   type ReadResult,
   type RunOn,
   type Site,
+  type WriteSummary,
+  type WriteSummaryPart,
 } from "@/lib/api";
 import { formatDate, jobErrorText, timeAgo } from "@/lib/format";
 import { useAsync, type AsyncState } from "@/lib/hooks";
@@ -295,8 +308,9 @@ function DraftReview({
   onKeep: () => void;
 }) {
   const v = versions.data?.find((x) => x.version === versionNo);
-  const items = v?.preview?.items ?? fallbackItems;
-  const count = v?.preview?.count ?? items?.length ?? 0;
+  const pv = itemPreview(v?.preview ?? null);
+  const items = pv?.items ?? fallbackItems;
+  const count = pv?.count ?? items?.length ?? 0;
   const loading = !v && versions.loading;
   const isDraft = !v || v.status === "draft";
 
@@ -313,7 +327,7 @@ function DraftReview({
           loading
             ? "Loading the preview…"
             : `${count} item${count === 1 ? "" : "s"} found${
-                v?.preview?.checked_at ? ` · checked ${timeAgo(v.preview.checked_at)}` : ""
+                pv?.checked_at ? ` · checked ${timeAgo(pv.checked_at)}` : ""
               }${items && count > items.length ? ` · showing the first ${items.length}` : ""}`
         }
         actions={
@@ -349,6 +363,505 @@ function DraftReview({
 }
 
 // ---------------------------------------------------------------------------
+// Local writes: write summary, dry-run preview and the Dry run form (spec/local-runner.md P5.7, P5.13)
+// ---------------------------------------------------------------------------
+
+/** A write action that runs on a person's local runner (Phase 5: LinkedIn company-page posts). */
+function isLocalWrite(action: Action): boolean {
+  return action.kind === "write" && action.run_on === "local";
+}
+
+/** One part of `write_summary` in words: the server's describe() text, else its step, target and input. */
+function partText(p: WriteSummaryPart | null | undefined): string | null {
+  if (p === null || p === undefined) return null;
+  if (typeof p === "string") return p || null;
+  if (typeof p.describe === "string" && p.describe) return p.describe;
+  const bits: string[] = [];
+  if (typeof p.target === "string" && p.target) bits.push(p.target);
+  if (typeof p.input === "string" && p.input) bits.push(`from input.${p.input.replace(/^input\./, "")}`);
+  if (typeof p.kind === "string" && p.kind) bits.push(`(${p.kind})`);
+  if (bits.length === 0 && typeof p.step === "string" && p.step) bits.push(`step ${p.step}`);
+  return bits.length > 0 ? bits.join(" ") : JSON.stringify(p);
+}
+
+function partList(v: WriteSummaryPart | WriteSummaryPart[] | null | undefined): string[] {
+  const list = Array.isArray(v) ? v : v === null || v === undefined ? [] : [v];
+  return list.map(partText).filter((x): x is string => !!x);
+}
+
+/** What a write version commits, types, attaches and verifies (P5.13). */
+function WriteSummaryView({ summary }: { summary: WriteSummary | null | undefined }) {
+  if (!summary) {
+    return <p className="text-xs text-subtle">This server did not send a summary of the version&apos;s steps.</p>;
+  }
+  const commit = partText(summary.commit);
+  const rows: { label: string; items: string[] }[] = [
+    { label: "Commits", items: commit ? [commit] : [] },
+    { label: "Types", items: partList(summary.types) },
+    { label: "Attaches", items: partList(summary.attach) },
+    { label: "Verifies", items: partList(summary.verify) },
+    { label: "A dry run", items: partList(summary.dry_run) },
+  ];
+  return (
+    <dl className="space-y-1.5 text-sm">
+      {rows.map((r) => (
+        <div key={r.label} className="grid gap-x-3 sm:grid-cols-[6rem_1fr]">
+          <dt className="text-xs font-medium text-subtle sm:pt-0.5">{r.label}</dt>
+          <dd className="min-w-0 text-fg">
+            {r.items.length === 0 ? (
+              <span className="text-subtle">nothing</span>
+            ) : r.items.length === 1 ? (
+              <span className="break-words">{r.items[0]}</span>
+            ) : (
+              <ul className="list-disc space-y-0.5 pl-4">
+                {r.items.map((t, i) => (
+                  <li key={i} className="break-words">
+                    {t}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function shownText(v: unknown): string {
+  if (v === null || v === undefined || v === "") return "—";
+  if (typeof v === "string") return v;
+  try {
+    return JSON.stringify(v);
+  } catch {
+    return String(v);
+  }
+}
+
+/** The values `dry_run.show` read at the commit step: identity, text, scheduled line… */
+function ShownValues({ shown }: { shown: Record<string, unknown> | null | undefined }) {
+  const entries = Object.entries(shown ?? {});
+  if (entries.length === 0) return <p className="text-xs text-subtle">Nothing was read at the commit step.</p>;
+  return (
+    <dl className="space-y-1 text-sm">
+      {entries.map(([k, v]) => (
+        <div key={k} className="grid gap-x-3 sm:grid-cols-[8rem_1fr]">
+          <dt className="font-mono text-xs text-subtle sm:pt-0.5">{k}</dt>
+          <dd className="min-w-0 whitespace-pre-wrap break-words">{shownText(v)}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+/** The version's last dry run (P5.7 preview), or the warning that it was never dry-run. */
+function DryRunPreviewView({ preview }: { preview: DryRunPreview | null }) {
+  if (!preview) {
+    return <Alert tone="warning">This version was never dry-run: run one first.</Alert>;
+  }
+  const reason = preview.error?.code ? RUNNER_REASONS[preview.error.code] : undefined;
+  return (
+    <div className="space-y-2">
+      <p className="flex flex-wrap items-center gap-2 text-sm">
+        <Badge tone={preview.ok ? "success" : "danger"}>{preview.ok ? "dry run ok" : "dry run failed"}</Badge>
+        <span className="text-muted">
+          <time dateTime={preview.at} title={formatDate(preview.at)}>
+            {timeAgo(preview.at)}
+          </time>
+          {preview.by ? ` by ${preview.by}` : ""}
+        </span>
+        {preview.job_id && <JobLink id={preview.job_id}>Its job</JobLink>}
+      </p>
+      {preview.error && (
+        <Alert>
+          <p>
+            <span className="font-mono text-xs font-semibold">{preview.error.code}</span>
+            {preview.error.step ? <span className="text-xs"> at step {preview.error.step}</span> : null}
+          </p>
+          <p className="mt-0.5">{preview.error.message}</p>
+          {reason && reason !== preview.error.message && <p className="mt-0.5">{reason}</p>}
+        </Alert>
+      )}
+      {(preview.would_commit || preview.stopped_at) && (
+        <p className="text-sm">
+          <span className="text-xs font-medium text-subtle">Would commit: </span>
+          {preview.would_commit ?? "—"}
+          {preview.stopped_at && <span className="text-xs text-subtle"> (stopped at {preview.stopped_at})</span>}
+        </p>
+      )}
+      {preview.shown && Object.keys(preview.shown).length > 0 && <ShownValues shown={preview.shown} />}
+    </div>
+  );
+}
+
+/** One field of a write action's input, from `input_schema.properties.input`. */
+interface WriteField {
+  name: string;
+  kind: "text" | "textarea" | "datetime" | "number" | "integer" | "boolean" | "enum";
+  required: boolean;
+  hint?: string;
+  choices?: string[];
+}
+
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+function writeFields(schema: Action["input_schema"]): WriteField[] {
+  const input = asRecord(asRecord(schema?.properties)?.input);
+  const props = asRecord(input?.properties);
+  if (!props) return [];
+  const required = Array.isArray(input?.required) ? (input.required as unknown[]) : [];
+  return Object.entries(props).map(([name, raw]) => {
+    const p = asRecord(raw) ?? {};
+    const t = Array.isArray(p.type) ? p.type.find((x) => x !== "null") : p.type;
+    const enums = Array.isArray(p.enum) ? p.enum.filter((x): x is string => typeof x === "string") : [];
+    let kind: WriteField["kind"] = "text";
+    if (enums.length > 0) kind = "enum";
+    else if (t === "boolean") kind = "boolean";
+    else if (t === "integer") kind = "integer";
+    else if (t === "number") kind = "number";
+    else if (p.format === "date-time" || name === "scheduled_at" || name.endsWith("_at")) kind = "datetime";
+    else if (name === "text" || name === "body" || name === "message") kind = "textarea";
+    const desc = typeof p.description === "string" && p.description ? p.description : undefined;
+    return {
+      name,
+      kind,
+      required: required.includes(name),
+      hint:
+        desc ??
+        (kind === "datetime"
+          ? "In your time zone, sent with its offset. At least 60 minutes and at most 90 days ahead, on a quarter hour."
+          : undefined),
+      choices: enums.length > 0 ? enums : undefined,
+    };
+  });
+}
+
+type WriteValues = Record<string, string | boolean>;
+
+/** A `datetime-local` value ("2027-01-05T10:00") as ISO 8601 with the browser's offset ("…T10:00:00+05:30"). */
+function withBrowserOffset(local: string): string | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(local);
+  if (!m) return null;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), 0, 0);
+  if (Number.isNaN(d.getTime())) return null;
+  const off = -d.getTimezoneOffset();
+  const sign = off >= 0 ? "+" : "-";
+  const abs = Math.abs(off);
+  const hh = String(Math.floor(abs / 60)).padStart(2, "0");
+  const mm = String(abs % 60).padStart(2, "0");
+  return `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:00${sign}${hh}:${mm}`;
+}
+
+function writeInput(fields: WriteField[], values: WriteValues): { input?: Record<string, unknown>; error?: string; field?: string } {
+  const input: Record<string, unknown> = {};
+  for (const f of fields) {
+    const v = values[f.name];
+    if (f.kind === "boolean") {
+      if (v === true) input[f.name] = true;
+      continue;
+    }
+    const raw = typeof v === "string" ? v : "";
+    const text = f.kind === "textarea" ? raw : raw.trim();
+    if (!text.trim()) {
+      if (f.required) return { error: `${f.name} is required.`, field: f.name };
+      continue;
+    }
+    if (f.kind === "number" || f.kind === "integer") {
+      const n = Number(text);
+      if (!Number.isFinite(n) || (f.kind === "integer" && !Number.isInteger(n))) {
+        return { error: `${f.name} must be ${f.kind === "integer" ? "a whole number" : "a number"}.`, field: f.name };
+      }
+      input[f.name] = n;
+    } else if (f.kind === "datetime") {
+      const iso = withBrowserOffset(text);
+      if (!iso) return { error: `${f.name} must be a date and time.`, field: f.name };
+      input[f.name] = iso;
+    } else {
+      input[f.name] = text;
+    }
+  }
+  return { input };
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+type DryRunState =
+  | { phase: "idle" }
+  | { phase: "running"; jobId?: string }
+  | { phase: "done"; dryRun: DryRun; jobId: string }
+  | {
+      phase: "error";
+      code: string;
+      message: string;
+      reason?: string;
+      jobId?: string;
+      capture?: Capture | null;
+    };
+
+/** The screenshot and quoted page text of a dry run or a failed one (P5.9), read from the job's evidence. */
+function DryRunEvidence({ jobId }: { jobId: string }) {
+  const ev = useAsync(() => api.jobEvidence(jobId), `dry-run-evidence|${jobId}`);
+  if (ev.loading && !ev.data) return <LoadingState label="Loading the snapshot…" />;
+  if (ev.error || !ev.data) {
+    const gone = ev.error instanceof ApiError && ev.error.status === 404;
+    return <p className="text-xs text-subtle">{gone ? "No snapshot was kept for this run." : `Couldn't load the snapshot: ${errorMessage(ev.error)}`}</p>;
+  }
+  const e = ev.data;
+  return (
+    <div className="space-y-2">
+      {e.screenshot && (
+        // eslint-disable-next-line @next/next/no-img-element -- a same-origin, authenticated JPEG; next/image cannot proxy it
+        <img
+          src={api.jobEvidenceScreenshotUrl(jobId, e.screenshot.url)}
+          alt={`Screenshot of the runner's tab at step ${e.step ?? "?"}`}
+          width={e.screenshot.width}
+          height={e.screenshot.height}
+          className="h-auto max-h-96 w-full rounded-md border border-border object-contain object-top"
+        />
+      )}
+      {e.page_text && (
+        <blockquote className="max-h-48 overflow-auto whitespace-pre-wrap break-words border-l-2 border-border-strong pl-3 text-xs text-muted">
+          {e.page_text}
+        </blockquote>
+      )}
+    </div>
+  );
+}
+
+function DryRunModal({
+  site,
+  action,
+  version,
+  onClose,
+  onFinished,
+}: {
+  site: Site;
+  action: Action;
+  version: number;
+  onClose: () => void;
+  /** The version's dry-run preview changed: reload the versions. */
+  onFinished: () => void;
+}) {
+  const fields = useMemo(() => writeFields(action.input_schema), [action.input_schema]);
+  const [values, setValues] = useState<WriteValues>({});
+  const [fieldError, setFieldError] = useState<{ field: string; message: string } | null>(null);
+  const [state, setState] = useState<DryRunState>({ phase: "idle" });
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const running = state.phase === "running";
+
+  async function follow(jobId: string) {
+    setState({ phase: "running", jobId });
+    const until = Date.now() + 5 * 60 * 1000;
+    while (alive.current && Date.now() < until) {
+      await sleep(2000);
+      if (!alive.current) return;
+      const job = await api.job(jobId);
+      if (!alive.current) return;
+      if (!TERMINAL_STATUSES.includes(job.status)) continue;
+      onFinished();
+      const result = asRecord(job.result);
+      if (job.status === "succeeded" && asRecord(result?.data)?.dry_run === true) {
+        return setState({ phase: "done", dryRun: result!.data as DryRun, jobId });
+      }
+      return setState({
+        phase: "error",
+        code: job.error_code || job.status,
+        message: jobErrorText(job.error) ?? `The job ${job.status}.`,
+        jobId,
+        capture: (asRecord(result?.capture) as Capture | null) ?? null,
+      });
+    }
+    if (alive.current) {
+      setState({ phase: "error", code: "still_running", message: "The dry run is still running. Follow it on its job page.", jobId });
+    }
+  }
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (running) return;
+    const built = writeInput(fields, values);
+    if (!built.input) return setFieldError({ field: built.field ?? "", message: built.error ?? "Check the input." });
+    setFieldError(null);
+    setState({ phase: "running" });
+    try {
+      // On your own runner (no run_as). The dashboard's proxy cuts a request at 30 s, so the server answers
+      // within 25 s; a slower run comes back as 202 and the job is followed.
+      const res = await sitesApi.dryRun(site.site_id, action.name, version, { input: built.input, timeout_s: 25 });
+      if (!alive.current) return;
+      if ("dry_run" in res) {
+        onFinished();
+        return setState({ phase: "done", dryRun: res.dry_run, jobId: res.job_id });
+      }
+      await follow(res.job_id);
+    } catch (err) {
+      if (!alive.current) return;
+      if (err instanceof ApiError) {
+        if (err.details.job_id) onFinished();
+        setState({
+          phase: "error",
+          code: err.code,
+          message: err.message,
+          reason: err.details.reason,
+          jobId: err.details.job_id,
+          capture: err.extra.capture,
+        });
+      } else {
+        setState({ phase: "error", code: "error", message: errorMessage(err) });
+      }
+    }
+  }
+
+  const errorFor = (name: string) => (fieldError?.field === name ? fieldError.message : null);
+  const setValue = (name: string, v: string | boolean) => setValues((prev) => ({ ...prev, [name]: v }));
+  const reasonKey = state.phase === "error" ? (state.reason ?? (hasFriendlyV2Message(state.code) ? undefined : state.code)) : undefined;
+  const reasonText = reasonKey ? RUNNER_REASONS[reasonKey] : undefined;
+
+  return (
+    <Modal
+      open
+      onClose={() => !running && onClose()}
+      title={`Dry run version ${version}`}
+      description="Runs the plan on your own runner up to its commit step, with every rule of a real run, then stops: it never clicks the commit step. Nothing is posted or deleted."
+      size="lg"
+      footer={
+        <>
+          <Button onClick={onClose} disabled={running}>
+            Close
+          </Button>
+          <Button type="submit" form="dry-run-form" variant="primary" loading={running}>
+            {running ? "Running on your runner…" : state.phase === "idle" ? "Start dry run" : "Run again"}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        <form id="dry-run-form" onSubmit={submit} className="space-y-3" noValidate>
+          {fields.length === 0 ? (
+            <p className="text-sm text-muted">This action takes no input.</p>
+          ) : (
+            fields.map((f) =>
+              f.kind === "boolean" ? (
+                <Checkbox
+                  key={f.name}
+                  label={f.name}
+                  hint={f.hint}
+                  checked={values[f.name] === true}
+                  onChange={(v) => setValue(f.name, v)}
+                  disabled={running}
+                />
+              ) : (
+                <Field key={f.name} label={<span className="font-mono">{f.name}</span>} optional={!f.required} hint={f.hint} error={errorFor(f.name)}>
+                  {(id, hint) =>
+                    f.kind === "textarea" ? (
+                      <Textarea
+                        id={id}
+                        aria-describedby={hint}
+                        aria-invalid={!!errorFor(f.name) || undefined}
+                        value={typeof values[f.name] === "string" ? (values[f.name] as string) : ""}
+                        onChange={(e) => setValue(f.name, e.target.value)}
+                        disabled={running}
+                        maxLength={3000}
+                      />
+                    ) : f.kind === "enum" ? (
+                      <Select
+                        id={id}
+                        aria-describedby={hint}
+                        value={typeof values[f.name] === "string" ? (values[f.name] as string) : ""}
+                        onChange={(e) => setValue(f.name, e.target.value)}
+                        disabled={running}
+                      >
+                        <option value="">{f.required ? "Choose…" : "(none)"}</option>
+                        {f.choices?.map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                      </Select>
+                    ) : (
+                      <Input
+                        id={id}
+                        type={f.kind === "datetime" ? "datetime-local" : f.kind === "text" ? "text" : "number"}
+                        step={f.kind === "datetime" ? 900 : f.kind === "integer" ? 1 : f.kind === "number" ? "any" : undefined}
+                        aria-describedby={hint}
+                        aria-invalid={!!errorFor(f.name) || undefined}
+                        value={typeof values[f.name] === "string" ? (values[f.name] as string) : ""}
+                        onChange={(e) => setValue(f.name, e.target.value)}
+                        disabled={running}
+                      />
+                    )
+                  }
+                </Field>
+              ),
+            )
+          )}
+        </form>
+
+        {state.phase === "running" && (
+          <LoadingState
+            label={state.jobId ? "Still running on your runner… this takes longer than usual." : "Waiting for your runner to reach the commit step…"}
+          />
+        )}
+
+        {state.phase === "done" && (
+          <div className="space-y-3">
+            <Alert tone="success">
+              {state.dryRun.stopped_at
+                ? `Stopped at the commit step ${state.dryRun.stopped_at}: nothing was clicked.`
+                : "The commit step was skipped by its condition (for example the post is already gone): nothing would be clicked."}{" "}
+              {state.dryRun.discarded ? "The composer was discarded." : ""}{" "}
+              <JobLink id={state.jobId}>View the job</JobLink>
+            </Alert>
+            <p className="text-sm">
+              <span className="text-xs font-medium text-subtle">Would commit: </span>
+              {state.dryRun.would_commit ?? "—"}
+            </p>
+            <div>
+              <p className="mb-1 text-xs font-medium text-subtle">What the page showed at the commit step</p>
+              <ShownValues shown={state.dryRun.shown} />
+            </div>
+            <DryRunEvidence jobId={state.jobId} />
+          </div>
+        )}
+
+        {state.phase === "error" && (
+          <div className="space-y-3">
+            <Alert>
+              <p>
+                <span className="font-mono text-xs font-semibold">{state.code}</span>
+                {state.reason && (
+                  <>
+                    {" · "}
+                    <span className="font-mono text-xs font-semibold">{state.reason}</span>
+                  </>
+                )}
+              </p>
+              <p className="mt-1">{state.message}</p>
+              {reasonText && reasonText !== state.message && <p className="mt-1">{reasonText}</p>}
+              {state.capture?.step && <p className="mt-1 text-xs">Failed at step {state.capture.step}.</p>}
+              {state.jobId && (
+                <p className="mt-1">
+                  <JobLink id={state.jobId}>View the job and its evidence</JobLink>
+                </p>
+              )}
+            </Alert>
+            {state.jobId && state.capture && <DryRunEvidence jobId={state.jobId} />}
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Versions
 // ---------------------------------------------------------------------------
 
@@ -360,6 +873,7 @@ function VersionsCard({
   canLearn,
   onLearn,
   onLock,
+  onDryRun,
   busy,
 }: {
   action: Action;
@@ -370,10 +884,13 @@ function VersionsCard({
   canLearn: boolean;
   onLearn: () => void;
   onLock: (v: number) => void;
+  /** A local write: tenant admins dry-run any version on their own runner (P5.7); undefined hides the button. */
+  onDryRun?: (v: number) => void;
   busy: boolean;
 }) {
   const [open, setOpen] = useState<number | null>(null);
   const list = [...(versions.data ?? [])].sort((a, b) => b.version - a.version);
+  const localWrite = isLocalWrite(action);
 
   return (
     <Card>
@@ -411,7 +928,7 @@ function VersionsCard({
               <Th>Status</Th>
               <Th className="hidden sm:table-cell">Created</Th>
               <Th className="hidden md:table-cell">Locked</Th>
-              <Th>Items</Th>
+              <Th>{localWrite ? "Dry run" : "Items"}</Th>
               <Th className="w-0">
                 <span className="sr-only">Actions</span>
               </Th>
@@ -447,12 +964,30 @@ function VersionsCard({
                         "—"
                       )}
                     </Td>
-                    <Td className="tabular-nums">{v.preview ? v.preview.count : "—"}</Td>
+                    <Td className="tabular-nums">
+                      {localWrite ? (
+                        (() => {
+                          const d = dryRunPreview(v.preview);
+                          return d ? (
+                            <Badge tone={d.ok ? "success" : "danger"}>{d.ok ? "dry run ok" : "dry run failed"}</Badge>
+                          ) : (
+                            <span className="text-xs text-subtle">never dry-run</span>
+                          );
+                        })()
+                      ) : (
+                        (itemPreview(v.preview)?.count ?? "—")
+                      )}
+                    </Td>
                     <Td>
                       <div className="flex justify-end gap-1.5">
-                        {((v.preview && v.preview.items.length > 0) || hasRecipe(v.implementation_snapshot)) && (
+                        {((itemPreview(v.preview)?.items.length ?? 0) > 0 || hasRecipe(v.implementation_snapshot) || localWrite) && (
                           <Button size="sm" variant="ghost" onClick={() => setOpen(expanded ? null : v.version)} aria-expanded={expanded}>
-                            {expanded ? "Hide" : "Recipe & preview"}
+                            {expanded ? "Hide" : localWrite ? "Steps & dry run" : "Recipe & preview"}
+                          </Button>
+                        )}
+                        {onDryRun && localWrite && v.status !== "retired" && (
+                          <Button size="sm" onClick={() => onDryRun(v.version)}>
+                            Dry run
                           </Button>
                         )}
                         {canLock && v.status === "draft" && (
@@ -466,8 +1001,22 @@ function VersionsCard({
                   {expanded && (
                     <tr>
                       <td colSpan={6} className="border-b border-border bg-surface-2/50 p-0">
+                        {localWrite && (
+                          <div className="grid gap-4 px-4 py-3 sm:px-5 lg:grid-cols-2">
+                            <div>
+                              <p className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-subtle">What it does</p>
+                              <WriteSummaryView summary={v.write_summary} />
+                            </div>
+                            <div>
+                              <p className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-subtle">Last dry run</p>
+                              <DryRunPreviewView preview={dryRunPreview(v.preview)} />
+                            </div>
+                          </div>
+                        )}
                         <RecipeView snapshot={v.implementation_snapshot} />
-                        {v.preview && <ItemsTable rows={toItemRows(v.preview.items)} entity={action.entity ?? undefined} />}
+                        {itemPreview(v.preview) && (
+                          <ItemsTable rows={toItemRows(itemPreview(v.preview)!.items)} entity={action.entity ?? undefined} />
+                        )}
                       </td>
                     </tr>
                   )}
@@ -845,8 +1394,10 @@ export function ActionPanel({
   const [refreshNote, setRefreshNote] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [itemsKey, setItemsKey] = useState(0);
+  const [dryRunVersion, setDryRunVersion] = useState<number | null>(null);
 
   const write = action.kind === "write";
+  const localWrite = isLocalWrite(action);
   const learned = action.implementation === "learned";
   const broken = action.status === "broken";
   const canMutate = canAdmin && !write;
@@ -929,6 +1480,8 @@ export function ActionPanel({
   async function lock(v: number) {
     const current = action.locked_version;
     const out: { contract?: ActionContract } = {};
+    const ver = versions.data?.find((x) => x.version === v);
+    const linkedin = site.site_id === "linkedin-com";
     const ok = await confirm({
       title: `Lock version ${v}?`,
       message: (
@@ -941,10 +1494,37 @@ export function ActionPanel({
           {current !== null && current !== v && (
             <span className="mt-2 block">Version {current}, the one in use now, becomes retired.</span>
           )}
+          {localWrite && (
+            <span className="mt-2 block font-medium text-fg">
+              {linkedin ? (
+                <>
+                  This version writes on LinkedIn <strong>as a company page</strong>, from the runner of the person each
+                  call names (<code className="font-mono">run_as</code>), on the page each call names (
+                  <code className="font-mono">page</code>); that person must administer it.
+                </>
+              ) : (
+                <>
+                  This version writes on {site.name || site.site_id} from the runner of the person each call names (
+                  <code className="font-mono">run_as</code>), in that person&apos;s own signed-in Chrome profile.
+                </>
+              )}
+            </span>
+          )}
+          {localWrite && (
+            <div className="mt-2 rounded-md border border-border bg-surface-2 px-3 py-2">
+              <WriteSummaryView summary={ver?.write_summary} />
+            </div>
+          )}
+          {localWrite && (
+            <div className="mt-2">
+              <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-subtle">Last dry run</p>
+              <DryRunPreviewView preview={dryRunPreview(ver?.preview ?? null)} />
+            </div>
+          )}
           {write && (
             <span className="mt-2 block font-medium text-fg">
               This is a write action: every call from now on submits real data on the live site with version {v}.
-              Check its steps under “Recipe & preview” before you lock it.
+              Check its steps under “{localWrite ? "Steps & dry run" : "Recipe & preview"}” before you lock it.
             </span>
           )}
         </>
@@ -1014,11 +1594,20 @@ export function ActionPanel({
               </p>
             </Alert>
           )}
-          {write && (
+          {write && !localWrite && (
             <Alert tone="accent">
               Write actions submit real data on the live site, so they can&apos;t be learned or tried from here. Check a
               draft&apos;s steps under “Recipe & preview”, then lock it: callers run the locked version with the
               contract below.
+            </Alert>
+          )}
+          {localWrite && (
+            <Alert tone="accent">
+              This write runs on the runner of the person each call names, in their own signed-in Chrome. It can&apos;t
+              be learned here.{" "}
+              {canAdmin
+                ? "Use Dry run on a version to run it on your own runner up to the commit step (nothing is clicked), check what it shows, then lock it."
+                : "A tenant admin dry-runs a version on their own runner before locking it."}
             </Alert>
           )}
           {startError && <Alert>{startError}</Alert>}
@@ -1117,6 +1706,7 @@ export function ActionPanel({
             canLearn={canLearn && !run}
             onLearn={() => start("learn")}
             onLock={lock}
+            onDryRun={canAdmin && localWrite ? setDryRunVersion : undefined}
             busy={starting}
           />
 
@@ -1128,6 +1718,17 @@ export function ActionPanel({
         <div role="tabpanel" id="action-tabpanel-items" aria-labelledby="action-tab-items">
           <ActionItemsCard key={itemsKey} site={site} action={action} />
         </div>
+      )}
+
+      {dryRunVersion !== null && (
+        <DryRunModal
+          key={dryRunVersion}
+          site={site}
+          action={action}
+          version={dryRunVersion}
+          onClose={() => setDryRunVersion(null)}
+          onFinished={versions.reload}
+        />
       )}
     </div>
   );

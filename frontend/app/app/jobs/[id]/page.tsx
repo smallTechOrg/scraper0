@@ -20,8 +20,20 @@ import {
   Stat,
   StatusBadge,
 } from "@/components/ui";
-import { api, type AiResultInfo, type ConnectorResult, type CrawlResult, type Job, type RefreshResult } from "@/lib/api";
+import {
+  api,
+  ApiError,
+  RUNNER_REASONS,
+  type AiResultInfo,
+  type Capture,
+  type ConnectorResult,
+  type CrawlResult,
+  type Job,
+  type RefreshResult,
+  type WriteJobState,
+} from "@/lib/api";
 import { cellText, duration, formatDate, jobErrorText, usd } from "@/lib/format";
+import { useAsync } from "@/lib/hooks";
 import { isTerminal, useLiveJob, type LiveMode } from "@/lib/live-job";
 import { PlanRuns, type RunStats } from "@/components/recipe-view";
 
@@ -126,6 +138,183 @@ function Logs({ lines }: { lines: { id: number; at: string; level?: string; mess
   );
 }
 
+/** P5.9: the evidence summary of a local write or dry run, from the job result. */
+function jobCapture(job: Job): Capture | null {
+  const c = (job.result as { capture?: unknown } | null)?.capture;
+  return c && typeof c === "object" && !Array.isArray(c) ? (c as Capture) : null;
+}
+
+/** P5.6: the write block of a local write job's result. */
+function jobWrite(job: Job): WriteJobState | null {
+  if (job.kind !== "site_write") return null;
+  const w = (job.result as { write?: unknown } | null)?.write;
+  return w && typeof w === "object" && !Array.isArray(w) ? (w as WriteJobState) : null;
+}
+
+/** A dry-run job: `local.write.dry_run` in its input, or a capture taken at a dry run's stop. */
+function isDryRun(job: Job, capture: Capture | null): boolean {
+  const local = (job.input as { local?: { write?: { dry_run?: unknown } } } | null)?.local;
+  if (local?.write?.dry_run === true) return true;
+  const data = (job.result as { data?: { dry_run?: unknown } } | null)?.data;
+  return data?.dry_run === true || capture?.code === "dry_run";
+}
+
+function bytes(n: number | undefined): string | null {
+  if (typeof n !== "number" || !Number.isFinite(n)) return null;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+const WRITE_TONE: Record<string, "success" | "danger" | "warning" | "accent"> = {
+  succeeded: "success",
+  failed: "danger",
+  outcome_unknown: "warning",
+  running: "accent",
+};
+
+function WriteCard({ write }: { write: WriteJobState }) {
+  const committed = write.committed;
+  return (
+    <Card>
+      <CardHeader
+        title="Write"
+        description="A local write: the runner clicks the commit step only after the server confirmed it."
+      />
+      <dl className="grid grid-cols-2 gap-x-6 gap-y-3 px-4 py-4 text-sm sm:grid-cols-4 sm:px-5">
+        <div>
+          <dt className="text-xs text-subtle">Write status</dt>
+          <dd className="mt-0.5">
+            <Badge tone={WRITE_TONE[write.status] ?? "accent"}>{write.status}</Badge>
+          </dd>
+        </div>
+        <div>
+          <dt className="text-xs text-subtle">The commit click happened</dt>
+          <dd className="mt-0.5 font-medium">
+            {committed === true ? "yes" : committed === false ? "no" : write.submit_started ? "unknown (it may have)" : "no"}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-xs text-subtle">Server confirmed the commit</dt>
+          <dd className="mt-0.5">{write.submit_started ? "yes" : "no"}</dd>
+        </div>
+        <div>
+          <dt className="text-xs text-subtle">Verified afterwards</dt>
+          <dd className="mt-0.5">{write.verified === true ? "yes" : write.verified === false ? "no" : "—"}</dd>
+        </div>
+      </dl>
+      {write.status === "outcome_unknown" && (
+        <div className="px-4 pb-4 sm:px-5">
+          <Alert tone="warning">
+            It may have been scheduled: check the page&apos;s scheduled posts before trying again. A replay with the same
+            Idempotency-Key answers this outcome again; <code className="font-mono">force: true</code> runs it again.
+          </Alert>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+/** P5.9 / P5.13: the failure evidence (or the dry-run snapshot) of a local write job. */
+function EvidenceCard({ jobId, capture, dryRun }: { jobId: string; capture: Capture; dryRun: boolean }) {
+  const ev = useAsync(() => api.jobEvidence(jobId), `job-evidence|${jobId}|${capture.event_id}`);
+  const expired = ev.error instanceof ApiError && ev.error.status === 404;
+  const e = ev.data;
+  const reason = (e?.code ?? capture.code) ? RUNNER_REASONS[(e?.code ?? capture.code) as string] : undefined;
+  const sizes = [bytes(capture.screenshot_bytes) && `screenshot ${bytes(capture.screenshot_bytes)}`, bytes(capture.dom_bytes) && `DOM ${bytes(capture.dom_bytes)}`]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <Card>
+      <CardHeader
+        title={dryRun ? "Dry-run snapshot" : "Failure evidence"}
+        description={`What the runner's tab showed ${dryRun ? "at the commit step" : "when the run failed"}. Kept 14 days.${sizes ? ` ${sizes}.` : ""}`}
+      />
+      {ev.loading && !e ? (
+        <LoadingState label="Loading the evidence…" />
+      ) : expired ? (
+        <EmptyState title="Evidence expired" description="Evidence is kept for 14 days; this job's is gone." />
+      ) : ev.error || !e ? (
+        <ErrorState error={ev.error} onRetry={ev.reload} />
+      ) : (
+        <div className="space-y-4 px-4 py-4 sm:px-5">
+          <dl className="grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-3">
+            <div>
+              <dt className="text-xs text-subtle">Step</dt>
+              <dd className="break-all font-mono text-xs">{e.step ?? capture.step ?? "—"}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-subtle">Code</dt>
+              <dd className="break-all font-mono text-xs">{e.code ?? capture.code ?? "—"}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-subtle">Captured</dt>
+              <dd>{formatDate(e.captured_at)}</dd>
+            </div>
+            {(e.message || reason) && (
+              <div className="sm:col-span-3">
+                <dt className="text-xs text-subtle">Message</dt>
+                <dd className="break-words">{e.message ?? reason}</dd>
+                {e.message && reason && reason !== e.message && <dd className="mt-0.5 text-xs text-muted">{reason}</dd>}
+              </div>
+            )}
+            {(e.url || e.title) && (
+              <div className="min-w-0 sm:col-span-3">
+                <dt className="text-xs text-subtle">Page</dt>
+                {e.title && <dd className="break-words">{e.title}</dd>}
+                {e.url && <dd className="break-all font-mono text-xs text-muted">{e.url}</dd>}
+              </div>
+            )}
+          </dl>
+          {e.page_text ? (
+            <div>
+              <p className="mb-1 text-xs text-subtle">Page text</p>
+              <blockquote className="max-h-64 overflow-auto whitespace-pre-wrap break-words border-l-2 border-border-strong pl-3 text-sm text-muted">
+                {e.page_text}
+              </blockquote>
+            </div>
+          ) : null}
+          {e.screenshot ? (
+            <figure>
+              {/* eslint-disable-next-line @next/next/no-img-element -- a same-origin, authenticated JPEG; next/image cannot proxy it */}
+              <img
+                src={api.jobEvidenceScreenshotUrl(jobId, e.screenshot.url)}
+                alt={`Screenshot of the runner's tab at step ${e.step ?? "?"}`}
+                width={e.screenshot.width}
+                height={e.screenshot.height}
+                className="h-auto w-full rounded-md border border-border"
+              />
+              <figcaption className="mt-1 text-xs text-subtle">
+                The visible part of the window, {e.screenshot.width}×{e.screenshot.height}
+                {bytes(e.screenshot.bytes) ? `, ${bytes(e.screenshot.bytes)}` : ""}.
+              </figcaption>
+            </figure>
+          ) : (
+            <p className="text-xs text-subtle">
+              {e.screenshot_omitted === "too_large"
+                ? "No screenshot was kept: it was over 400 KB even at low quality."
+                : "No screenshot was kept (none could be taken in time)."}
+            </p>
+          )}
+          {e.dom_excerpt ? (
+            <details className="group rounded-md border border-border">
+              <summary className="flex cursor-pointer select-none items-center justify-between gap-2 px-3 py-2 text-sm font-medium hover:bg-surface-2">
+                DOM excerpt{e.dom_truncated ? " (cut)" : ""}
+                <span className="text-xs font-normal text-subtle group-open:hidden">Show</span>
+                <span className="hidden text-xs font-normal text-subtle group-open:inline">Hide</span>
+              </summary>
+              {/* Shown as text, never rendered as HTML. */}
+              <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-all border-t border-border bg-surface-2 px-3 py-2 font-mono text-xs leading-relaxed">
+                {e.dom_excerpt}
+              </pre>
+            </details>
+          ) : null}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 export default function JobDetailPage() {
   const { id } = useParams<{ id: string }>();
   const { job, setJob, error, logs, mode } = useLiveJob(id);
@@ -151,6 +340,9 @@ export default function JobDetailPage() {
   const err = jobErrorText(job.error);
   const active = !isTerminal(job);
   const entity = crawl?.entity ?? inputEntity(job);
+  const capture = jobCapture(job);
+  const write = jobWrite(job);
+  const dryRun = isDryRun(job, capture);
 
   async function onCancel() {
     await confirm({
@@ -263,6 +455,9 @@ export default function JobDetailPage() {
             {err && <Alert>{err}</Alert>}
           </div>
         </Card>
+
+        {write && !dryRun && <WriteCard write={write} />}
+        {capture && <EvidenceCard jobId={job.id} capture={capture} dryRun={dryRun} />}
 
         {/* Result */}
         {crawl && (

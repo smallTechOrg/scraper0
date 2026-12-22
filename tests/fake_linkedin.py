@@ -51,6 +51,12 @@ sales0's own fixture (`sales0/linkedin_fixture/`), written from scratch:
   the page's own `Clipboard.prototype.writeText`/`write`, spied before any other script; `GET
   /__control/clipboard_calls`); `reset()` (`POST /__control/reset`). Every voyager call is counted
   (`voyager_calls`); a page's `/voyager/api/me` call is the first of each page load.
+
+Phase 5 (spec/local-runner.md P5.14, roadmap Phase 5 slice F): the company-admin pages (the feed's "Pages you manage"
+aside and Me menu, the admin view, the composer and scheduler, the scheduled-posts view, the delete confirm, the
+schedule and delete calls, the image assets) live in tests/fake_linkedin_admin.py, mixed in as `AdminState`; its
+docstring lists the state, knobs and inspection. `safety("captcha_on_composer")` shows the captcha iframe when the
+composer opens; `reset()` also restores the admin defaults.
 """
 from __future__ import annotations
 
@@ -64,6 +70,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+import fake_linkedin_admin as admin
 
 # ------------------------------------------------------------------ the fixture's content (what the plans must read)
 
@@ -119,7 +127,7 @@ POST_HIT = "ai trainer"                  # post searches whose keywords contain 
 PAGE_SIZE = 4                            # cards at load, and per wheel gesture
 LOAD_LATENCY_S = 0.3                     # a voyager page of results takes this long, like LinkedIn's XHR paging
 FEED_LAYOUTS = ("sdui", "urn", "listitem")
-SAFETY_KINDS = ("rate_limit", "doc_999", "doc_403", "captcha", "checkpoint", "logout_after")
+SAFETY_KINDS = ("rate_limit", "doc_999", "doc_403", "captcha", "checkpoint", "logout_after", "captcha_on_composer")
 
 
 def _post(i: int, handle: str, name: str, headline: str, age: str, head: str, tail: str, hashtags=(),
@@ -241,7 +249,7 @@ def _e(s) -> str:
 
 # ------------------------------------------------------------------ the server
 
-class FakeLinkedIn:
+class FakeLinkedIn(admin.AdminState):
     """The fixture. `start()` → serves on a free 127.0.0.1 port; `stop()` stops both servers.
 
     Token attributes (for the tests' "never leaves the machine" checks): `li_at` and `jsessionid` (the last
@@ -275,6 +283,7 @@ class FakeLinkedIn:
         self._clicks: list[dict] = []
         self._clipboard: list[dict] = []
         self._lock = threading.Lock()
+        self._admin_init()                 # Phase 5: the company-admin pages' state (fake_linkedin_admin.py)
         self._srv = _Server(("127.0.0.1", port), _Handler, self)
         self._other = _Server(("127.0.0.1", 0), _OtherHandler, self)
         self._threads: list[threading.Thread] = []
@@ -282,12 +291,14 @@ class FakeLinkedIn:
     # -------------------------------------------------------------- lifecycle
     def start(self) -> FakeLinkedIn:
         for srv in (self._srv, self._other):
-            t = threading.Thread(target=srv.serve_forever, name="fake-linkedin", daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, name="fake-linkedin",
+                                 daemon=True)
             t.start()
             self._threads.append(t)
         return self
 
     def stop(self) -> None:
+        self._admin_close()
         for srv in (self._srv, self._other):
             srv.shutdown()
             srv.server_close()
@@ -373,13 +384,16 @@ class FakeLinkedIn:
         time.sleep(s)
 
     def reset(self) -> None:
-        """Every Phase 3 control off and its records cleared (the feed layout and the sessions are kept)."""
+        """Every Phase 3 control off and its records cleared (the feed layout and the sessions are kept), and the
+        Phase 5 admin state back to its defaults (pages, seeded scheduled posts, layout, rail, zone, failure knobs,
+        commits, discards and drafts)."""
         with self._lock:
             self._safety.clear()
             self._drop_cookie = False
             self._clicks.clear()
             self._clipboard.clear()
             self.challenge = False
+        self._admin_reset()
 
     def _live(self, kind: str) -> bool:
         s = self._safety.get(kind)
@@ -459,6 +473,7 @@ CHROME_JS = r"""<script>(function(){
   window.__voy('/voyager/api/me?csrfToken=' + encodeURIComponent(t));
   var describe = function (el) {
     if (!el || !el.closest) return {kind: 'other'};
+    if (window.__fxDescribe) { var own = window.__fxDescribe(el); if (own) return own; }
     var m = el.closest('[data-testid="expandable-text-button"], button[aria-label*="see more" i]');
     if (m) return {kind: 'see_more'};
     m = el.closest('button[aria-label^="Open control menu for post by"]');
@@ -1130,7 +1145,11 @@ class _Handler(BaseHTTPRequestHandler):
         path, query = parts.path, parse_qs(parts.query)
         if path == "/favicon.ico":
             return self._send(404, "", "text/plain")
+        if path.startswith("/__assets/"):        # Phase 5 image tests: no session needed (downloaded without cookies)
+            return admin.serve_asset(self, path)
         if path.startswith("/__control/"):
+            if admin.control_get(self, path, query):
+                return None
             return self._control_read(path)
         jsession = self._session()
         if path in ("/login", "/uas/login"):
@@ -1178,6 +1197,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(999, "<html><body>Request denied</body></html>")
             if site._live("doc_403"):
                 return self._send(403, _signed_in_doc(site, jsession, "LinkedIn", _blocked_main()))
+            if admin.handle_get(self, path, query, jsession, _signed_in_doc):   # Phase 5: admin and member views
+                return None
         if path == "/search/results/content/":
             keywords = (query.get("keywords") or [""])[0]
             site.post_searches.append(keywords)
@@ -1187,7 +1208,8 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/feed/":
             return self._send(200, _signed_in_doc(site, jsession, "Feed | LinkedIn",
                                                   '<main class="scaffold-layout__main" role="main">'
-                                                  "<h2>Start a post</h2><p>Your feed</p></main>"))
+                                                  "<h2>Start a post</h2><p>Your feed</p></main>",
+                                                  extra=admin.feed_extra(site)))
         if path == "/in/redirect-away/":
             return self._redirect(site.other_url + "/landing")
         if path.startswith("/in/") and path.rstrip("/").endswith("/recent-activity/all"):
@@ -1239,7 +1261,11 @@ class _Handler(BaseHTTPRequestHandler):
             site.challenge = body.strip().lower() != "off"
             return self._send(200, json.dumps({"challenge": site.challenge}), "application/json")
         if path.startswith("/__control/"):
+            if admin.control_post(self, path, body):
+                return None
             return self._control_post(path, body)
+        if admin.handle_write(self, "POST", path, body, self._session()):    # Phase 5: schedule (and publish)
+            return None
         if path == "/checkpoint/lg/login-submit":
             form = parse_qs(body)
             if (form.get("loginCsrfParam") or [None])[0] != site.login_csrf or not form.get("session_key"):
@@ -1252,6 +1278,15 @@ class _Handler(BaseHTTPRequestHandler):
                        ("Set-Cookie", f'JSESSIONID="{jsession}"; Path=/; SameSite=Lax; Max-Age=31536000'),
                        ("Set-Cookie", "lang=v=2&lang=en-us; Path=/")]
             return self._redirect(target, cookies)
+        return self._send(404, "", "text/plain")
+
+    def do_DELETE(self):  # noqa: N802
+        site = self.site
+        site.hits.append("DELETE " + self.path)
+        path = urlsplit(self.path).path
+        body = self._body()
+        if admin.handle_write(self, "DELETE", path, body, self._session()):  # Phase 5: delete a scheduled post
+            return None
         return self._send(404, "", "text/plain")
 
 
@@ -1275,8 +1310,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="A synthetic LinkedIn-like site for the local runner's tests.")
     ap.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: a free one)")
     ap.add_argument("--autologin", action="store_true", help="the sign-in page submits itself after 300 ms")
+    ap.add_argument("--tz", help="the IANA zone the admin pages show times in (default: the machine's)")
+    ap.add_argument("--admin-layout", choices=admin.LAYOUTS, default="a", help="the admin pages' markup")
     args = ap.parse_args(argv)
-    site = FakeLinkedIn(args.port, autologin=args.autologin).start()
+    site = FakeLinkedIn(args.port, autologin=args.autologin)
+    site.configure({"admin_layout": args.admin_layout, **({"tz": args.tz} if args.tz else {})})
+    site.start()
     print(site.base_url, flush=True)
     try:
         threading.Event().wait()

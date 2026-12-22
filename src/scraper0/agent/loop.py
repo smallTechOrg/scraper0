@@ -11,7 +11,13 @@ door; and every stderr line passes the job's redactor (inside a job) and `GENERI
 Phase 3 (P3.8): a plan job's page budget (`budget.page_loads`) reaches `run_plan`; every `complete` and `fail` of a
 plan job reports `usage`; a failure whose RenderError carries the output gathered before a stop sends it as
 `partial` (redacted with the job's redactor, `Redactor.output`); a safety stop prints its message as a hint; and
-`agent_job_done` names the page loads."""
+`agent_job_done` names the page loads.
+
+Phase 5 (P5.6, P5.10): a plan job of kind `site_write` goes to `_handle_write`: `_handle_plan` plus the commit
+handshake as the run's `on_commit` (on the browser thread, which waits for the answer while the heartbeat thread
+keeps beating; the click happens only after `commit: true`), `committed` and the evidence `capture` (P5.9) on its
+`fail`, the capture on a dry run's `complete`, and a cancel seen after the commit click is not reported as
+`cancelled`: the run's real end is. `agent_job_done` names `committed`."""
 from __future__ import annotations
 
 import inspect
@@ -23,7 +29,9 @@ import httpx
 
 from scraper0.agent.browser import NEEDS_LOGIN, RenderError, printable
 from scraper0.agent.client import AgentAuthError, AgentClient, AgentError, JobGone
-from scraper0.agent.plans import check_plan_job, has_collect, to_partial_wire, to_plan_wire, usage_of
+from scraper0.agent.evidence import scrub_capture
+from scraper0.agent.plans import (check_plan_job, has_collect, is_write_job, to_partial_wire, to_plan_wire, usage_of,
+                                  write_of)
 from scraper0.agent.wire import to_wire
 from scraper0.core.redact import GENERIC, Redactor
 
@@ -40,6 +48,7 @@ UNSENDABLE = "the agent could not encode the job's result to send it; update the
 # P3.5's stops: their message (written by the runner) is printed as a hint, as runner_needs_login's is
 STOP_HINT_CODES = ("runner_session_missing", "site_rate_limited", "site_captcha", "site_checkpoint", "site_http_error",
                    "page_budget")
+NOT_CONFIRMED = "the server did not confirm the commit step; nothing was clicked"
 SESSION_MISSING = ("{site_id}: the runner's Chrome profile has no session for this site, so nothing was opened. Stop "
                    "the runner and run: uv run scraper0 agent login {site_id}")
 
@@ -220,10 +229,14 @@ def _where(job: dict) -> dict:
 
 
 def _fail(client: AgentClient, job: dict, t0: float, code: str, message: str, step: str | None = None,
-          evidence: dict | None = None, red=None, usage: dict | None = None, partial: dict | None = None) -> None:
+          evidence: dict | None = None, red=None, usage: dict | None = None, partial: dict | None = None,
+          committed: bool | None = None, capture: dict | None = None) -> None:
     """Report a failure, its message and evidence redacted with the job's redactor (the client adds GENERIC).
     `usage` (four counters) and `partial` ({"output"}, already redacted by `to_partial_wire`) go with it when
-    given. A plan job that failed before any browser was touched reports zero usage (nothing was opened)."""
+    given. A plan job that failed before any browser was touched reports zero usage (nothing was opened).
+    A write job's failure says `committed` (P5.6) and carries its `capture` (P5.9), redacted again here with the
+    job's redactor and naming the failure as reported; when the server refuses the body as too large, the
+    partial output and then the capture are left out, so the failure itself still lands."""
     red = red or GENERIC
     message = red.text(printable(message)) or ""
     evidence = red.value(evidence) if isinstance(evidence, dict) else None
@@ -233,15 +246,27 @@ def _fail(client: AgentClient, job: dict, t0: float, code: str, message: str, st
         kwargs["usage"] = usage_of(usage)
     if partial is not None:
         kwargs["partial"] = partial
-    try:
-        _report(client.fail, job["id"], code, message, step=step, evidence=evidence, duration_ms=_ms(t0), **kwargs)
-    except AgentError as e:
-        if e.status != 413 or "partial" not in kwargs or isinstance(e, (AgentAuthError, JobGone)):
-            raise
-        kwargs.pop("partial")         # the server's size limit: the failure itself must still land
-        _report(client.fail, job["id"], code, message, step=step, evidence=evidence, duration_ms=_ms(t0), **kwargs)
+    if committed is not None:
+        kwargs["committed"] = bool(committed)
+    if capture is not None:
+        cap = scrub_capture(capture, red, step=step, code=code, message=message)
+        if cap is not None:
+            kwargs["capture"] = cap
+    while True:
+        try:
+            _report(client.fail, job["id"], code, message, step=step, evidence=evidence, duration_ms=_ms(t0),
+                    **kwargs)
+            break
+        except AgentError as e:
+            if e.status != 413 or isinstance(e, (AgentAuthError, JobGone)):
+                raise
+            dropped = next((k for k in ("partial", "capture") if k in kwargs), None)
+            if dropped is None:
+                raise
+            kwargs.pop(dropped)       # the server's size limit: the failure itself must still land
     loads = kwargs["usage"]["page_loads"] if "usage" in kwargs else None
-    emit("agent_job_done", red, job=job["id"], **_where(job), ms=_ms(t0), page_loads=loads, error_code=code)
+    emit("agent_job_done", red, job=job["id"], **_where(job), ms=_ms(t0), page_loads=loads, committed=committed,
+         error_code=code)
 
 
 def _timeout_of(job: dict, default: float) -> float:
@@ -275,6 +300,8 @@ def _handle(client: AgentClient, browser, job: dict, heartbeat_s: float) -> None
     emit("agent_claimed", Redactor(secrets), job=job_id, type=kind, **_where(job))
     if kind == "render":
         return _handle_render(client, browser, job, heartbeat_s, t0, secrets)
+    if kind == "plan" and is_write_job(job):
+        return _handle_write(client, browser, job, heartbeat_s, t0)
     if kind == "plan":
         return _handle_plan(client, browser, job, heartbeat_s, t0)
     return _fail(client, job, t0, "unsupported_job",
@@ -289,12 +316,21 @@ def _run_job(client: AgentClient, job: dict, t0: float, heartbeat_s: float, red,
     job_id = job["id"]
     extra = extra if extra is not None else {}
 
+    write = "committed" in extra                # a write job (P5.10): its reports say whether it clicked
+
+    def committed() -> bool:
+        return bool(extra.get("committed"))
+
     def report_kwargs() -> dict:
         kw = {}
         if extra.get("usage") is not None:
             kw["usage"] = extra["usage"]
         if extra.get("partial") is not None:
             kw["partial"] = extra["partial"]
+        if write:
+            kw["committed"] = committed()
+            if extra.get("capture") is not None:
+                kw["capture"] = extra["capture"]
         return kw
     failed_code = "plan_failed" if job.get("type") == "plan" else "render_failed"
     hb = _Heartbeat(client, job_id, heartbeat_s, red)
@@ -310,7 +346,7 @@ def _run_job(client: AgentClient, job: dict, t0: float, heartbeat_s: float, red,
             hb.stop()
             try:
                 client.fail(job_id, failed_code, "the agent was stopped while the job was running",
-                            duration_ms=_ms(t0))
+                            duration_ms=_ms(t0), **({"committed": committed()} if write else {}))
             except Exception:  # noqa: BLE001 — best effort on the way out
                 pass
             raise
@@ -321,7 +357,10 @@ def _run_job(client: AgentClient, job: dict, t0: float, heartbeat_s: float, red,
             raise hb.auth_error
         if hb.gone:
             raise JobGone(409, "job_not_running", "the job ended while it was running")
-        if hb.cancel or (error is not None and error.code == "cancelled"):     # checkpoint 2: cancelled while running
+        if error is not None and write and getattr(error, "committed", False):
+            extra["committed"] = True             # the browser saw the click start (the handshake's flag aside)
+        cancelled = (hb.cancel and not (write and committed())) or (error is not None and error.code == "cancelled")
+        if cancelled:                             # checkpoint 2: cancelled while running (a write: before its click)
             what = "the page was rendering" if job.get("type") == "render" else "the plan was running"
             return _fail(client, job, t0, "cancelled", f"the job was cancelled while {what}", red=red,
                          **report_kwargs())
@@ -347,22 +386,34 @@ def _run_job(client: AgentClient, job: dict, t0: float, heartbeat_s: float, red,
             return _fail(client, job, t0, error.code, message, step=step, evidence=error.evidence, red=red,
                          **report_kwargs())
         usage_kw = {"usage": extra["usage"]} if extra.get("usage") is not None else {}
+        done_kw = {"committed": committed()} if write else {}
+        complete_kw = dict(usage_kw)
+        if write and extra.get("capture") is not None:          # a dry run's evidence (P5.9)
+            cap = scrub_capture(extra["capture"], red, code="dry_run")
+            if cap is not None:
+                complete_kw["capture"] = cap
         try:
-            _report(client.complete, job_id, wire, _ms(t0), **usage_kw)
+            try:
+                _report(client.complete, job_id, wire, _ms(t0), **complete_kw)
+            except AgentError as e:
+                if e.status != 413 or "capture" not in complete_kw or isinstance(e, (AgentAuthError, JobGone)):
+                    raise
+                _report(client.complete, job_id, wire, _ms(t0), **usage_kw)     # the result without its capture
         except (AgentAuthError, JobGone):
             raise
         except AgentError as e:
             if e.status == 413:       # the server's hard limit: say so, or the job would wait for runner_lost
                 return _fail(client, job, t0, "result_too_large", "the server refused the result as too large",
-                             red=red, **usage_kw)
+                             red=red, **usage_kw, **done_kw)
             emit("agent_job_done", red, job=job_id, **_where(job), ms=_ms(t0), error_code=e.code)   # invalid_result
             return None
         except (httpx.HTTPError, OSError):
             raise                     # the network: run_forever retries with backoff
         except Exception:  # noqa: BLE001 — the result would not encode (bytes, a non-number count): say so
-            return _fail(client, job, t0, failed_code, UNSENDABLE, step="result", red=red, **usage_kw)
+            return _fail(client, job, t0, failed_code, UNSENDABLE, step="result", red=red, **usage_kw, **done_kw)
         loads = extra["usage"]["page_loads"] if extra.get("usage") is not None else None
-        emit("agent_job_done", red, job=job_id, **_where(job), **done_fields(wire), page_loads=loads, ms=_ms(t0))
+        emit("agent_job_done", red, job=job_id, **_where(job), **done_fields(wire), page_loads=loads, **done_kw,
+             ms=_ms(t0))
         return None
     finally:
         hb.stop()
@@ -413,29 +464,42 @@ def budget_of(job: dict) -> int | None:
     return n
 
 
-def _handle_plan(client: AgentClient, browser, job: dict, heartbeat_s: float, t0: float) -> None:
+def _handle_write(client: AgentClient, browser, job: dict, heartbeat_s: float, t0: float) -> None:
+    """A local write (P5.10): `_handle_plan` with the commit handshake, `committed` and the evidence capture."""
+    return _handle_plan(client, browser, job, heartbeat_s, t0, write_job=True)
+
+
+def _handle_plan(client: AgentClient, browser, job: dict, heartbeat_s: float, t0: float,
+                 write_job: bool = False) -> None:
     nothing = usage_of({})                                            # before a browser is touched: zero page loads
+    no_click = {"committed": False} if write_job else {}
     try:
         plan, data, base_url = check_plan_job(job)                    # before any browser is touched
         budget = budget_of(job)
+        dry_run = write_of(job)["dry_run"] if write_job else False
     except RenderError as e:
-        return _fail(client, job, t0, e.code, e.message, usage=nothing)
+        return _fail(client, job, t0, e.code, e.message, step=e.step, usage=nothing, **no_click)
     if not callable(getattr(browser, "run_plan", None)):
         return _fail(client, job, t0, "unsupported_job", "this browser cannot run plans; update the agent",
-                     usage=nothing)
+                     usage=nothing, **no_click)
+    if write_job and not _takes(browser.run_plan, "write"):
+        return _fail(client, job, t0, "unsupported_job", "this browser cannot run writes; update the agent",
+                     usage=nothing, **no_click)
     timeout_s = _timeout_of(job, PLAN_TIMEOUT_S)
     collect = has_collect(plan)
     secrets = cookie_secrets(browser, base_url)
     red = Redactor(secrets)
     if _start(client, job, f"running {job.get('action') or 'the plan'} on {base_url}", red):
         return _fail(client, job, t0, "cancelled", "the job was cancelled before the plan started", red=red,
-                     usage=nothing)
-    extra: dict = {}
+                     usage=nothing, **no_click)
+    extra: dict = dict(no_click)
 
     def run(hb):
         kwargs = {"budget": budget} if budget is not None else {}     # a browser of Phase 2 takes no budget
         if _takes(browser.run_plan, "should_stop"):                   # P3.7: a cancel needs no note to stop the run
             kwargs["should_stop"] = hb.should_stop
+        if write_job:
+            kwargs["write"] = {"dry_run": dry_run, "on_commit": _handshake(client, job["id"], hb, extra, dry_run)}
         try:
             result = browser.run_plan(plan, data, base_url, timeout_s=timeout_s, progress=hb.note, **kwargs)
         except RenderError as e:
@@ -445,11 +509,16 @@ def _handle_plan(client: AgentClient, browser, job: dict, heartbeat_s: float, t0
         except Exception as e:  # noqa: BLE001 — a job must always get an answer
             result, error = None, e
         after = Redactor([*secrets, *cookie_secrets(browser, base_url)])   # and the cookies set during the run
+        if result is None and _is_stop(error):                        # a runner stop a browser let through as is
+            error = RenderError(error.code, error.message, getattr(error, "evidence", None),
+                                step=getattr(error, "step", None), partial=getattr(error, "partial", None))
         if result is None and not isinstance(error, RenderError):     # redacted by the job's redactor, then cut
             error = RenderError("plan_failed", _clipped(error, after), {"url": base_url})
         if result is None:
             if isinstance(getattr(error, "usage", None), dict) and error.usage:    # none known: no report
                 extra["usage"] = usage_of(error.usage)
+            if write_job and isinstance(getattr(error, "capture", None), dict):
+                extra["capture"] = error.capture                      # redacted again by _fail with `after`
             try:
                 extra["partial"] = to_partial_wire(getattr(error, "partial", None), after, collect)
             except Exception:  # noqa: BLE001 — a partial that cannot be built is left out, the failure still goes
@@ -459,6 +528,8 @@ def _handle_plan(client: AgentClient, browser, job: dict, heartbeat_s: float, t0
             extra["usage"] = usage_of(result.usage)
         if not getattr(result, "collect", False) and collect:
             result.collect = True                                     # the 6 MB limit follows the plan, not the browser
+        if write_job and dry_run and isinstance(getattr(result, "capture", None), dict):
+            extra["capture"] = result.capture
         try:
             return to_plan_wire(result, after), None, after
         except RenderError as e:
@@ -466,6 +537,46 @@ def _handle_plan(client: AgentClient, browser, job: dict, heartbeat_s: float, t0
 
     return _run_job(client, job, t0, heartbeat_s, red, run,
                     lambda wire: {"session": wire.get("session"), "calls": len(wire.get("calls") or [])}, extra)
+
+
+def _is_stop(e) -> bool:
+    """Whether `e` is the plan engine's LocalStop (a runner code and its message), without importing the engine
+    for jobs that never run it."""
+    return (type(e).__name__ == "LocalStop" and isinstance(getattr(e, "code", None), str)
+            and isinstance(getattr(e, "message", None), str))
+
+
+def _handshake(client: AgentClient, job_id: str, hb: _Heartbeat, extra: dict, dry_run: bool):
+    """The run's `on_commit` (P5.6): called on the browser thread after the commit target was found and the latch
+    checked, right before the click. Returns only when the server answered `commit: true` (then the click may
+    happen, and every later report says `committed: true`); otherwise it raises the plan engine's LocalStop and
+    nothing is clicked: `cancelled` when the server cancelled the job, `commit_unconfirmed` when no confirmation
+    came (refused, unanswered after 3 tries within 10 s, or a dry run, which never asks). A rejected token or a job
+    that is gone is handed to the heartbeat, so the loop drops the job as for any other call."""
+    from scraper0.core.action_plans import LocalStop
+
+    def on_commit() -> None:
+        if dry_run:                                  # never: a dry run stops before its commit step
+            raise LocalStop("commit_unconfirmed", NOT_CONFIRMED)
+        try:
+            answer = client.commit_answer(job_id)
+        except AgentAuthError as e:
+            hb.auth_error = e
+            raise LocalStop("commit_unconfirmed", NOT_CONFIRMED) from None
+        except JobGone:
+            hb.gone = True
+            raise LocalStop("commit_unconfirmed", NOT_CONFIRMED) from None
+        except Exception as e:  # noqa: BLE001 — refused (a 4xx) or broken: nothing is clicked
+            emit("agent_retry", error=getattr(e, "code", None) or type(e).__name__, at="commit", job=job_id)
+            answer = None
+        if answer is not None and answer.get("commit") is True:
+            extra["committed"] = True                # from here on the outcome is the server's to reconcile
+            return
+        if answer is not None and answer.get("cancel") is True:
+            hb.cancel = True
+            raise LocalStop("cancelled", "the job was cancelled at the commit step; nothing was clicked")
+        raise LocalStop("commit_unconfirmed", NOT_CONFIRMED)
+    return on_commit
 
 
 def run_once(client: AgentClient, browser, wait_s: float = 0, heartbeat_s: float = 10.0) -> str | None:

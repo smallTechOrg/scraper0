@@ -90,10 +90,11 @@ server. A runner started from an older checkout fails plan jobs as `unsupported_
 update the checkout and restart it: `git pull && uv sync`, then `uv run scraper0 agent run` again. The pairing and the
 Chrome profile are kept. Phase 3's LinkedIn reads use a newer plan language (pacing, safety stops, a page budget): an
 agent from an older checkout is never handed them, and the call fails at once as `runner_outdated` until the checkout
-is updated and the agent restarted.
+is updated and the agent restarted. Phase 5's company-page plans use the next level (typing, the commit handshake, dry
+runs, failure evidence) and are refused to an older agent the same way.
 
 **Signing in (`agent login`).** A local plan for a signed-in site (LinkedIn's `read_profile`, `read_company`,
-`search_people`, `search_posts`, `recent_activity` and `company_page_text`) reads as the person signed in to the runner's own Chrome profile; the runner never types a password.
+`search_people`, `search_posts`, `recent_activity`, `company_page_text` and the company-page plans below) reads as the person signed in to the runner's own Chrome profile; the runner never types a password.
 `uv run scraper0 agent login <site_id>` opens that profile's window on the site: if it is already signed in it says
 so, otherwise it opens the site's sign-in page and waits (`--timeout`, default 600 s) while you sign in by hand. It then
 tells scraper0 only the site id and "signed in". Exit codes: 0 signed in; 1 not paired, unknown site or a sign-in
@@ -125,11 +126,37 @@ window. A long read (a search can take several minutes) shows its progress in th
 (or a read the server gives up on) reaches the runner with its next heartbeat, within about 10 s, and the window stops
 acting at its next check (each wait is checked at least every quarter second), returning the posts read so far.
 
+**What a LinkedIn page write does in your window.** Four plans act on a LinkedIn **company page** (any page given per
+call by its slug, its numeric id or its URL) as the page, from the runner of a person who administers it, with zero
+AI: `list_admin_pages` (the pages you administer) and `list_scheduled_posts` (its scheduled posts, with times in your
+machine's time zone) only read; `schedule_post` and `delete_scheduled_post` are writes. Every one first opens the
+page's admin view and stops with `not_page_admin` (nothing done) unless you administer it with posting rights.
+`schedule_post` opens the page's composer, checks it is posting as the page (else `identity_mismatch`), types the
+text from the call (never text read from the page) the way a person does, with any `@mention` or `#hashtag`
+suggestion dismissed rather than picked, attaches at most one image (downloaded by the runner itself, through the same
+address guard as the pages, with no cookie or credential sent; only a JPEG, PNG, GIF or WebP whose content matches its
+type, up to 5 MB by default; kept in `~/.scraper0/agent/tmp/` and deleted when the run ends), sets the scheduled date
+and time (at least 60 minutes and at most 90 days ahead, on a quarter hour; the runner allows 45 minutes, so a job
+claimed a little late still runs), and then asks scraper0 before it clicks **Schedule**: the runner clicks only after
+the server confirms (`commit: true`); if the job was cancelled, or no confirmation comes within 10 s (3 tries), it
+stops with nothing clicked (`cancelled` / `commit_unconfirmed`). After the click it re-reads the scheduled list to
+find the post (a cancel no longer stops it); a failure after the click is reported as "may have happened"
+(`outcome_unknown` on the server, never retried by itself). `delete_scheduled_post` deletes one post by id, and
+deleting one that is already gone clicks nothing. A **dry run** (Dry run in the dashboard, or the API) goes up to the
+Schedule or Delete click and stops there without asking or clicking, shows what it would do, and discards the draft.
+Writes share the reads' pacing, page budget and pauses, plus at most 10 writes per person a day on LinkedIn.
+
 **What leaves your machine.** Only what a job returns, after the runner strips login tokens and session data from it:
 for a plan, the plan's output, whether the sign-in check passed, the final URL, the network calls the plan declares and
 how many pages, scrolls, "see more" clicks and menus the run used; never HTML (except each post card's own HTML, at
 most 20,000 characters and stripped of tokens like the rest), screenshots, cookies, request headers or request bodies.
-A read stopped early sends the output it had gathered, stripped the same way. Before anything is sent (a result, a
+A read stopped early sends the output it had gathered, stripped the same way. The one exception is the evidence of a
+page **write** (never of a read): when a write fails after its first page load, and at a dry run's stop, the runner
+sends a screenshot of the window's visible area (JPEG, at most 400 KB; overlays such as the messaging panel hidden
+first), the page's title and address, the visible text (2,000 characters) and the HTML (64 KB, with scripts, styles
+and `data:` URLs removed) of the composer dialog or the page's main area, all stripped of tokens on your machine as
+below (a screenshot itself cannot be stripped: tokens are never drawn on a page). scraper0 keeps it 14 days and shows
+it on the job's page. Before anything is sent (a result, a
 failure message and its evidence, a progress message) and before any log line is printed, the runner replaces with
 `[redacted]` the values of cookies, `Authorization` and CSRF headers, token-like URL parameters and form fields,
 hidden inputs and meta tags with secret names, bearer tokens, JWTs and LinkedIn's session values, and the exact

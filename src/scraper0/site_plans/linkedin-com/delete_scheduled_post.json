@@ -1,0 +1,669 @@
+{
+  "plan_version": 1,
+  "kind": "action",
+  "mode": "write",
+  "name": "LinkedIn: delete a scheduled post of a company page",
+  "timeout_ms": 30000,
+  "run_timeout_s": 300,
+  "pace": {
+    "min_ms": 3000,
+    "max_ms": 9000
+  },
+  "safety": {
+    "session_cookie": "li_at",
+    "same_site": "domain",
+    "rate_limit_statuses": [
+      429,
+      999
+    ],
+    "throttle_403_paths": [
+      "/voyager/api/"
+    ],
+    "url_rules": [
+      {
+        "kind": "captcha",
+        "segment_contains": "captcha"
+      },
+      {
+        "kind": "logout",
+        "first_segment": [
+          "login",
+          "login-submit",
+          "uas",
+          "authwall",
+          "signup",
+          "signin",
+          "reg"
+        ]
+      },
+      {
+        "kind": "logout",
+        "path_prefix": [
+          "/checkpoint/lg/",
+          "/checkpoint/rm/sign-in-another-account",
+          "/m/login"
+        ]
+      },
+      {
+        "kind": "checkpoint",
+        "first_segment": [
+          "checkpoint"
+        ]
+      }
+    ],
+    "markers": {
+      "captcha": [
+        "iframe[src*='captcha' i]",
+        "iframe[src*='recaptcha']",
+        "iframe[src*='arkoselabs']",
+        "iframe[src*='funcaptcha']",
+        "iframe[title*='captcha' i]",
+        "#captcha-internal",
+        "form[action*='captcha']"
+      ],
+      "logout": [
+        "input#username",
+        "input[name='session_key']",
+        "form[action*='login']",
+        ".authwall",
+        "[data-test-id*='authwall']",
+        "#authwall"
+      ]
+    },
+    "http_error": "continue"
+  },
+  "evidence": {
+    "scope": [
+      "[role='alertdialog']",
+      "[role='dialog']",
+      "main",
+      "body"
+    ],
+    "hide": [
+      "#msg-overlay",
+      "[data-testid*='msg-overlay']",
+      ".msg-overlay-container",
+      "aside[aria-label*='messaging' i]"
+    ]
+  },
+  "inputs": {
+    "page": {
+      "type": "string",
+      "required": true,
+      "max_length": 300,
+      "normalize": {
+        "pattern": "(?i)^(?:(?:(?:https?://)?(?:[a-z]{1,3}\\.)?(?:www\\.)?linkedin\\.com/|/)?company/|(?!company/)(?=(?:[\\w\\-.~\\u0300-\\u036f]|%(?!2e|2f|5c)[0-9a-f]{2}){2,100}/?(?:[?#].*)?$))(?!\\.+(?:[/?#]|$))(?P<value>(?:[\\w\\-.~\\u0300-\\u036f]|%(?!2e|2f|5c)[0-9a-f]{2}){2,100})(?:[/?#].*)?$"
+      },
+      "example": "smalltech",
+      "description": "the company page: its slug (smalltech), its numeric id (12345678), a company URL (https://www.linkedin.com/company/<slug>/) or an admin URL (https://www.linkedin.com/company/<id>/admin/dashboard/)"
+    },
+    "post_id": {
+      "type": "string",
+      "required": true,
+      "max_length": 200,
+      "pattern": "^[A-Za-z0-9:_\\-.]{1,200}$",
+      "example": "urn:li:share:7000000000000000001",
+      "description": "the post_id list_scheduled_posts or schedule_post returned"
+    }
+  },
+  "steps": [
+    {
+      "id": "open_admin",
+      "type": "browser",
+      "do": "goto",
+      "url": "{site.base_url}/company/{input.page}/admin/",
+      "encode": true,
+      "wait_until": "domcontentloaded",
+      "note": "Opening the page's admin view"
+    },
+    {
+      "id": "session",
+      "type": "session",
+      "key": "linkedin",
+      "sign_in": {
+        "url": "{site.base_url}/login",
+        "check_url": "{site.base_url}/feed/"
+      },
+      "logged_in": {
+        "visible": [
+          {
+            "css": "[data-testid=\"primary-nav\"]"
+          },
+          {
+            "css": "header a[href*=\"/notifications/\"]"
+          },
+          {
+            "css": "header a[href*=\"/mynetwork\"]"
+          },
+          {
+            "css": "img.global-nav__me-photo"
+          },
+          {
+            "css": "button.global-nav__primary-link-me-menu-trigger"
+          },
+          {
+            "css": "#global-nav"
+          },
+          {
+            "css": "header.global-nav"
+          }
+        ],
+        "timeout_ms": 15000,
+        "unless": {
+          "any": [
+            {
+              "visible": [
+                {
+                  "css": "input#session_key"
+                },
+                {
+                  "css": "form.login__form"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "note": "Checking the LinkedIn sign-in"
+    },
+    {
+      "id": "admin_check",
+      "type": "expect",
+      "code": "not_page_admin",
+      "message": "this LinkedIn account does not administer that page with the right to create posts, or LinkedIn has no such page",
+      "all": [
+        {
+          "url_contains": "/admin/",
+          "timeout_ms": 5000
+        },
+        {
+          "visible": [
+            {
+              "css": "[data-testid*='admin'][data-testid*='create']"
+            },
+            {
+              "css": "[data-testid*='admin'] [data-testid*='create']"
+            },
+            {
+              "role": "button",
+              "name": "Create",
+              "exact": true
+            },
+            {
+              "role": "button",
+              "name": "Start a post"
+            },
+            {
+              "text": "Start a post"
+            }
+          ],
+          "timeout_ms": 15000
+        }
+      ],
+      "note": "Checking that this account administers the page"
+    },
+    {
+      "id": "page_info",
+      "type": "extract",
+      "target": [
+        {
+          "css": "main"
+        },
+        {
+          "css": "body"
+        }
+      ],
+      "fields": {
+        "page_id": {
+          "page": "url",
+          "regex": "/company/(\\d+)/admin",
+          "required": true,
+          "message": "this LinkedIn account does not administer that page with the right to create posts, or LinkedIn has no such page"
+        },
+        "name": {
+          "css": [
+            "[data-testid*='org-name']",
+            "[aria-label='Page name']",
+            "main h1",
+            "main h2"
+          ],
+          "whitespace": "collapse",
+          "max_chars": 200,
+          "required": true,
+          "message": "the page's admin view shows no page name"
+        },
+        "slug": {
+          "css": [
+            "a[href*='viewAsMember']",
+            "a[href*='/company/'][href$='/']:not([href*='/admin'])"
+          ],
+          "attr": "href",
+          "regex": "/company/([^/?#]+)/"
+        }
+      }
+    },
+    {
+      "id": "open_scheduled",
+      "type": "browser",
+      "do": "goto",
+      "url": "{site.base_url}/company/{vars.page_info.page_id}/admin/page-posts/scheduled/",
+      "encode": true,
+      "wait_until": "domcontentloaded",
+      "note": "Opening the page's scheduled posts"
+    },
+    {
+      "id": "loaded",
+      "type": "browser",
+      "do": "wait_for",
+      "timeout_ms": 15000,
+      "target": [
+        {
+          "css": "[aria-label*='Scheduled posts' i] [role='listitem']"
+        },
+        {
+          "css": "[data-testid*='scheduled'] li"
+        },
+        {
+          "text": "No scheduled posts"
+        }
+      ],
+      "message": "the page's scheduled posts did not show"
+    },
+    {
+      "id": "posts",
+      "type": "extract",
+      "each": [
+        "[aria-label*='Scheduled posts' i] [role='listitem']",
+        "[data-testid*='scheduled'] li"
+      ],
+      "max": 100,
+      "fields": {
+        "post_id": {
+          "regex": "(?:\\bdata-urn=\"|\\bcomponentkey=\"|/feed/update/)(urn:li:[A-Za-z]+:[0-9]+|[^\"/?#&\\s]+)",
+          "from": "html",
+          "required": true
+        },
+        "text": {
+          "css": [
+            "[data-testid*='post-text']",
+            "[dir='ltr']",
+            ".break-words"
+          ],
+          "whitespace": "lines",
+          "drop_re": "(?:…|\\.\\.\\.)\\s*see more\\s*$",
+          "max_chars": 3000
+        },
+        "scheduled_text": {
+          "regex": "(Scheduled for\\s+[^\\n]+)",
+          "whitespace": "collapse",
+          "max_chars": 200
+        },
+        "scheduled_at": {
+          "regex": "Scheduled for\\s+([^\\n]+)",
+          "datetime": {
+            "regex": "(?:Scheduled for\\s+)?([^\\n]+)",
+            "formats": [
+              "ddd, MMM D, YYYY [at] h:mm A",
+              "MMM D, YYYY, h:mm A",
+              "MMM D, YYYY [at] h:mm A",
+              "ddd, MMM D [at] h:mm A",
+              "MMM D [at] h:mm A"
+            ]
+          }
+        },
+        "author": {
+          "regex": "Created by\\s+([^\\n]+)",
+          "whitespace": "collapse",
+          "max_chars": 200
+        },
+        "media": {
+          "kinds": [
+            {
+              "kind": "image",
+              "css": "img[alt*='image' i], [data-testid*='image']"
+            },
+            {
+              "kind": "video",
+              "css": "video, [data-testid*='video']"
+            },
+            {
+              "kind": "document",
+              "css": "[data-testid*='document'], iframe[title*='document' i]"
+            },
+            {
+              "kind": "link",
+              "css": "article a[href^='http']:not([href*='linkedin.com'])"
+            },
+            {
+              "kind": "other",
+              "css": "[data-testid*='media']"
+            }
+          ],
+          "default": "none"
+        },
+        "edit_url": {
+          "css": "a[href*='edit']",
+          "attr": "href",
+          "url": true
+        }
+      },
+      "note": "Reading the scheduled posts"
+    },
+    {
+      "id": "target",
+      "type": "pick",
+      "from": "vars.posts",
+      "where": {
+        "post_id": "{input.post_id}"
+      },
+      "match": {
+        "post_id": "equals"
+      },
+      "max_rows": 100
+    },
+    {
+      "id": "menu",
+      "type": "browser",
+      "do": "click",
+      "when": {
+        "var": "target.row"
+      },
+      "note": "Opening the post's menu",
+      "target": [
+        {
+          "css": "[data-urn='{input.post_id}'] button[aria-label*='more' i]"
+        },
+        {
+          "css": "[componentkey='{input.post_id}'] button[aria-label*='more' i]"
+        },
+        {
+          "css": "[role='listitem']:has(a[href*='{input.post_id}']) button[aria-label*='more' i]"
+        }
+      ],
+      "message": "the scheduled post shows no menu"
+    },
+    {
+      "id": "delete_item",
+      "type": "browser",
+      "do": "click",
+      "when": {
+        "var": "target.row"
+      },
+      "target": [
+        {
+          "role": "menuitem",
+          "name": "Delete"
+        },
+        {
+          "css": "[role='menu'] [role='menuitem']:has-text('Delete')"
+        }
+      ],
+      "message": "the post's menu has no Delete"
+    },
+    {
+      "id": "confirm",
+      "type": "browser",
+      "do": "wait_for",
+      "when": {
+        "var": "target.row"
+      },
+      "timeout_ms": 10000,
+      "target": [
+        {
+          "css": "[role='alertdialog']:has-text('Delete')"
+        },
+        {
+          "css": "[role='dialog']:has-text('Delete')"
+        }
+      ],
+      "message": "LinkedIn did not ask to confirm the delete"
+    },
+    {
+      "id": "commit",
+      "type": "browser",
+      "do": "click",
+      "commit": true,
+      "when": {
+        "var": "target.row"
+      },
+      "in": [
+        {
+          "css": "[role='alertdialog'], [role='dialog']"
+        }
+      ],
+      "target": [
+        {
+          "role": "button",
+          "name": "Delete",
+          "exact": true
+        }
+      ],
+      "message": "the confirm dialog shows no Delete button",
+      "note": "Deleting the scheduled post"
+    },
+    {
+      "id": "rest",
+      "type": "pace",
+      "when": {
+        "var": "target.row"
+      }
+    },
+    {
+      "id": "verify",
+      "type": "verify",
+      "when": {
+        "var": "target.row"
+      },
+      "steps": [
+        {
+          "id": "sent",
+          "type": "browser",
+          "do": "wait_for",
+          "state": "hidden",
+          "timeout_ms": 15000,
+          "target": [
+            {
+              "css": "[role='alertdialog']:has-text('Delete')"
+            },
+            {
+              "css": "[role='dialog']:has-text('Delete')"
+            }
+          ],
+          "message": "the confirm dialog did not close after Delete"
+        },
+        {
+          "id": "reopen",
+          "type": "browser",
+          "do": "goto",
+          "url": "{site.base_url}/company/{vars.page_info.page_id}/admin/page-posts/scheduled/",
+          "encode": true,
+          "wait_until": "domcontentloaded",
+          "note": "Opening the page's scheduled posts"
+        },
+        {
+          "id": "reloaded",
+          "type": "browser",
+          "do": "wait_for",
+          "timeout_ms": 15000,
+          "target": [
+            {
+              "css": "[aria-label*='Scheduled posts' i] [role='listitem']"
+            },
+            {
+              "css": "[data-testid*='scheduled'] li"
+            },
+            {
+              "text": "No scheduled posts"
+            }
+          ],
+          "message": "the page's scheduled posts did not show"
+        },
+        {
+          "id": "posts_after",
+          "type": "extract",
+          "each": [
+            "[aria-label*='Scheduled posts' i] [role='listitem']",
+            "[data-testid*='scheduled'] li"
+          ],
+          "max": 100,
+          "fields": {
+            "post_id": {
+              "regex": "(?:\\bdata-urn=\"|\\bcomponentkey=\"|/feed/update/)(urn:li:[A-Za-z]+:[0-9]+|[^\"/?#&\\s]+)",
+              "from": "html",
+              "required": true
+            },
+            "text": {
+              "css": [
+                "[data-testid*='post-text']",
+                "[dir='ltr']",
+                ".break-words"
+              ],
+              "whitespace": "lines",
+              "drop_re": "(?:…|\\.\\.\\.)\\s*see more\\s*$",
+              "max_chars": 3000
+            },
+            "scheduled_text": {
+              "regex": "(Scheduled for\\s+[^\\n]+)",
+              "whitespace": "collapse",
+              "max_chars": 200
+            },
+            "scheduled_at": {
+              "regex": "Scheduled for\\s+([^\\n]+)",
+              "datetime": {
+                "regex": "(?:Scheduled for\\s+)?([^\\n]+)",
+                "formats": [
+                  "ddd, MMM D, YYYY [at] h:mm A",
+                  "MMM D, YYYY, h:mm A",
+                  "MMM D, YYYY [at] h:mm A",
+                  "ddd, MMM D [at] h:mm A",
+                  "MMM D [at] h:mm A"
+                ]
+              }
+            },
+            "author": {
+              "regex": "Created by\\s+([^\\n]+)",
+              "whitespace": "collapse",
+              "max_chars": 200
+            },
+            "media": {
+              "kinds": [
+                {
+                  "kind": "image",
+                  "css": "img[alt*='image' i], [data-testid*='image']"
+                },
+                {
+                  "kind": "video",
+                  "css": "video, [data-testid*='video']"
+                },
+                {
+                  "kind": "document",
+                  "css": "[data-testid*='document'], iframe[title*='document' i]"
+                },
+                {
+                  "kind": "link",
+                  "css": "article a[href^='http']:not([href*='linkedin.com'])"
+                },
+                {
+                  "kind": "other",
+                  "css": "[data-testid*='media']"
+                }
+              ],
+              "default": "none"
+            },
+            "edit_url": {
+              "css": "a[href*='edit']",
+              "attr": "href",
+              "url": true
+            }
+          },
+          "note": "Reading the scheduled posts"
+        },
+        {
+          "id": "gone",
+          "type": "pick",
+          "from": "vars.posts_after",
+          "where": {
+            "post_id": "{input.post_id}"
+          },
+          "match": {
+            "post_id": "equals"
+          },
+          "absent": true,
+          "message": "the delete was submitted but the post is still listed"
+        }
+      ]
+    }
+  ],
+  "dry_run": {
+    "show": {
+      "target": [
+        {
+          "css": "[role='alertdialog']:has-text('Delete')"
+        },
+        {
+          "css": "[role='dialog']:has-text('Delete')"
+        }
+      ],
+      "fields": {
+        "confirm": {
+          "text": true,
+          "whitespace": "collapse",
+          "max_chars": 300
+        }
+      }
+    },
+    "discard": [
+      {
+        "id": "cancel",
+        "type": "browser",
+        "do": "click",
+        "optional": true,
+        "timeout_ms": 3000,
+        "in": [
+          {
+            "css": "[role='alertdialog'], [role='dialog']"
+          }
+        ],
+        "target": [
+          {
+            "role": "button",
+            "name": "Cancel",
+            "exact": true
+          }
+        ]
+      }
+    ]
+  },
+  "output": {
+    "page": {
+      "object": {
+        "page_id": {
+          "from": "vars.page_info.page_id"
+        },
+        "slug": {
+          "from": "vars.page_info.slug"
+        },
+        "name": {
+          "from": "vars.page_info.name"
+        }
+      }
+    },
+    "post_id": {
+      "from": "input.post_id"
+    },
+    "deleted": {
+      "from": "vars.target.found",
+      "type": "bool",
+      "default": false
+    },
+    "already_absent": {
+      "from": "vars.target.absent",
+      "type": "bool",
+      "default": false
+    },
+    "page_loads": {
+      "from": "usage.page_loads",
+      "type": "int"
+    }
+  }
+}

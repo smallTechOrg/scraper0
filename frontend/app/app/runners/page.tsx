@@ -317,6 +317,10 @@ function AddRunnerModal({
             Pairing a runner lets this workspace read pages as you, from your machine. What the runner returns is
             visible to the workspace&apos;s members. Your cookies and passwords never leave your machine.
           </Alert>
+          <p className="text-sm text-muted">
+            Your workspace can also schedule and delete posts on LinkedIn company pages you administer, through this
+            runner.
+          </p>
           {error && <Alert>{error}</Alert>}
         </form>
       </Modal>
@@ -430,10 +434,11 @@ interface LocalAction {
   action: string;
 }
 
+/** Locked local lookups only: a write is dry-run from its site page (A93), never run from here. */
 function localActions(sites: SiteSummary[]): LocalAction[] {
   return sites.flatMap((s) =>
     s.actions
-      .filter((a) => a.run_on === "local" && a.status === "locked")
+      .filter((a) => a.run_on === "local" && a.status === "locked" && a.kind !== "write" && a.mode !== "write")
       .map((a) => ({
         key: `${s.site_id}/${a.name}`,
         site_id: s.site_id,
@@ -633,18 +638,39 @@ interface PostRow {
   author: string;
   text: string;
   link: string | null;
+  /** A scheduled post (P5.1 list_scheduled_posts): when it goes out. */
+  when: string | null;
 }
 
-/** The `posts` of a feed plan's output (search_posts, recent_activity; P3.2 post fields), or null when none. */
+/**
+ * The `posts` of a feed plan's output (search_posts, recent_activity; P3.2 post fields) or of a company page's
+ * scheduled posts (list_scheduled_posts; P5.1 ScheduledPost), or null when none.
+ */
 function postRows(output: unknown): PostRow[] | null {
   const posts = asObject(output)?.posts;
   if (!Array.isArray(posts) || posts.length === 0) return null;
   return posts.map((p) => {
     const o = asObject(p) ?? {};
-    const name = typeof o.author_name === "string" ? o.author_name : "";
+    const name = typeof o.author_name === "string" ? o.author_name : typeof o.author === "string" ? o.author : "";
     const text = typeof o.text === "string" ? o.text : "";
-    return { author: name, text, link: typeof o.url === "string" && o.url ? httpUrl(o.url) : null };
+    const url = typeof o.url === "string" && o.url ? o.url : typeof o.edit_url === "string" && o.edit_url ? o.edit_url : "";
+    const when =
+      typeof o.scheduled_at === "string" && o.scheduled_at
+        ? o.scheduled_at
+        : typeof o.scheduled_text === "string" && o.scheduled_text
+          ? o.scheduled_text
+          : null;
+    return { author: name, text, link: url ? httpUrl(url) : null, when };
   });
+}
+
+/** "Tue, 5 Jan 2027, 10:00" in the viewer's zone for an ISO time; any other text as it is. */
+function whenText(v: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(v)) return v;
+  const d = new Date(v);
+  return Number.isNaN(d.getTime())
+    ? v
+    : d.toLocaleString([], { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
 function PostsList({ output }: { output: unknown }) {
@@ -659,6 +685,7 @@ function PostsList({ output }: { output: unknown }) {
         {rows.map((r, i) => (
           <li key={i} className="px-3 py-2 text-xs">
             <span className="font-medium">{r.author || "Unknown author"}</span>
+            {r.when && <span className="ml-2 text-subtle">scheduled for {whenText(r.when)}</span>}
             <span className="mt-0.5 block text-muted">
               {r.text.length > 120 ? `${r.text.slice(0, 120)}…` : r.text || "(no text)"}
             </span>
@@ -835,6 +862,12 @@ function TestFailureView({ failure }: { failure: TestFailure }) {
       <p className="mt-1">{failure.message}</p>
       {reason && <p className="mt-1">{reason}</p>}
       {failure.code === "runner_not_found" && <p className="mt-1">Use “Add local runner” above to pair this machine.</p>}
+      {(failure.reason ?? failure.code) === "not_page_admin" && (
+        <p className="mt-1">
+          Check the page name or id, and that the LinkedIn account signed in on your runner is an admin of that page with
+          the right to create posts.
+        </p>
+      )}
       {failure.code === "runner_needs_login" && (
         <p className="mt-1">
           Sign in to the site in the runner&apos;s Chrome window, or stop the runner and run{" "}
@@ -847,7 +880,7 @@ function TestFailureView({ failure }: { failure: TestFailure }) {
           try again.
         </p>
       )}
-      {failure.code === "runner_rate_limited" && failure.limit !== "page_loads" && (
+      {failure.code === "runner_rate_limited" && failure.limit !== "page_loads" && failure.limit !== "writes" && (
         <p className="mt-1 font-medium">
           {failure.retryAfter ? `Try again in ${failure.retryAfter} s.` : "Try again later."}
         </p>
@@ -1169,7 +1202,7 @@ function TestRunnerCard({ canAdmin }: { canAdmin: boolean }) {
     <Card>
       <CardHeader
         title="Test your runner"
-        description="Run a locked local action in your runner's Chrome, a page render or a plan such as a LinkedIn profile read, and see what came back. No AI is used."
+        description="Run a locked local lookup in your runner's Chrome, a page render or a plan such as a LinkedIn profile read or a company page's scheduled posts, and see what came back. No AI is used. Writes are dry-run from their site page."
       />
       <DataView state={sites} isEmpty={() => false}>
         {() => (

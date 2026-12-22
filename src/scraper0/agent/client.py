@@ -6,19 +6,25 @@ This client is the agent's door to the outside (spec/local-runner.md P2.1): ever
 value never leaves the machine even when a caller forgot its own redaction pass."""
 from __future__ import annotations
 
+import time
 from urllib.parse import quote
 
 import httpx
 
 from scraper0 import __version__
 from scraper0.agent import PROTOCOL
+from scraper0.agent.evidence import scrub_capture
 from scraper0.core.redact import GENERIC
 
 _RENDER_CALL_TEXT = ("method", "content_type")
 
 MAX_MESSAGE = 500
 MAX_CODE = 64
-PLAN_LEVEL = 2            # the plan language this agent runs (P3.8, A65): pace, safety, collect, page budget
+PLAN_LEVEL = 3            # the plan language this agent runs (P3.8, P5.3): level 3 adds the local-write steps
+COMMIT_TRIES = 3          # the commit handshake (P5.6): tried this many times over a network error or a 5xx …
+COMMIT_WITHIN_S = 10.0    # … within this long
+COMMIT_RETRY_S = 0.5      # the wait before the second try; doubled before the third
+_clock = time.monotonic   # the handshake's clock (tests replace it)
 USAGE_KEYS = ("page_loads", "scrolls", "expands", "menus")
 
 
@@ -187,16 +193,56 @@ class AgentClient:
             body["data"] = GENERIC.value(data)
         return bool(self._call("POST", f"/v1/runner/jobs/{job_id}/progress", body, job=True).get("cancel"))
 
-    def complete(self, job_id: str, result: dict, duration_ms: int, usage: dict | None = None) -> None:
+    def commit_answer(self, job_id: str) -> dict | None:
+        """The commit handshake (P5.6): `POST …/progress {"message": "submitting", "data": {"submit_started": true}}`,
+        tried up to 3 times within 10 s over a network error or a 5xx. → {"cancel": bool, "commit": bool} of the
+        first answer, or None when none came. Raises AgentAuthError / JobGone (drop the job) and AgentError for
+        any other refusal, as `progress` does: in every one of those cases nothing may be clicked."""
+        deadline = _clock() + COMMIT_WITHIN_S
+        body = {"message": "submitting", "data": {"submit_started": True}}
+        for attempt in range(COMMIT_TRIES):
+            left = deadline - _clock()
+            if left <= 0:
+                break
+            try:
+                data = self._call("POST", f"/v1/runner/jobs/{job_id}/progress", body, job=True,
+                                  timeout=max(0.5, left))
+                return {"cancel": data.get("cancel") is True, "commit": data.get("commit") is True}
+            except (AgentAuthError, JobGone):
+                raise
+            except AgentError as e:
+                if e.status < 500 and e.code != "bad_response":
+                    raise
+            except (httpx.TransportError, OSError):
+                pass
+            if attempt + 1 < COMMIT_TRIES:
+                time.sleep(max(0.0, min(COMMIT_RETRY_S * 2 ** attempt, deadline - _clock())))
+        return None
+
+    def commit(self, job_id: str) -> bool:
+        """The handshake → the answer's `commit` (False when no answer came). Raises as `progress`."""
+        answer = self.commit_answer(job_id)
+        return bool(answer and answer["commit"])
+
+    def complete(self, job_id: str, result: dict, duration_ms: int, usage: dict | None = None,
+                 capture: dict | None = None) -> None:
+        """`capture` (a dry run's evidence, P5.9) passes `evidence.scrub_capture` with GENERIC; one over 1 MB
+        encoded is left out."""
         body: dict = {"result": scrub_result(result), "duration_ms": int(duration_ms)}
         usage = _usage(usage)
         if usage is not None:
             body["usage"] = usage
+        capture = scrub_capture(capture, GENERIC) if capture is not None else None
+        if capture is not None:
+            body["capture"] = capture
         self._call("POST", f"/v1/runner/jobs/{job_id}/complete", body, job=True, timeout=120.0)
 
     def fail(self, job_id: str, code: str, message: str, step: str | None = None, evidence: dict | None = None,
-             duration_ms: int = 0, usage: dict | None = None, partial: dict | None = None) -> None:
-        """`partial` is {"output": {…}} (the output a stopped run had gathered, P3.8), sent through GENERIC.output."""
+             duration_ms: int = 0, usage: dict | None = None, partial: dict | None = None,
+             committed: bool | None = None, capture: dict | None = None) -> None:
+        """`partial` is {"output": {…}} (the output a stopped run had gathered, P3.8), sent through GENERIC.output.
+        A write job's failure says whether the commit click was started (`committed`, P5.6) and carries its
+        evidence (`capture`, P5.9: through `evidence.scrub_capture` with GENERIC; over 1 MB encoded it is left out)."""
         error = {"code": str(code)[:MAX_CODE], "message": (GENERIC.text(str(message or "")) or "")[:MAX_MESSAGE],
                  "step": GENERIC.text(str(step))[:200] if step is not None else None,
                  "evidence": GENERIC.value(evidence) if evidence is not None else None}
@@ -206,8 +252,13 @@ class AgentClient:
             body["usage"] = usage
         if isinstance(partial, dict) and isinstance(partial.get("output"), dict):
             body["partial"] = {"output": _output(partial["output"])}
+        if isinstance(committed, bool):
+            body["committed"] = committed
+        capture = scrub_capture(capture, GENERIC) if capture is not None else None
+        if capture is not None:
+            body["capture"] = capture
         self._call("POST", f"/v1/runner/jobs/{job_id}/fail", body, job=True,
-                   timeout=120.0 if "partial" in body else None)
+                   timeout=120.0 if "partial" in body or "capture" in body else None)
 
     def unpair(self) -> None:
         self._call("DELETE", "/v1/runner/me")

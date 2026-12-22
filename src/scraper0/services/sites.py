@@ -189,9 +189,23 @@ PLAN_ACTIONS = [
     ("https://www.linkedin.com", "search_posts", "post", "search_posts", "local"),
     ("https://www.linkedin.com", "recent_activity", "post", "recent_activity", "local"),
     ("https://www.linkedin.com", "company_page_text", "company_page", "company_page_text", "local"),
+    # Phase 5 (spec/local-runner.md P5.1): a company page's scheduled posts, for content0 (two lookups, two writes)
+    ("https://www.linkedin.com", "list_admin_pages", "admin_page", "list_admin_pages", "local"),
+    ("https://www.linkedin.com", "list_scheduled_posts", "scheduled_post", "list_scheduled_posts", "local"),
+    ("https://www.linkedin.com", "schedule_post", "scheduled_post", "schedule_post", "local"),
+    ("https://www.linkedin.com", "delete_scheduled_post", "scheduled_post", "delete_scheduled_post", "local"),
 ]
 RUN_ON = ("cloud", "local")
 LONG_CALL_S = 60          # a local plan whose run_timeout_s is over this is called asynchronously (P3.7)
+
+
+def local_plan_problem(plan: dict) -> str | None:
+    """Why a plan cannot run on a local runner, or None: `local_write_problem` for a write plan (P5.4),
+    `local_problem` for a lookup."""
+    from scraper0.core import action_plans
+    if isinstance(plan, dict) and plan.get("mode") == "write":
+        return action_plans.local_write_problem(plan)
+    return action_plans.local_problem(plan)
 
 
 def _plan_kind(plan: dict) -> tuple[str, str]:
@@ -292,7 +306,7 @@ def seed_plan_actions() -> int:
                 s.flush()
             plan = action_plans.validate(site_plans.load(site_id, file))
             if run_on == "local":
-                problem = action_plans.local_problem(plan)
+                problem = local_plan_problem(plan)
                 if problem is not None:            # a packaging error: never seed a local plan that cannot run
                     raise ValueError(f"shipped plan {site_id}/{file} cannot run on a local runner: {problem}")
             a = s.scalar(select(SiteAction).where(SiteAction.site_id == site_id, SiteAction.name == name))
@@ -343,9 +357,17 @@ def action_public(a: SiteAction) -> dict:
 
 
 def version_public(v: ActionVersion) -> dict:
-    return {"version": v.version, "status": v.status, "created_at": _iso(v.created_at), "locked_at": _iso(v.locked_at),
-            "locked_by": v.locked_by, "preview": v.preview, "implementation_snapshot": v.implementation_snapshot or {},
-            "job_id": v.job_id}
+    d = {"version": v.version, "status": v.status, "created_at": _iso(v.created_at), "locked_at": _iso(v.locked_at),
+         "locked_by": v.locked_by, "preview": v.preview, "implementation_snapshot": v.implementation_snapshot or {},
+         "job_id": v.job_id}
+    plan = (v.implementation_snapshot or {}).get("plan")
+    if isinstance(plan, dict) and plan.get("mode") == "write":      # what the lock dialog shows (P5.13)
+        from scraper0.core import action_plans
+        try:
+            d["write_summary"] = action_plans.write_summary(plan)
+        except Exception:                  # noqa: BLE001 - a malformed stored plan has no summary, never a 500
+            d["write_summary"] = None
+    return d
 
 
 def _actions(s, site_id: str) -> list[SiteAction]:
@@ -527,7 +549,11 @@ def _create_plan_action(site_id: str, name: str, body: dict, tenant_id: str | No
         raise SiteError(422, "invalid_input", "run_on must be cloud or local")
     kind, mode = _plan_kind(plan)
     if run_on is not None:
-        problem = run_on_problem("plan", mode, None, run_on)      # a new action has no locked version yet
+        # a new action has no locked version yet; a write sent as local is checked now (P5.4)
+        problem = run_on_problem("plan", mode, None, run_on)
+        if problem is None and mode == "write" and run_on == "local":
+            why = action_plans.local_write_problem(plan)
+            problem = f"this plan cannot run on a local runner: {why}" if why else None
         if problem:
             raise SiteError(422, "invalid_input", problem)
     with session_scope() as s:
@@ -539,6 +565,8 @@ def _create_plan_action(site_id: str, name: str, body: dict, tenant_id: str | No
             if mode == "lookup" and ((site.run_on == "local" and action_plans.local_problem(plan) is None)
                                      or action_plans.cloud_problem(plan) is not None):
                 run_on = "local"
+            elif mode == "write" and action_plans.cloud_problem(plan) is not None:
+                run_on = "local"                   # a write that uses the Phase 5 steps runs only locally (P5.4)
         return action_public(_add_plan_action(s, site_id, name, entity, plan, [site.base_url], tenant_id, run_on))
 
 
@@ -552,12 +580,10 @@ def run_on_problem(implementation: str, mode: str, plan: dict | None, run_on: st
         return None if run_on == "local" else "a render action runs only on a local runner"
     if implementation != "plan" or mode not in ("lookup", "write"):
         return None if run_on == "cloud" else "only lookup plans and render actions can run on a local runner"
-    if mode == "write":
-        return None if run_on == "cloud" else "a write action cannot run on a local runner yet"
     if plan is None:
         return None
     if run_on == "local":
-        problem = action_plans.local_problem(plan)
+        problem = local_plan_problem(plan) if mode == "write" else action_plans.local_problem(plan)
         return f"the locked version cannot run on a local runner: {problem}" if problem else None
     problem = action_plans.cloud_problem(plan)
     return f"the locked version cannot run on the cloud: {problem}" if problem else None
@@ -570,7 +596,7 @@ def _lock_problem(a: SiteAction, v: ActionVersion) -> str | None:
         return None
     plan = (v.implementation_snapshot or {}).get("plan") or {}
     if (a.run_on or "cloud") == "local":
-        problem = action_plans.local_problem(plan)
+        problem = local_plan_problem(plan) if a.mode == "write" else action_plans.local_problem(plan)
         return f"version {v.version} cannot run on a local runner: {problem}" if problem else None
     problem = action_plans.cloud_problem(plan)
     return (f"version {v.version} cannot run on the cloud ({problem}): set run_on local first"
@@ -726,11 +752,16 @@ def contract(site_id: str, name: str, base: str) -> dict:
                 body["run_as"] = "<member email>"
             body["timeout_s"] = 300 if a.mode == "write" else 60
             run_timeout = plan.get("run_timeout_s")
-            if (a.mode == "lookup" and (a.run_on or "cloud") == "local" and isinstance(run_timeout, int)
+            if ((a.run_on or "cloud") == "local" and isinstance(run_timeout, int)
                     and not isinstance(run_timeout, bool) and run_timeout > LONG_CALL_S):
-                body["timeout_s"] = 0                         # a long call: submit, then follow the job (P3.7)
-                poll = (f"\n# → 202 {{\"data\": {{\"job_id\": \"job_…\"}}}}: follow the job until it ends\n"
-                        f"curl -sS '{base.rstrip('/')}/v1/jobs/<job_id>' -H \"X-API-Key: $SCRAPER0_API_KEY\"")
+                # a long call, a read or a write: submit, then follow the job (P3.7, P5.5)
+                body["timeout_s"] = 0
+                answer = ("{\"data\": {\"status\": \"running\", \"idempotency_key\": \"…\", \"job_id\": \"job_…\", "
+                          "\"replayed\": false}}" if a.mode == "write" else "{\"data\": {\"job_id\": \"job_…\"}}")
+                poll = (f"\n# → 202 {answer}: follow the job until it ends"
+                        + (" (or send the same Idempotency-Key again: the stored outcome)" if a.mode == "write"
+                           else "")
+                        + f"\ncurl -sS '{base.rstrip('/')}/v1/jobs/<job_id>' -H \"X-API-Key: $SCRAPER0_API_KEY\"")
             extra = " \\\n  -H 'Idempotency-Key: <your-unique-key>'" if a.mode == "write" else ""
         elif a.implementation == "render":                    # a page of this site, rendered on a local runner
             body = {"input": {"url": f"{s.get(Site, site_id).base_url}/"}, "run_as": "<member email>", "timeout_s": 60}

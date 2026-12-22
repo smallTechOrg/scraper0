@@ -76,14 +76,14 @@ def feed_output(post_text: str, outer_html: str) -> dict:
 
 # ------------------------------------------------------------------ the claim and the reports
 
-def test_a_claim_declares_plan_level_2(server):
+def test_a_claim_declares_plan_level_3(server):
     assert loop.run_once(client_for(server), P3Browser()) is None
     [claim] = server.bodies("/claim")
-    assert claim["plan_level"] == 2 == PLAN_LEVEL and claim["protocol"] == 1
+    assert claim["plan_level"] == 3 == PLAN_LEVEL and claim["protocol"] == 1        # P5.10: level 3 since Phase 5
 
 
 def test_a_level_2_job_is_never_handed_to_an_older_claim_and_the_next_job_still_is(server):
-    server.add_job(plan_job("too-new"), plan_level=3)                 # a plan language this agent does not know
+    server.add_job(plan_job("too-new"), plan_level=4)                 # a plan language this agent does not know
     server.add_job(plan_job("ok"), plan_level=2)
     browser = P3Browser()
     assert loop.run_once(client_for(server), browser) == "ok"

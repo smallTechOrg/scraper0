@@ -218,6 +218,22 @@ def _retry_after(e: SiteError) -> int | None:
     return None
 
 
+def _local_call(response: Response, fn, *a, **kw):
+    """A call that may run on a local runner → {"data"} with its status; a SiteError with a wait (a pace, a budget,
+    a cool-down, the write cap) also carries it as a Retry-After header."""
+    try:
+        status, data = fn(*a, **kw)
+    except SiteError as e:
+        wait = _retry_after(e)
+        if wait is not None:
+            r: JSONResponse = error_response(e.status, e.code, e.message, e.extra)
+            r.headers["Retry-After"] = str(wait)
+            return r
+        raise APIError(e.status, e.code, e.message, e.extra) from None
+    response.status_code = status
+    return {"data": data}
+
+
 @router.post("/sites/{site_id}/actions/{name}/read")
 def read(site_id: str, name: str, request: Request, response: Response, body: dict | None = Body(None)):
     p = resolve(request)
@@ -225,25 +241,25 @@ def read(site_id: str, name: str, request: Request, response: Response, body: di
     with session_scope() as s:
         mode = _call(sites_svc.get_action, s, site_id, name).mode
     if mode == "lookup":
-        try:
-            status, data = site_calls.read_lookup(p.tenant_id, site_id, name, body,
-                                                  caller_email=p.user.email if p.user else None)
-        except SiteError as e:
-            wait = _retry_after(e)
-            if wait is not None:           # a pace, a budget or a cool-down: the wait is also a Retry-After header
-                r: JSONResponse = error_response(e.status, e.code, e.message, e.extra)
-                r.headers["Retry-After"] = str(wait)
-                return r
-            raise APIError(e.status, e.code, e.message, e.extra) from None
-        response.status_code = status
-        return {"data": data}
+        return _local_call(response, site_calls.read_lookup, p.tenant_id, site_id, name, body,
+                           caller_email=p.user.email if p.user else None)
     return {"data": _call(site_calls.read_list, p.tenant_id, site_id, name, body)}
 
 
 @router.post("/sites/{site_id}/actions/{name}/write")
 def write(site_id: str, name: str, request: Request, response: Response, body: dict | None = Body(None)):
     p = resolve(request)
-    status, data = _call(site_calls.write, p.tenant_id, site_id, name, body or {},
-                         request.headers.get("idempotency-key"))
-    response.status_code = status
-    return {"data": data}
+    return _local_call(response, site_calls.write, p.tenant_id, site_id, name, body or {},
+                       request.headers.get("idempotency-key"), caller_email=p.user.email if p.user else None)
+
+
+@router.post("/sites/{site_id}/actions/{name}/versions/{n}/dry-run")
+def dry_run(site_id: str, name: str, n: int, request: Request, response: Response, body=Body(None)):
+    """Run version n of a local write action up to, never into, its commit step (spec/local-runner.md P5.7): a
+    tenant admin on their own runner, or an API key of the tenant with run_as."""
+    p = resolve(request)
+    require_admin(p, allow_service=True)
+    if body is not None and not isinstance(body, dict):
+        raise APIError(422, "invalid_input", "the body must be a JSON object")
+    return _local_call(response, site_calls.dry_run, p.tenant_id, site_id, name, n, body or {},
+                       p.user.email if p.user and p.via == "session" else None, True)

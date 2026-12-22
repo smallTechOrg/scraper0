@@ -13,6 +13,11 @@ The SSRF guard is applied on this machine, with this machine's DNS, to the URL a
 (redirects, popups and WebSocket handshakes included). Only `allow_hosts` (the agent's own `--allow-host HOST:PORT`
 flag) can widen it: nothing in a job can. Known limit: the first navigation of a popup can be redirected before the
 redirect guard is attached to it (its first request itself is guarded).
+
+Phase 5 (P5.10): `run_plan(write=…)` runs a local write plan: `write["on_commit"]` is the agent's commit handshake
+(the engine calls it after the commit target is found and before the click), `write["dry_run"]` stops at the commit
+step without it. A write's failure (and a dry run's stop) is captured on this machine by `agent.evidence` before the
+tab closes; an upload step's image is downloaded here, through this browser's guard, into `<home>/tmp/`.
 """
 from __future__ import annotations
 
@@ -22,11 +27,12 @@ import queue
 import re
 import signal
 import subprocess
+import tempfile
 import threading
 import unicodedata
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from scraper0.core.render import RenderResult, render_in_context
 from scraper0.core.urls import is_public_url, same_site_url
@@ -52,13 +58,33 @@ class RenderError(Exception):
     """A render that failed, with the runner error code the job is failed with (spec/local-runner.md).
     `partial`: the plan's output so far when a run was stopped early (P3.4, A66); `usage`: the run's counters."""
     def __init__(self, code: str, message: str = "", evidence: dict | None = None, step: str | None = None,
-                 partial: dict | None = None, usage: dict | None = None):
+                 partial: dict | None = None, usage: dict | None = None, committed: bool = False,
+                 capture: dict | None = None):
         super().__init__(message or code)
         self.code, self.message, self.evidence, self.step = code, message or code, evidence, step
         self.partial, self.usage = partial, usage
+        self.committed = bool(committed)       # P5.6: the commit click of a write was started
+        self.capture = capture                 # P5.9: the evidence of a write's failure, redacted on this machine
 
 
 MIN_PACE_SCALE, MAX_PACE_SCALE = 0.01, 1.0
+IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp"}
+IMAGE_MAX_MB_LIMIT = 10           # an upload step's max_mb is 1–10 (P5.3); the engine applies the step's own
+IMAGE_HOPS = 5                    # redirects followed by an image download, each one guarded
+IMAGE_TIMEOUT_S = 30
+
+
+def image_kind(head: bytes) -> str | None:
+    """The image type a file's first bytes say it is (JPEG, PNG, GIF, WebP), or None."""
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 NO_PARTIAL_CODES = ("url_blocked", "off_site_redirect")   # a stop on a page that is not the site's: nothing of it
 
 
@@ -252,6 +278,29 @@ def _partial_of(e: BaseException, code: str) -> dict | None:
     on an address that is not the site's (url_blocked, off_site_redirect)."""
     partial = getattr(e, "partial", None)
     return partial if isinstance(partial, dict) and code not in NO_PARTIAL_CODES else None
+
+
+def _committed(runner) -> bool:
+    """Whether a write run started its commit click (P5.6): the engine's `committed_click`."""
+    try:
+        return bool(getattr(runner, "committed_click", False))
+    except Exception:  # noqa: BLE001 — read from another thread while the run goes on
+        return True                          # cannot tell: the outcome is unknown
+
+
+def _capture_of(runner) -> dict | None:
+    try:
+        cap = getattr(runner, "capture", None)
+        return cap if isinstance(cap, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _commit_step_id(plan: dict) -> str | None:
+    for i, st in enumerate(plan.get("steps") or []):
+        if isinstance(st, dict) and st.get("commit"):
+            return st.get("id") or str(i)
+    return None
 
 
 def _host_port(url: str) -> str:
@@ -478,10 +527,18 @@ class _GuardedContext:
 
 class LocalBrowser:
     def __init__(self, profile_dir, browser: str = "auto", headless: bool = False, allow_hosts: tuple[str, ...] = (),
-                 allow=None, pace_scale: float = 1.0):
+                 allow=None, pace_scale: float = 1.0, tz: str | None = None, tmp_dir=None):
+        """`tz` (tests only, P5.2): an IANA zone set as Chrome's `timezone_id` and as the plan engine's conversion
+        zone; None (the runner) leaves both to the machine's own zone. `tmp_dir`: where an upload's image is
+        downloaded (default `<home>/tmp/`, beside the profile)."""
         if browser not in ("auto", "chrome", "chromium"):
             raise ValueError("browser must be auto, chrome or chromium")
+        if tz is not None:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(tz)                                  # an unknown zone is refused now, not mid-run
+        self.tz = tz
         self.profile_dir = Path(profile_dir)
+        self.tmp_dir = Path(tmp_dir) if tmp_dir is not None else self.profile_dir.parent / "tmp"
         self.browser, self.headless = browser, headless
         self.allow_hosts = frozenset(parse_allow_host(h) for h in allow_hosts)
         self._allow = allow or is_public_url
@@ -493,6 +550,7 @@ class LocalBrowser:
         self._w: _Worker | None = None
         self._host_ok: dict[str, bool] = {}
         self._cookie_cache: dict[str, list[str]] = {}     # site host → its session cookie values (in memory only)
+        self._downloads: list[str] = []                   # the images an upload step downloaded during this run
 
     @property
     def _ctx(self):
@@ -535,7 +593,7 @@ class LocalBrowser:
 
     def run_plan(self, plan: dict, input: dict, base_url: str, timeout_s: float = 90,
                  progress: Callable[[str, dict], object] | None = None, budget: int | None = None,
-                 should_stop: Callable[[], object] | None = None):
+                 should_stop: Callable[[], object] | None = None, write: dict | None = None):
         """Run a checked lookup plan in ONE new tab of the profile's window, with the Phase 1 guards, zero AI and
         login="report" → `agent.plans.PlanRun`. Raises RenderError with the runner code: the plan's own LocalStop
         (runner_needs_login, url_blocked, off_site_redirect) with its step; job_timeout when the plan ran out of time
@@ -553,11 +611,19 @@ class LocalBrowser:
         `safety` block (site_rate_limited, site_captcha, site_checkpoint, runner_needs_login,
         runner_session_missing, site_http_error) come through as their codes. Every RenderError of a run carries
         `usage` (when the run started) and `partial` (the output gathered before a stop, when there is one); a
-        PlanRun carries `usage`."""
+        PlanRun carries `usage`.
+
+        Phase 5 (P5.10): `write = {"dry_run": bool, "on_commit": Callable[[], None]}` runs a local write plan.
+        `on_commit` is called on this browser's thread after the commit target is found and before the click
+        (anything it raises means nothing was clicked); a dry run stops at the commit step without calling it
+        (`PlanRun.output` is the dry-run output, `PlanRun.capture` its evidence). An upload step's image is
+        downloaded here through this browser's guard. A write's RenderError carries `committed` (the commit click
+        was started: the outcome is unknown) and `capture` (the evidence, redacted on this machine); a failure
+        after the click that is not a runner stop is `verify_failed`."""
         state: dict = {"runner": None, "step": None, "url": None, "plan": plan}
         try:
             return self._call(lambda w: self._run_plan(w, plan, input, base_url, float(timeout_s), progress, state,
-                                                       budget, should_stop),
+                                                       budget, should_stop, write),
                               float(timeout_s) + PLAN_GRACE_S, "job_timeout",
                               f"the plan did not finish within {timeout_s:g}s", {"url": base_url})
         except RenderError as e:
@@ -566,6 +632,8 @@ class LocalBrowser:
                 e.evidence = {"url": state.get("url") or base_url}
             if e.usage is None and state.get("runner") is not None:     # a wedged run: what it had counted
                 e.usage = _usage_copy(state["runner"])
+            if write is not None:
+                e.committed = bool(e.committed or _committed(state.get("runner")))
             raise
 
     def cookie_secrets(self, url: str) -> list[str]:
@@ -750,6 +818,8 @@ class LocalBrowser:
             kwargs: dict = {"headless": self.headless, "service_workers": "block"}
             if channel == "chrome":
                 kwargs["channel"] = "chrome"
+            if self.tz:
+                kwargs["timezone_id"] = self.tz         # tests only (P5.2): the runner keeps the machine's zone
             if self.headless:
                 kwargs["viewport"] = {"width": 1280, "height": 2000}
             else:
@@ -906,8 +976,110 @@ class LocalBrowser:
                             "another site; nothing of it was returned", step=sid,
                             evidence={"url": printable(url), "final_url": printable(page_url)})
 
+    def download_image(self, url: str, max_bytes: int | None = None, max_mb=None, **_ignored) -> tuple[str, str]:
+        """An upload step's image (P5.3, A88), downloaded on this machine through this browser's guard: every hop
+        passes `check_job_url` and then `allowed` (the SSRF predicate with this machine's DNS, `--allow-host`
+        honoured); no cookie, credential or header of the person's is sent (no proxy or netrc either); at most
+        `max_bytes` (else `max_mb`, else 10 MB: the engine holds the file to the step's own `max_mb` afterwards);
+        `Content-Type` one of JPEG, PNG, GIF or WebP and the file's first bytes the same type. Saved to a temp file
+        under `tmp_dir` (0700) → (its path, its content type); the engine deletes it when the run ends, and so
+        does this browser. Raises PlanError("the image could not be used: …")."""
+        import httpx
+
+        from scraper0 import __version__
+        from scraper0.core.plans import PlanError
+
+        def refuse(why: str):
+            raise PlanError(f"the image could not be used: {why}")
+        if max_bytes is None:
+            try:
+                mb = float(max_mb) if max_mb is not None else IMAGE_MAX_MB_LIMIT
+            except (TypeError, ValueError):
+                mb = IMAGE_MAX_MB_LIMIT
+            max_bytes = int(min(max(mb, 0.001), IMAGE_MAX_MB_LIMIT) * 1024 * 1024)
+        max_bytes = min(int(max_bytes), IMAGE_MAX_MB_LIMIT * 1024 * 1024)
+        current = url
+        try:
+            with httpx.Client(timeout=IMAGE_TIMEOUT_S, follow_redirects=False, trust_env=False,
+                              headers={"User-Agent": f"scraper0-agent/{__version__}", "Accept": "image/*"}) as http:
+                for _ in range(IMAGE_HOPS + 1):
+                    try:
+                        check_job_url(current)
+                    except RenderError as e:
+                        refuse(e.message.replace("the URL was refused before the browser opened it: ", "its URL "))
+                    if not self.allowed(current):
+                        refuse("its address is not a public address as seen from this machine")
+                    with http.stream("GET", current) as resp:
+                        if resp.is_redirect and resp.headers.get("location"):
+                            current = urljoin(current, resp.headers["location"])
+                            continue
+                        if resp.status_code != 200:
+                            refuse(f"the download answered HTTP {resp.status_code}")
+                        ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                        if ctype not in IMAGE_TYPES:
+                            refuse(f"it is not a JPEG, PNG, GIF or WebP image (Content-Type {printable(ctype)[:60]!r})")
+                        declared = resp.headers.get("content-length")
+                        if declared and declared.isdigit() and int(declared) > max_bytes:
+                            refuse(f"it is over {max_bytes // (1024 * 1024) or 1} MB")
+                        self.tmp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        try:
+                            os.chmod(self.tmp_dir, 0o700)
+                        except OSError:
+                            pass
+                        fd, path = tempfile.mkstemp(prefix="s0_image_", suffix=IMAGE_TYPES[ctype],
+                                                    dir=str(self.tmp_dir))
+                        size, head = 0, b""
+                        try:
+                            with os.fdopen(fd, "wb") as f:
+                                for chunk in resp.iter_bytes(65536):
+                                    size += len(chunk)
+                                    if size > max_bytes:
+                                        refuse(f"it is over {max_bytes // (1024 * 1024) or 1} MB")
+                                    if len(head) < 16:
+                                        head += chunk[:16 - len(head)]
+                                    f.write(chunk)
+                            if image_kind(head) != ctype:
+                                refuse(f"its content is not the {ctype} its Content-Type says")
+                        except BaseException:
+                            try:
+                                os.unlink(path)
+                            except OSError:
+                                pass
+                            raise
+                        self._downloads.append(path)
+                        return path, ctype
+                refuse("it redirected too many times")
+        except httpx.HTTPError as e:
+            refuse(f"the download failed ({type(e).__name__})")
+        raise AssertionError("unreachable")
+
+    def _forget_downloads(self) -> None:
+        paths, self._downloads = self._downloads, []
+        for path in paths:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
     def _run_plan(self, w: _Worker, plan: dict, input: dict, base_url: str, timeout_s: float, progress, state: dict,
-                  budget: int | None = None, should_stop: Callable[[], object] | None = None):
+                  budget: int | None = None, should_stop: Callable[[], object] | None = None,
+                  write: dict | None = None):
+        try:
+            return self._run_plan_inner(w, plan, input, base_url, timeout_s, progress, state, budget, should_stop,
+                                        write)
+        except RenderError as e:
+            if write is not None:
+                runner = state.get("runner")
+                e.committed = bool(e.committed or _committed(runner))
+                if e.capture is None:
+                    e.capture = _capture_of(runner)
+            raise
+        finally:
+            self._forget_downloads()
+
+    def _run_plan_inner(self, w: _Worker, plan: dict, input: dict, base_url: str, timeout_s: float, progress,
+                        state: dict, budget: int | None = None, should_stop: Callable[[], object] | None = None,
+                        write: dict | None = None):
         from scraper0.agent.plans import PlanRun, has_collect
         from scraper0.core.action_plans import ActionRunner, LocalStop, has_session
         from scraper0.core.plans import PlanError
@@ -948,10 +1120,16 @@ class LocalBrowser:
         try:
             before = list(ctx.pages)
             runner_cls = _stoppable(ActionRunner, should_stop) if should_stop is not None else ActionRunner
+            extra: dict = {}
+            if self.tz:
+                from zoneinfo import ZoneInfo
+                extra["local_tz"] = ZoneInfo(self.tz)
+            if write is not None:
+                extra.update(self._write_kwargs(plan, write, ctx, base_url))
             runner = runner_cls(plan, input, None, ai=None, state=None, progress=on_progress,
                                   site={"base_url": base_url}, login="report", on_goto=on_goto, after_goto=after_goto,
                                   deadline_s=timeout_s, budget_page_loads=budget,
-                                  pace_scale=self.pace_scale_for(base_url))
+                                  pace_scale=self.pace_scale_for(base_url), **extra)
             state["runner"] = runner
             handler = self._on_route
             ctx.route("**/*", handler)
@@ -982,7 +1160,10 @@ class LocalBrowser:
                                   {"url": printable(state.get("url") or base_url)}, step=_running_step(state),
                                   usage=usage) from None
             step = (runner.stats.failed_step if runner is not None else None) or _running_step(state)
-            raise RenderError("plan_failed", clip(e, 500, self._site_secrets(ctx, base_url)) or "the plan failed", where,
+            code = "plan_failed"
+            if write is not None and _committed(runner) and step != _commit_step_id(plan):
+                code = "verify_failed"            # P5.6: after the click, the result was not found (A82)
+            raise RenderError(code, clip(e, 500, self._site_secrets(ctx, base_url)) or "the plan failed", where,
                               step=step, usage=usage) from None
         except RenderError as e:
             if e.usage is None:
@@ -1009,7 +1190,35 @@ class LocalBrowser:
         calls = [c for c in (getattr(runner, "calls", None) or []) if isinstance(c, dict)]
         return PlanRun(output=output if isinstance(output, dict) else {},
                        session="ok" if has_session(plan) else None, final_url=final, calls=calls, stats=stats,
-                       usage=_usage_copy(runner) or {}, collect=has_collect(plan))
+                       usage=_usage_copy(runner) or {}, collect=has_collect(plan),
+                       capture=_capture_of(runner) if write is not None else None)
+
+    def _write_kwargs(self, plan: dict, write: dict, ctx, base_url: str) -> dict:
+        """The ActionRunner arguments of a local write (P5.10): the handshake as `on_commit`, `dry_run`, this
+        browser's guarded image download, and `on_failure` → `agent.evidence.capture` with a redactor of the
+        site's session cookie values (strip on the machine, P5.9)."""
+        from scraper0.agent import evidence
+        from scraper0.core.redact import Redactor
+        spec = plan.get("evidence") if isinstance(plan.get("evidence"), dict) else None
+
+        def on_failure(page, step_id, code):
+            red = Redactor(self._site_secrets(ctx, base_url))
+            return evidence.capture(page, spec, red, step_id, str(code or ""), "")
+        out: dict = {"dry_run": bool(write.get("dry_run")), "on_failure": on_failure,
+                     "download": self.download_image}
+        on_commit = write.get("on_commit")
+        if callable(on_commit) and not out["dry_run"]:
+            out["on_commit"] = on_commit
+        elif not out["dry_run"]:
+            from scraper0.core.action_plans import LocalStop
+
+            def refuse():                      # a write with no handshake is never clicked
+                raise LocalStop("commit_unconfirmed", "the server did not confirm the commit step; nothing was "
+                                "clicked")
+            out["on_commit"] = refuse
+        return out
+
+
 
     def _sign_in_open(self, w: _Worker, check_url: str, sign_in_url: str, cond: dict, site: dict) -> bool:
         from scraper0.core.action_plans import check_condition

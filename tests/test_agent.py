@@ -755,6 +755,7 @@ for argv in (["agent", "status"], ["agent", "run", "--headless"], ["agent", "unp
         codes.append(e.code)
 import scraper0.agent.browser, scraper0.agent.cli, scraper0.agent.client, scraper0.agent.demo
 import scraper0.agent.loop, scraper0.agent.plans, scraper0.agent.store, scraper0.agent.wire
+import scraper0.agent.evidence
 bad = sorted(m for m in sys.modules if m in FORBIDDEN or m.startswith(tuple(f + "." for f in FORBIDDEN)))
 print("CODES", codes)
 print("LOADED", bad)
@@ -785,8 +786,8 @@ def test_agent_sources_import_no_ai_client_and_no_server_module():
 
     import scraper0.agent
     files = sorted(pathlib.Path(scraper0.agent.__file__).parent.glob("*.py"))
-    assert {f.name for f in files} == {"__init__.py", "browser.py", "cli.py", "client.py", "demo.py", "loop.py",
-                                       "plans.py", "store.py", "wire.py"}
+    assert {f.name for f in files} == {"__init__.py", "browser.py", "cli.py", "client.py", "demo.py", "evidence.py",
+                                       "loop.py", "plans.py", "store.py", "wire.py"}
     for path in files:
         for node in ast.walk(ast.parse(path.read_text())):
             names = []

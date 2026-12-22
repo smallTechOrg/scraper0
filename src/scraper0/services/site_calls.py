@@ -18,7 +18,7 @@ from sqlalchemy.exc import IntegrityError
 
 from scraper0.core.dates import IST
 from scraper0.core.signed_urls import expires_at, expires_at_iso
-from scraper0.db.models import AIVerdict, Item, Job, SiteAction, WriteRecord, new_id, now
+from scraper0.db.models import ActionVersion, AIVerdict, Item, Job, SiteAction, WriteRecord, new_id, now
 from scraper0.db.session import session_scope
 from scraper0.jobs import runner
 from scraper0.services import sites as sites_svc
@@ -585,8 +585,11 @@ def _read_local(tenant_id: str, site_id: str, base_url: str, name: str, version:
     return _local_answer(site_id, name, version, job_id, account["email"], status, code, error, result)
 
 
+_NO_CAPTURE = object()
+
+
 def _local_answer(site_id: str, name: str, version: int, job_id: str, run_as: str, status: str, code: str | None,
-                  error: str | None, result: dict) -> tuple[int, dict]:
+                  error: str | None, result: dict, capture=_NO_CAPTURE) -> tuple[int, dict]:
     """A finished local job → the /v2 answer (P3.5, P3.11): 200 with `usage`; 503 for the runner, its sign-in and
     the site's safety pages, with `safety` (and its `retry_after_s`), `partial` and `usage`; 429 page_loads for a
     run stopped by its page budget; 422 action_failed otherwise, with `partial` when one is stored."""
@@ -603,6 +606,8 @@ def _local_answer(site_id: str, name: str, version: int, job_id: str, run_as: st
         return 200, out
     partial = result.get("partial") if isinstance(result.get("partial"), dict) else None
     extras: dict = {"job_id": job_id, "partial": partial, "usage": usage}
+    if capture is not _NO_CAPTURE:             # a local write or a dry run: every error body carries it (P5.5)
+        extras["capture"] = capture
     if code in runners.UNAVAILABLE_503:                       # the runner, its sign-in or a safety page: 503
         safety = result.get("safety") if isinstance(result.get("safety"), dict) else None
         message = error or runners.MESSAGES.get(code) or "the local runner is unavailable"
@@ -663,7 +668,15 @@ def _answer(rec: dict, replayed: bool) -> tuple[int, dict]:
     raise SiteError(422, "action_failed", rec["error"] or "the write failed")
 
 
-def write(tenant_id: str, site_id: str, name: str, body: dict, idem_key: str | None) -> tuple[int, dict]:
+def write(tenant_id: str, site_id: str, name: str, body: dict, idem_key: str | None,
+          caller_email: str | None = None) -> tuple[int, dict]:
+    """An idempotent write. A plan write whose action runs on a local runner goes to _write_local (P5.5);
+    `caller_email` is the signed-in person of a dashboard call (the default `run_as`)."""
+    with session_scope() as s:
+        a = sites_svc.get_action(s, site_id, name)
+        local = a.kind == "write" and a.implementation == "plan" and (a.run_on or "cloud") == "local"
+    if local:
+        return _write_local(tenant_id, site_id, name, body, idem_key, caller_email)
     timeout = _num(body.get("timeout_s"), "timeout_s", DEFAULT_WRITE_TIMEOUT_S, 0, MAX_WRITE_TIMEOUT_S)
     inp, auth, force = body.get("input"), body.get("auth"), body.get("force", False)
     if not isinstance(inp, dict):
@@ -726,3 +739,308 @@ def write(tenant_id: str, site_id: str, name: str, body: dict, idem_key: str | N
         _reconcile(s, rec)
         snap = _snap(rec)
     return _answer(snap, replayed=False)
+
+
+# ------------------------------------------------------------------ write on a local runner (P5.5 to P5.8)
+
+def _local_call_body(body: dict, max_timeout: float, default_timeout: float) -> tuple[dict, float, str | None]:
+    """The body checks of a local write or dry run (P5.5 step 1, in its order) → (input, timeout_s, run_as)."""
+    from scraper0.services import runners
+    inp = body.get("input")
+    if not isinstance(inp, dict):
+        raise SiteError(422, "invalid_input", "input must be an object")
+    if body.get("auth") is not None:           # even an empty one: credentials are never sent to a runner (A28)
+        raise SiteError(422, "invalid_input", "a local action takes no auth: the runner uses its own browser profile")
+    timeout = _num(body.get("timeout_s"), "timeout_s", default_timeout, 0, max_timeout)
+    run_as = body.get("run_as")
+    if run_as is not None and (not isinstance(run_as, str) or len(run_as) > runners.MAX_EMAIL_CHARS
+                               or not sites_svc._encodable(run_as)):
+        raise SiteError(422, "invalid_input", f"run_as must be a sign-in email: valid text of at most "
+                                              f"{runners.MAX_EMAIL_CHARS} characters")
+    return inp, timeout, run_as
+
+
+def _write_plan(site_id: str, base_url: str, name: str, version: int, plan, inp: dict) -> tuple[dict, dict]:
+    """P5.5 step 2 for a write version → (the canonical input, the job's "local" block with `page_loads`). The
+    version passes local_write_problem (else 422 action_failed, reason plan_not_local), the input passes the plan's
+    inputs with the server's clock (the scheduler window, P5.2), and every goto URL the server can work out is a
+    page of the site."""
+    from scraper0.core import action_plans
+    from scraper0.core.plans import PlanError
+    from scraper0.services import runners
+    problem = action_plans.local_write_problem(plan) if isinstance(plan, dict) else "the version holds no plan"
+    if problem:
+        raise SiteError(422, "action_failed", f"version {version} of {name} cannot run on a local runner ({problem}): "
+                                              "lock a version that can", reason="plan_not_local")
+    try:
+        data, _ = action_plans.check_inputs(plan, inp, None, now=now())
+    except PlanError as e:
+        raise SiteError(422, "invalid_input", str(e)) from None
+    try:
+        sites_svc.strict_url(base_url)
+    except ValueError:
+        raise SiteError(422, "invalid_input", f"site {site_id!r} has an address a local runner cannot open "
+                                              f"({base_url})") from None
+    try:
+        urls = action_plans.static_goto_urls(plan, data, {"base_url": base_url})
+        n = action_plans.nav_upper_bound(plan, data, {"base_url": base_url})
+    except PlanError as e:
+        raise SiteError(422, "invalid_input", str(e)) from None
+    for url in urls:
+        try:
+            sites_svc.same_site_url(url, base_url)
+        except ValueError:
+            raise SiteError(422, "invalid_input", f"the input makes the plan open a page outside {base_url}") from None
+    n = n if isinstance(n, int) and not isinstance(n, bool) and n >= 1 else 1
+    return data, {"type": "plan", "options": {"timeout_s": _run_timeout(plan, runners.LOCAL_PLAN_TIMEOUT_S)},
+                  "base_url": base_url, "plan_level": max(3, action_plans.plan_level(plan)), "page_loads": n}
+
+
+def _run_as_email(run_as: str | None, caller_email: str | None) -> str:
+    email = (run_as or "").strip().lower() or (caller_email or "").strip().lower()
+    if not email:
+        raise SiteError(422, "invalid_input", "run_as is required for a local action: the sign-in email of the "
+                                              "person whose local runner runs it")
+    return email
+
+
+def _job_view(job_id: str | None) -> dict:
+    """What a local write's answer needs of its job: status, code, error, result, run_as."""
+    from scraper0.services import runners
+    if not job_id:
+        return {"status": None, "code": None, "error": None, "result": {}, "run_as": None}
+    with session_scope() as s:
+        runners._expire(s, job_id)              # a replay of a running write sees its deadlines enforced
+    with session_scope() as s:
+        j = s.get(Job, job_id)
+        if j is None:
+            return {"status": None, "code": None, "error": None, "result": {}, "run_as": None}
+        return {"status": j.status, "code": j.error_code, "error": j.error, "result": dict(j.result or {}),
+                "run_as": (j.input or {}).get("run_as")}
+
+
+def _local_write_answer(rec: dict, replayed: bool) -> tuple[int, dict]:
+    """A local write record (reconciled) and its job → the /v2 answer of P5.5 step 7 (called with no session
+    open). Every error body carries `capture` (the P5.9 summary, or null)."""
+    job = _job_view(rec["job_id"])
+    result = job["result"]
+    usage = result.get("usage") if isinstance(result.get("usage"), dict) else None
+    capture = result.get("capture") if isinstance(result.get("capture"), dict) else None
+    base = {"idempotency_key": rec["idem_key"], "job_id": rec["job_id"], "replayed": replayed}
+    if rec["status"] == "succeeded":
+        out = {"status": "succeeded", "output": rec["output"], **base, "run_as": job["run_as"]}
+        if usage is not None:
+            out["usage"] = usage
+        if isinstance(result.get("write"), dict):
+            out["write"] = result["write"]
+        return 200, out
+    if rec["status"] == "running":
+        return 202, {"status": "running", **base}
+    partial = result.get("partial") if isinstance(result.get("partial"), dict) else None
+    if rec["status"] == "outcome_unknown":
+        safety = _safety_view(result)
+        message = ((rec["error"] or job["error"] or "the write may have been submitted")
+                   + " — check the site; retry only with force: true or a new Idempotency-Key")
+        raise SiteError(409, "outcome_unknown", message, job_id=rec["job_id"], reason=job["code"] or "outcome_unknown",
+                        safety=safety, partial=partial, usage=usage, capture=capture, idempotency_key=rec["idem_key"])
+    # failed: the read mapping (503 runner / safety, 429 page budget, else 422 action_failed with reason)
+    status = job["status"] if job["status"] in ("failed", "cancelled") else "failed"
+    _local_answer("", "", 0, rec["job_id"] or "", job["run_as"] or "", status, job["code"],
+                  job["error"] or rec["error"], result, capture=capture)
+    raise AssertionError("unreachable")       # pragma: no cover
+
+
+def _safety_view(result: dict) -> dict | None:
+    """The job's safety block with its retry_after_s (the cool-down still in force), or None."""
+    safety = result.get("safety") if isinstance(result.get("safety"), dict) else None
+    if safety is None:
+        return None
+    safety = dict(safety)
+    until = _parse_iso(safety.get("cooldown_until"))
+    left = math.ceil((_aware(until) - now()).total_seconds()) if until is not None else 0
+    safety["retry_after_s"] = left if left > 0 else None
+    return safety
+
+
+def _write_local(tenant_id: str, site_id: str, name: str, body: dict, idem_key: str | None,
+                 caller_email: str | None) -> tuple[int, dict]:
+    """A write on a person's local runner (P5.5). Checked in this order before anything is queued: the body, the
+    version and the input (with the server's clock), then the replay of a stored record (no runner, no pacing, no
+    job), then run_as → a paired, online runner, then pacing, then in ONE transaction the daily write cap, the write
+    record and the job. Never retried, never queued for later: the job runs now or fails."""
+    from scraper0.services import pacing, runners
+    inp, timeout, run_as = _local_call_body(body, MAX_WRITE_TIMEOUT_S, DEFAULT_WRITE_TIMEOUT_S)
+    force = body.get("force", False)
+    if not isinstance(force, bool):
+        raise SiteError(422, "invalid_input", "force must be true or false")
+    if idem_key is not None:
+        idem_key = idem_key.strip()
+        if not idem_key or len(idem_key) > 200 or not sites_svc._encodable(idem_key):
+            raise SiteError(422, "invalid_input", "Idempotency-Key must be 1–200 characters")
+    with session_scope() as s:
+        a, v = sites_svc.get_locked(s, site_id, name)
+        if a.kind != "write":
+            raise SiteError(422, "invalid_input", f"{name} is a read action: POST …/{name}/read")
+        version = v.version
+        plan = (v.implementation_snapshot or {}).get("plan")
+        base_url = sites_svc.get_site(s, site_id).base_url
+    data, local = _write_plan(site_id, base_url, name, version, plan, inp)
+    key = idem_key or default_key(tenant_id, site_id, name, data)
+
+    # 3. replay first: a stored outcome answers with no runner, no pacing and no job
+    if not force:
+        replay = _stored_record(tenant_id, site_id, name, key)
+        if replay is not None:
+            return _local_write_answer(replay, replayed=True)
+
+    # 4. run_as → a paired, online runner (404 runner_not_found | 503 runner_offline)
+    account = runners.resolve_account(tenant_id, _run_as_email(run_as, caller_email))
+    # 5. pacing (429 cooldown | page_loads | daily | interval)
+    with session_scope() as s:
+        limits = pacing.effective(sites_svc.get_site(s, site_id))
+    n = local.pop("page_loads", 1)
+    budget = pacing.reserve(account["user_id"], site_id, limits, page_loads=n)
+    local["budget"] = budget
+    local["write"] = {"dry_run": False}
+
+    def refund():
+        with session_scope() as s:
+            pacing.settle(s, account["user_id"], site_id, budget, 0)
+
+    # 6. one transaction: the write cap, the record (created or reused), the job
+    job_id = None
+    replay = None
+    try:
+        with session_scope() as s:
+            pacing.check_write_cap(s, account["user_id"], site_id)        # first statement: it takes the lock
+            rec = s.scalar(select(WriteRecord).where(WriteRecord.tenant_id == tenant_id,
+                                                     WriteRecord.site_id == site_id, WriteRecord.action == name,
+                                                     WriteRecord.idem_key == key))
+            if rec is not None and not force:
+                _reconcile(s, rec)
+                if rec.status != "failed":       # a concurrent call with the same key got here first
+                    replay = _snap(rec)
+            if replay is None:
+                if rec is None:
+                    rec = WriteRecord(tenant_id=tenant_id, site_id=site_id, action=name, idem_key=key,
+                                      status="running", submit_started=False)
+                    s.add(rec)
+                    s.flush()
+                job = {"site_id": site_id, "site_action": name, "action": name, "version": version, "data": data,
+                       "run_as": account["email"], "write_record_id": rec.id, "idempotency_key": key, "local": local}
+                j = runners.add_local_job(s, tenant_id, account["user_id"], "site_write", job)   # never dispatched
+                rec.status, rec.job_id, rec.submit_started, rec.output, rec.error, rec.updated_at = \
+                    "running", j.id, False, None, None, now()
+                job_id = j.id
+    except IntegrityError:                     # the concurrent call inserted the record first: answer its record
+        replay = _stored_record(tenant_id, site_id, name, key)
+        if replay is None:
+            refund()
+            raise
+    except Exception:
+        refund()                               # nothing was queued: the reserved page loads go back
+        raise
+    if replay is not None:
+        refund()
+        return _local_write_answer(replay, replayed=True)
+    log.info("local_write_queued", job_id=job_id, tenant_id=tenant_id, page_loads=n)
+
+    # 7. wait: still running at timeout_s (0 included) → 202, the record stays running
+    runners.wait_local(job_id, timeout)
+    with session_scope() as s:
+        rec = s.scalar(select(WriteRecord).where(WriteRecord.tenant_id == tenant_id, WriteRecord.site_id == site_id,
+                                                 WriteRecord.action == name, WriteRecord.idem_key == key))
+        _reconcile(s, rec)
+        snap = _snap(rec)
+    return _local_write_answer(snap, replayed=False)
+
+
+def _stored_record(tenant_id: str, site_id: str, name: str, key: str) -> dict | None:
+    """The write record for this key, reconciled, unless there is none or it is `failed` (which may run again)."""
+    from scraper0.services import runners
+    with session_scope() as s:
+        rec = s.scalar(select(WriteRecord).where(WriteRecord.tenant_id == tenant_id, WriteRecord.site_id == site_id,
+                                                 WriteRecord.action == name, WriteRecord.idem_key == key))
+        job_id = rec.job_id if rec is not None else None
+    if rec is None:
+        return None
+    if job_id:
+        with session_scope() as s:
+            runners._expire(s, job_id)         # a write whose runner went away is finalised before the replay
+    with session_scope() as s:
+        rec = s.get(WriteRecord, rec.id)
+        _reconcile(s, rec)
+        return None if rec.status == "failed" else _snap(rec)
+
+
+# ------------------------------------------------------------------ dry run of a local write version (P5.7)
+
+DEFAULT_DRY_RUN_TIMEOUT_S = 25
+MAX_DRY_RUN_TIMEOUT_S = 300
+
+
+def dry_run(tenant_id: str, site_id: str, name: str, version: int, body: dict, caller_email: str | None,
+            caller_is_admin: bool) -> tuple[int, dict]:
+    """Run a version (draft or locked) of a local write action up to, never into, its commit step (A83): a tenant
+    admin on their own runner (another person's run_as is 403), or an API key of the tenant with run_as. No write
+    record, no replay, no write cap; pacing counts it like a read. → (200, the dry run) | (202, {"job_id"})."""
+    from scraper0.services import pacing, runners
+    if not caller_is_admin:
+        raise SiteError(403, "forbidden", "only a tenant admin can dry-run a write")
+    if not isinstance(body, dict):
+        raise SiteError(422, "invalid_input", "the body must be an object")
+    inp, timeout, run_as = _local_call_body(body, MAX_DRY_RUN_TIMEOUT_S, DEFAULT_DRY_RUN_TIMEOUT_S)
+    if caller_email:                           # a person in the dashboard: their own runner only
+        own = caller_email.strip().lower()
+        if run_as is not None and run_as.strip().lower() not in ("", own):
+            raise SiteError(403, "forbidden", "a dry run runs on your own runner")
+        email = own
+    else:                                      # an API key: it names the person
+        if not isinstance(run_as, str) or not run_as.strip():
+            raise SiteError(422, "invalid_input", "run_as is required: the sign-in email of the person whose local "
+                                                  "runner runs the dry run")
+        email = run_as.strip().lower()
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise SiteError(404, "not_found", f"action {name!r} has no version {version}")
+    with session_scope() as s:
+        a = sites_svc.get_action(s, site_id, name)
+        if a.kind != "write" or a.implementation != "plan" or (a.run_on or "cloud") != "local":
+            raise SiteError(422, "invalid_input", f"{name} is not a local write action: only those can be dry-run")
+        v = s.scalar(select(ActionVersion).where(ActionVersion.action_id == a.id, ActionVersion.version == version))
+        if v is None:
+            raise SiteError(404, "not_found", f"action {name!r} has no version {version}")
+        plan = (v.implementation_snapshot or {}).get("plan")
+        base_url = sites_svc.get_site(s, site_id).base_url
+    data, local = _write_plan(site_id, base_url, name, version, plan, inp)
+    account = runners.resolve_account(tenant_id, email)
+    with session_scope() as s:
+        limits = pacing.effective(sites_svc.get_site(s, site_id))
+    n = local.pop("page_loads", 1)
+    budget = pacing.reserve(account["user_id"], site_id, limits, page_loads=n)
+    local["budget"] = budget
+    local["write"] = {"dry_run": True}
+    job = {"site_id": site_id, "site_action": name, "action": name, "version": version, "data": data,
+           "run_as": account["email"], "local": local}
+    try:
+        job_id = runners.submit_local(tenant_id, account["user_id"], "site_write", job)
+    except Exception:
+        with session_scope() as s:
+            pacing.settle(s, account["user_id"], site_id, budget, 0)
+        raise
+    st = runners.wait_local(job_id, timeout)
+    if st is None:
+        return 202, {"job_id": job_id}
+    with session_scope() as s:
+        j = s.get(Job, job_id)
+        status, code, error = (j.status, j.error_code, j.error) if j is not None else ("failed", None, None)
+        result = dict(j.result or {}) if j is not None else {}
+    capture = result.get("capture") if isinstance(result.get("capture"), dict) else None
+    if status == "succeeded":
+        out = {"job_id": job_id, "version": version, "run_as": account["email"], "status": "succeeded",
+               "dry_run": result.get("data")}
+        out["usage"] = result.get("usage") if isinstance(result.get("usage"), dict) else None
+        if capture is not None:
+            out["capture"] = capture
+        return 200, out
+    return _local_answer(site_id, name, version, job_id, account["email"], status, code, error, result,
+                         capture=capture)

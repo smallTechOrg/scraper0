@@ -447,8 +447,134 @@ export interface ActionVersion {
   created_at: ISODate;
   locked_at: ISODate | null;
   locked_by: string | null;
-  preview: VersionPreview | null;
+  /** A read's item preview; a local write's last dry run (P5.7) as `{dry_run: …}`. */
+  preview: VersionPreview | WritePreview | null;
   implementation_snapshot: Record<string, unknown> | null;
+  /** A write plan: what it commits, types, attaches and verifies (P5.13). Absent for reads and older servers. */
+  write_summary?: WriteSummary | null;
+}
+
+/** The item preview of a read version, or null for a write version's dry-run preview. */
+export function itemPreview(p: ActionVersion["preview"]): VersionPreview | null {
+  return p && typeof p === "object" && Array.isArray((p as VersionPreview).items) ? (p as VersionPreview) : null;
+}
+
+/** The last dry run of a local write version (P5.7 `action_versions.preview.dry_run`), or null. */
+export function dryRunPreview(p: ActionVersion["preview"]): DryRunPreview | null {
+  const d = p && typeof p === "object" ? (p as WritePreview).dry_run : undefined;
+  return d && typeof d === "object" ? d : null;
+}
+
+// ---------------------------------------------------------------------------
+// Local writes: dry runs, write summaries and failure evidence (spec/local-runner.md P5.5 to P5.9, P5.13)
+// ---------------------------------------------------------------------------
+
+/**
+ * One part of a write plan's summary (`action_plans.write_summary`). The server's wording is a string
+ * (the step's `describe()`), or an object naming the step, its target and the input it uses.
+ */
+export type WriteSummaryPart =
+  | string
+  | {
+      step?: string;
+      describe?: string;
+      target?: string;
+      input?: string;
+      kind?: string;
+      [k: string]: unknown;
+    };
+
+/** `write_summary(plan)` = {commit, types, attach, verify, dry_run} (P5.3, P5.13). */
+export interface WriteSummary {
+  /** What it commits: the commit step's describe(), e.g. "clicks Schedule in the post composer". */
+  commit?: WriteSummaryPart | null;
+  /** What it types: each `type` step's target and which input. */
+  types?: WriteSummaryPart[];
+  /** What it attaches (an upload step's file). */
+  attach?: WriteSummaryPart[] | WriteSummaryPart | null;
+  /** How it verifies after the click (a verify step re-reading the list). */
+  verify?: WriteSummaryPart | WriteSummaryPart[] | null;
+  /** What a dry run shows and how it leaves the page. */
+  dry_run?: WriteSummaryPart | WriteSummaryPart[] | null;
+}
+
+/** P5.9: the summary of a job's evidence, in the job result and in every local error body. */
+export interface Capture {
+  event_id: string;
+  step: string | null;
+  code: string | null;
+  has_screenshot: boolean;
+  screenshot_bytes?: number;
+  dom_bytes?: number;
+  text_chars?: number;
+}
+
+/** GET /v1/jobs/{id}/evidence (P5.9). */
+export interface JobEvidence {
+  step: string | null;
+  code: string | null;
+  message: string | null;
+  url: string | null;
+  title: string | null;
+  page_text: string | null;
+  dom_excerpt: string | null;
+  dom_truncated: boolean;
+  screenshot: { mime: string; width: number; height: number; bytes: number; url: string } | null;
+  /** Why there is no screenshot, e.g. "too_large" (over 400 KB even at JPEG quality 35). */
+  screenshot_omitted?: string | null;
+  captured_at: ISODate;
+}
+
+/** A dry run's result (P5.7): the job's `result.data`. */
+export interface DryRun {
+  dry_run: true;
+  /** The commit step it stopped at, or null when the commit step was skipped by its `when`. */
+  stopped_at: string | null;
+  /** describe() of the commit step: what a real run would click. */
+  would_commit: string | null;
+  /** What `dry_run.show` read at the commit step (identity, text, scheduled line…). */
+  shown: Record<string, unknown>;
+  discarded: boolean;
+  output_so_far: Record<string, unknown>;
+}
+
+/** The version's last dry run, kept in `action_versions.preview.dry_run` (P5.7). */
+export interface DryRunPreview {
+  ok: boolean;
+  job_id: string;
+  at: ISODate;
+  by: string;
+  input: Record<string, unknown>;
+  stopped_at: string | null;
+  would_commit: string | null;
+  shown: Record<string, unknown> | null;
+  discarded: boolean;
+  error: { code: string; message: string; step: string | null } | null;
+  capture: Capture | null;
+}
+
+export interface WritePreview {
+  dry_run?: DryRunPreview;
+}
+
+export interface DryRunRequest {
+  input: Record<string, unknown>;
+  /** Dashboard: omitted (your own runner). An API key must name it. */
+  run_as?: string;
+  /** 0–300, default 25: a slower run answers 202 with the job id. */
+  timeout_s?: number;
+}
+
+export type DryRunResult =
+  | { job_id: string; version: number; run_as: string; status: "succeeded"; dry_run: DryRun; usage?: RunUsage }
+  | { job_id: string };
+
+/** The `write` block of a local write job's result (P5.6). */
+export interface WriteJobState {
+  status: "running" | "succeeded" | "outcome_unknown" | "failed" | (string & {});
+  submit_started: boolean;
+  committed: boolean | null;
+  verified: boolean | null;
 }
 
 export interface ActionContract {
@@ -643,11 +769,21 @@ export interface WriteRequest {
   auth?: Record<string, unknown>;
   force?: boolean;
   timeout_s?: number;
+  /** A local write: the person whose runner writes (P5.5). */
+  run_as?: string;
 }
 
 export type WriteResult =
-  | { status: "succeeded"; output: unknown; idempotency_key: string; job_id: string; replayed: boolean }
-  | { status: "running"; idempotency_key: string; job_id: string };
+  | {
+      status: "succeeded";
+      output: unknown;
+      idempotency_key: string;
+      job_id: string;
+      replayed: boolean;
+      run_as?: string;
+      usage?: RunUsage;
+    }
+  | { status: "running"; idempotency_key: string; job_id: string; replayed?: boolean };
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -684,6 +820,8 @@ export interface ApiErrorExtra {
   safety?: RunSafety;
   partial?: { output?: unknown } | null;
   usage?: RunUsage;
+  /** A local write or dry run that failed: the evidence summary (P5.9), or null when none was captured. */
+  capture?: Capture | null;
 }
 
 export function errorMessage(err: unknown): string {
@@ -713,8 +851,12 @@ const V2_MESSAGES: Record<string, (serverMessage: string, details: Record<string
   action_exists: () => "This site already has an action with that name. Use the existing one or pick another name.",
   invalid_input: (m) => `Some of the input is invalid${m ? `: ${m}` : "."}`,
   action_failed: (m) => `The action failed on the site${m ? `: ${m}` : "."}`,
+  // A local write (P5.6) or a cloud write: a click may have happened. For a LinkedIn page post, look at its
+  // scheduled posts first.
   outcome_unknown: (m) =>
-    `The outcome is unknown: it may have been submitted. Check before retrying${m ? ` (${m})` : ""}.`,
+    `The outcome is unknown: it may have been submitted or scheduled. Check the site (for a LinkedIn page, its scheduled posts) before trying again${
+      m ? ` (${m})` : ""
+    }.`,
   forbidden: () => "Only tenant admins can do that.",
   // Local runner failures (spec/local-runner.md "Failure reasons").
   runner_not_found: () => "That person has no paired local runner in this workspace. Add one on the Local runners page.",
@@ -734,6 +876,9 @@ const V2_MESSAGES: Record<string, (serverMessage: string, details: Record<string
     }
     // The server's message names the numbers ("… allows 2000 page loads per person a day: 1999 are used …").
     if (d.limit === "page_loads") return `${m || "Today's page loads on this site are used up."} Try again tomorrow (India time).`;
+    // P5.8: the daily write cap (10 a day per person on LinkedIn).
+    // The server's message names the cap ("linkedin-com allows 10 writes per person a day: try again after …").
+    if (d.limit === "writes") return m || `This person has used today's writes on this site: ${wait} (after midnight India time).`;
     return d.limit === "daily"
       ? `This runner has reached today's limit of reads on this site: ${wait}.`
       : `This runner is paced on this site so the account is not overused: ${wait}.`;
@@ -827,6 +972,17 @@ export const RUNNER_REASONS: Record<string, string> = {
   unsupported_job: "The runner's agent is too old for this kind of job. Update it.",
   invalid_result: "The runner sent a result the server could not accept.",
   cancelled: "The job was cancelled.",
+  // Phase 5: LinkedIn company-page writes and lookups.
+  not_page_admin:
+    "This LinkedIn account does not administer that page with the right to create posts, or LinkedIn has no such page. Nothing was done.",
+  identity_mismatch:
+    "The post composer did not show the company page as the author, so nothing was typed or posted.",
+  commit_unconfirmed: "The server did not confirm the commit step, so nothing was clicked. It is safe to try again.",
+  verify_failed:
+    "The runner clicked, but could not find the result afterwards. It may have been scheduled: check the page's scheduled posts before trying again.",
+  outcome_unknown:
+    "It may have been scheduled: check the page's scheduled posts before trying again.",
+  dry_run: "A dry run stops at the commit step and never clicks it.",
 };
 
 /** Rethrow an ApiError with a friendly v2 message; the code and status are kept. */
@@ -859,6 +1015,7 @@ async function toApiError(res: Response): Promise<ApiError> {
         else if (k === "safety" && v && typeof v === "object") extra.safety = v as RunSafety;
         else if (k === "partial" && (v === null || typeof v === "object")) extra.partial = v as ApiErrorExtra["partial"];
         else if (k === "usage" && v && typeof v === "object") extra.usage = v as RunUsage;
+        else if (k === "capture" && (v === null || typeof v === "object")) extra.capture = v as Capture | null;
       }
       // The safety block's cool-down and wait, flattened so messages and hints can use them.
       const sf = extra.safety;
@@ -1044,6 +1201,14 @@ export const api = {
    * `tenant` query parameter (the API should accept it on this endpoint).
    */
   jobEventsUrl: (id: string) => withQuery(`/v1/jobs/${enc(id)}/events`, { tenant: tenantHeader() }),
+  /** A local write's or dry run's failure evidence (P5.9); 404 not_found once it is older than 14 days. */
+  jobEvidence: (id: string, signal?: AbortSignal) => data<JobEvidence>(`/v1/jobs/${enc(id)}/evidence`, { signal }),
+  /**
+   * The evidence screenshot for an <img src>. An image request cannot send X-Tenant, so the selected tenant
+   * travels as a `tenant` query parameter (accepted on GETs, as for the event stream).
+   */
+  jobEvidenceScreenshotUrl: (id: string, path?: string) =>
+    withQuery(path && path.startsWith("/v1/") ? path : `/v1/jobs/${enc(id)}/evidence/screenshot`, { tenant: tenantHeader() }),
 
   // Sources
   sources: () => data<Source[]>("/v1/sources"),
@@ -1146,9 +1311,15 @@ export const sitesApi = {
     v2<ReadResult>(`${actionPath(siteId, name)}/read`, { method: "POST", body }),
   lookup: (siteId: string, name: string, body: LookupRequest) =>
     v2<LookupResult>(`${actionPath(siteId, name)}/read`, { method: "POST", body }),
-  /** Not used by the dashboard (writes are code-only and run by callers); here for completeness. */
+  /** Not used by the dashboard (writes run from callers; the dashboard dry-runs them); here for completeness. */
   write: (siteId: string, name: string, body: WriteRequest, idempotencyKey?: string) =>
     v2<WriteResult>(`${actionPath(siteId, name)}/write`, { method: "POST", body, headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined }),
+  /**
+   * P5.7: run a version of a local write up to its commit step on your own runner, never clicking it.
+   * 200 → the dry run; 202 → `{job_id}` (follow GET /v1/jobs/{id}). Tenant admins only.
+   */
+  dryRun: (siteId: string, name: string, version: number, body: DryRunRequest) =>
+    v2<DryRunResult>(`${actionPath(siteId, name)}/versions/${enc(String(version))}/dry-run`, { method: "POST", body }),
 };
 
 /** Local runners of this workspace (spec/local-runner.md "Dashboard API"). */

@@ -130,9 +130,18 @@ def test_the_seeded_linkedin_drafts_are_local_on_a_local_site(app, tenants):  # 
                    "search_people": ("plan", "local", "draft", "person"),
                    "search_posts": ("plan", "local", "draft", "post"),
                    "recent_activity": ("plan", "local", "draft", "post"),
-                   "company_page_text": ("plan", "local", "draft", "company_page")}
-    # every seeded LinkedIn plan is shipped JSON, passes local_problem and is level 2 (P3.1, P3.4)
+                   "company_page_text": ("plan", "local", "draft", "company_page"),
+                   # Phase 5 (P5.1): a company page's scheduled posts
+                   "list_admin_pages": ("plan", "local", "draft", "admin_page"),
+                   "list_scheduled_posts": ("plan", "local", "draft", "scheduled_post"),
+                   "schedule_post": ("plan", "local", "draft", "scheduled_post"),
+                   "delete_scheduled_post": ("plan", "local", "draft", "scheduled_post")}
+    kinds = {a["name"]: a["kind"] for a in d["actions"]}
+    assert {n for n, k in kinds.items() if k == "write"} == {"schedule_post", "delete_scheduled_post"}
+    # every seeded LinkedIn plan is shipped JSON; the lookups pass local_problem (level 2, or 3 for the Phase 5
+    # ones), the writes pass local_write_problem at level 3 (P3.1, P3.4, P5.1, P5.4)
     from scraper0.core import action_plans
+    phase5 = {"list_admin_pages", "list_scheduled_posts", "schedule_post", "delete_scheduled_post"}
     with session_scope() as s:
         for name in got:
             a = s.scalar(select(SiteAction).where(SiteAction.site_id == SITE, SiteAction.name == name))
@@ -140,7 +149,12 @@ def test_the_seeded_linkedin_drafts_are_local_on_a_local_site(app, tenants):  # 
                          .order_by(ActionVersion.version.desc()).limit(1))
             plan = v.implementation_snapshot["plan"]
             assert plan == action_plans.validate(site_plans.load(SITE, name)), name
-            assert action_plans.local_problem(plan) is None and action_plans.plan_level(plan) == 2, name
+            if a.mode == "write":
+                assert action_plans.local_write_problem(plan) is None, name
+                assert action_plans.plan_level(plan) == 3, name
+            else:
+                assert action_plans.local_problem(plan) is None, name
+                assert action_plans.plan_level(plan) == (3 if name in phase5 else 2), name
     listed = {x["site_id"]: x for x in acme.get("/v2/sites").json()["data"]}
     assert listed[SITE]["run_on"] == "local"
     assert all("run_on" in a for x in listed.values() for a in x["actions"])         # every entry, cloud ones too
@@ -228,10 +242,17 @@ def test_patch_action_run_on_table(app, tenants, everest):  # noqa: F811
     r = patch_action(acme, ex, "captcha_read", {"run_on": "local"})
     assert r.status_code == 422 and "captcha" in err(r)["message"]
 
-    # a write plan: cloud only (Phase 3)
+    # a write plan (P5.4): local only when its locked version passes local_write_problem; SmartOne BLR's report_issue
+    # (a captcha, no safety or pace) does not
+    assert lock(acme, "smartoneblr-com", "report_issue").status_code == 200
     r = patch_action(acme, "smartoneblr-com", "report_issue", {"run_on": "local"})
-    assert r.status_code == 422 and "write" in err(r)["message"]
+    assert r.status_code == 422 and "cannot run on a local runner" in err(r)["message"]
     assert patch_action(acme, "smartoneblr-com", "report_issue", {"run_on": "cloud"}).status_code == 200
+    # LinkedIn's schedule_post: local, locked, and it cannot move to the cloud (it types, it is level 3)
+    assert lock(acme, SITE, "schedule_post").status_code == 200
+    r = patch_action(acme, SITE, "schedule_post", {"run_on": "cloud"})
+    assert r.status_code == 422 and "cannot run on the cloud" in err(r)["message"]
+    assert patch_action(acme, SITE, "schedule_post", {"run_on": "local"}).status_code == 200
 
     # learned list and code actions: cloud only
     assert create(acme, ex, "events").status_code == 201

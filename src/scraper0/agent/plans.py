@@ -11,6 +11,11 @@ through `html()`, the rest as `value()`); a plan with a `collect` step may retur
 dropping `raw_card.outer_html`, then `raw_card.inner_text`, of the largest cards first; the output a stopped run had
 gathered goes back as `partial` (`to_partial_wire`), redacted and trimmed the same way. `usage` (four counters)
 travels beside the result.
+
+Phase 5 (P5.10): a `site_write` job carries a locked local **write** plan. `check_plan_job` holds it to
+`local_write_problem` (instead of `local_problem`) and checks its input again with `grace_s=900` (a scheduled time
+that slipped under the 45 minutes the runner allows stops as `plan_failed` before anything is typed); `write_of`
+reads the job's `write` block (`{"dry_run": bool}`).
 """
 from __future__ import annotations
 
@@ -39,6 +44,7 @@ class PlanRun:
     stats: dict = field(default_factory=dict)
     usage: dict = field(default_factory=dict)     # P3.6: page_loads, scrolls, expands, menus
     collect: bool = False                         # the plan has a collect step: the 6 MB output limit and trimming
+    capture: dict | None = None                   # P5.9: a dry run's evidence (redacted on this machine)
 
 
 def has_collect(plan) -> bool:
@@ -73,11 +79,33 @@ def _invalid(why: str) -> RenderError:
     return RenderError("invalid_plan", printable(why)[:400])
 
 
+WRITE_GRACE_S = 900               # P5.2: the runner's lower bound of a datetime_window is 15 minutes lower
+
+
+def is_write_job(job) -> bool:
+    """Whether a RunnerJob is a local write (P5.10): a plan job of kind `site_write`."""
+    return isinstance(job, dict) and job.get("kind") == "site_write" and job.get("type") == "plan"
+
+
+def write_of(job: dict) -> dict:
+    """A write job's `write` block → {"dry_run": bool}. Raises RenderError("invalid_plan") when it is missing or
+    malformed (a job this agent cannot tell to be a dry run or a real write is never run)."""
+    w = job.get("write")
+    if not isinstance(w, dict) or not isinstance(w.get("dry_run"), bool):
+        raise _invalid("the write job has no write block saying whether it is a dry run")
+    return {"dry_run": w["dry_run"]}
+
+
 def check_plan_job(job: dict) -> tuple[dict, dict, str]:
     """→ (plan, input, base_url) of a plan RunnerJob, each checked on this machine. Raises
     RenderError("invalid_plan") with the reason: no plan (the version vanished between queue and claim), a plan that
     does not validate or cannot run locally (an AI or captcha step, auth fields, an upload), a base URL that is not
-    one plain http(s) origin, or input the plan refuses."""
+    one plain http(s) origin, or input the plan refuses.
+
+    A `site_write` job (P5.10): its plan must pass `local_write_problem` (a lookup plan, or a write plan that fails
+    P5.4, is `invalid_plan`), its `write` block must say whether it is a dry run, and its input is checked with
+    `grace_s=900`; input the write refuses (a `scheduled_at` that slipped under 45 minutes ahead) is `plan_failed`
+    with step `input`: nothing was opened or typed."""
     plan = job.get("plan")
     if plan is None:
         raise _invalid("the job has no plan: its version was removed after the job was queued")
@@ -89,7 +117,12 @@ def check_plan_job(job: dict) -> tuple[dict, dict, str]:
         raise _invalid(f"the job's plan is not valid: {e}") from None
     except Exception as e:  # noqa: BLE001 — a malformed plan must never crash the loop
         raise _invalid(f"the job's plan is not valid: {type(e).__name__}") from None
-    problem = action_plans.local_problem(plan)
+    write = is_write_job(job)
+    if write:
+        write_of(job)
+        problem = action_plans.local_write_problem(plan)
+    else:
+        problem = action_plans.local_problem(plan)
     if problem:
         raise _invalid(f"this plan cannot run on a local runner: {problem}")
 
@@ -108,8 +141,14 @@ def check_plan_job(job: dict) -> tuple[dict, dict, str]:
     if not isinstance(raw_input, dict):
         raise _invalid("the job's input is not an object")
     try:
-        checked, _auth = action_plans.check_inputs(plan, raw_input, None)
+        if write:
+            checked, _auth = action_plans.check_inputs(plan, raw_input, None, grace_s=WRITE_GRACE_S)
+        else:
+            checked, _auth = action_plans.check_inputs(plan, raw_input, None)
     except PlanError as e:
+        if write:
+            raise RenderError("plan_failed", printable(f"the job's input was refused: {e}")[:400],
+                              step="input") from None
         raise _invalid(f"the job's input was refused: {e}") from None
     return plan, checked, base_url
 

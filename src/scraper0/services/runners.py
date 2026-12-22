@@ -10,6 +10,8 @@ while it waits. Tokens and pairing codes are stored as SHA-256 only and never lo
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import math
 import re
@@ -26,7 +28,8 @@ from sqlalchemy.orm import aliased
 from scraper0.config import get_settings
 from scraper0.core.crypto import sha256, token
 from scraper0.core.redact import GENERIC
-from scraper0.db.models import ActionVersion, Job, JobEvent, Membership, Runner, Site, SiteAction, Tenant, User, now
+from scraper0.db.models import (ActionVersion, Job, JobEvent, Membership, Runner, Site, SiteAction, Tenant, User,
+                                WriteRecord, now)
 from scraper0.db.session import session_scope
 from scraper0.jobs import runner as job_runner
 from scraper0.services.sites import SiteError, _encodable
@@ -55,7 +58,7 @@ DEADLINE_MARGIN_S = 45           # RunnerJob.deadline_s = the job's own timeout_
 MAX_RENDER_REQUESTS = 60
 LOCAL_PLAN_TIMEOUT_S = 90        # a local plan job without its own run_timeout_s (A54): deadline_s 135
 MIN_RUN_TIMEOUT_S, MAX_RUN_TIMEOUT_S = 30, 900    # a plan's run_timeout_s (P3.4, P3.7)
-PLAN_LEVEL = 2                   # the highest plan level this server knows (P3.4)
+PLAN_LEVEL = 3                   # the highest plan level this server knows (P3.4, P5.3)
 USAGE_KEYS = ("page_loads", "scrolls", "expands", "menus")
 MAX_PLAN_CALLS = 20
 PLAN_RESULT_KEYS = {"output", "session", "final_url", "calls", "stats"}
@@ -68,6 +71,16 @@ MAX_ERROR_MESSAGE = 500
 MAX_ERROR_CODE = 64
 MAX_EVIDENCE_BYTES = 256 * 1024
 MAX_EMAIL_CHARS = 320
+# failure evidence of local writes and dry runs (P5.9)
+MAX_CAPTURE_BYTES = 1024 * 1024      # a capture over this, JSON-encoded, is dropped (the failure still lands)
+MAX_SCREENSHOT_BYTES = 400 * 1024
+MAX_DOM_BYTES = 64 * 1024
+MAX_PAGE_TEXT = 2000
+MAX_CAPTURE_URL = 2048
+MAX_CAPTURE_TITLE = 200
+JPEG_MAGIC = b"\xff\xd8\xff"
+EVIDENCE_EVENT = "evidence"
+MAX_PREVIEW_TEXT = 500
 
 MESSAGES = {
     "runner_offline": "the local runner is offline: start it with `scraper0 agent run`",
@@ -431,10 +444,18 @@ def submit_local(tenant_id: str, user_id: str, kind: str, input: dict) -> str:
     if kind not in job_runner.KINDS:
         raise job_runner.JobInputError(f"kind must be one of {sorted(job_runner.KINDS)}")
     with session_scope() as s:
-        j = job_runner.add_job(s, tenant_id, kind, dict(input or {}))
-        j.runner_user_id = user_id
-        j.claim_deadline_at = now() + timedelta(seconds=get_settings().runner_claim_timeout_s)
-        return j.id
+        return add_local_job(s, tenant_id, user_id, kind, input).id
+
+
+def add_local_job(s, tenant_id: str, user_id: str, kind: str, input: dict) -> Job:
+    """submit_local inside the caller's session (a local write commits its job with its write record, P5.5)."""
+    if kind not in job_runner.KINDS:
+        raise job_runner.JobInputError(f"kind must be one of {sorted(job_runner.KINDS)}")
+    j = job_runner.add_job(s, tenant_id, kind, dict(input or {}))
+    j.runner_user_id = user_id
+    j.claim_deadline_at = now() + timedelta(seconds=get_settings().runner_claim_timeout_s)
+    s.flush()
+    return j
 
 
 def wait_local(job_id: str, timeout_s: float) -> str | None:
@@ -460,17 +481,33 @@ def wait_local(job_id: str, timeout_s: float) -> str | None:
 # ------------------------------------------------------------------ deadlines
 
 def _finish(s, job_id: str, from_status: str, status: str, error_code: str | None, error: str | None,
-            result: dict | None = None, *extra_where) -> bool:
-    """One conditional UPDATE to a final state, plus the `done` event when it won → whether it did."""
+            result: dict | None = None, *extra_where, committed: bool | None = None) -> bool:
+    """One conditional UPDATE to a final state, plus the `done` event when it won → whether it did. A local write's
+    result gains its `write` block (in place, when a result dict is given), and its write record or (a dry run) its
+    version's preview is finalised in the same session, only when this UPDATE won (P5.6, P5.7)."""
     progress = dict(s.scalar(select(Job.progress).where(Job.id == job_id)) or {})
     progress["message"] = {"succeeded": "done", "failed": "failed", "cancelled": "cancelled"}[status]
     values = {"status": status, "error": error, "error_code": error_code, "finished_at": now(), "progress": progress}
+    j = s.get(Job, job_id)
+    write_job = _is_local_write(j)
+    if write_job:
+        result = result if result is not None else {}
+        rec = _write_record(s, j)
+        if rec is not None:
+            started = bool(rec.submit_started)
+            rs = record_status(status, committed, started)
+            result["write"] = {"status": rs, "submit_started": started,
+                               "committed": committed if isinstance(committed, bool) else
+                               (started if status == "succeeded" else rs == "outcome_unknown"),
+                               "verified": status == "succeeded"}
     if result is not None:
         values["result"] = result
     won = s.execute(update(Job).where(Job.id == job_id, Job.status == from_status, *extra_where)
                     .values(**values).execution_options(synchronize_session=False)).rowcount
     if won:
         s.add(JobEvent(job_id=job_id, type="done", data={"status": status, "error": error, "error_code": error_code}))
+        if write_job:
+            _finalize_write(s, j, status, error_code, error, result or {}, committed)
     return bool(won)
 
 
@@ -548,7 +585,92 @@ def _runner_job(s, j: Job) -> dict:
         budget = _pacing().budget_of(local.get("budget"))
         if budget is not None:
             job["budget"] = {"page_loads": budget["page_loads"]}
+        if j.kind == "site_write":                 # P5.10: a local write or a dry run
+            job["write"] = {"dry_run": _is_dry_run(j)}
     return job
+
+
+def _is_dry_run(j: Job) -> bool:
+    write = _local_of(j).get("write")
+    return isinstance(write, dict) and write.get("dry_run") is True
+
+
+def _is_local_write(j: Job | None) -> bool:
+    """A local plan job of kind site_write (a write or a dry run)."""
+    return (j is not None and j.kind == "site_write" and j.runner_user_id is not None
+            and _local_of(j).get("type") == "plan")
+
+
+def _write_record(s, j: Job) -> WriteRecord | None:
+    """The write record of a local write job (never of a dry run)."""
+    if not _is_local_write(j) or _is_dry_run(j):
+        return None
+    rid = (j.input or {}).get("write_record_id")
+    if isinstance(rid, bool) or not isinstance(rid, int):
+        return None
+    return s.get(WriteRecord, rid)
+
+
+def record_status(status: str, committed: bool | None, submit_started: bool) -> str:
+    """A local write job's end → its write record's status (P5.6): the runner's word is trusted for committed false
+    (it clicks only after the server's confirmation); without a word, the handshake decides."""
+    if status == "succeeded":
+        return "succeeded"
+    if committed is True:
+        return "outcome_unknown"
+    if committed is False:
+        return "failed"
+    return "outcome_unknown" if submit_started else "failed"
+
+
+def _cut_strings(value, n: int):
+    if isinstance(value, str):
+        return value[:n]
+    if isinstance(value, dict):
+        return {k: _cut_strings(v, n) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_cut_strings(v, n) for v in value]
+    return value
+
+
+def _finalize_write(s, j: Job, status: str, error_code: str | None, error: str | None, result: dict,
+                    committed: bool | None) -> None:
+    """After a local site_write job's final UPDATE won (same session): its write record takes the outcome of P5.6's
+    table, or (a dry run) the version's preview takes the dry run (P5.7)."""
+    if _is_dry_run(j):
+        inp = j.input or {}
+        a = s.scalar(select(SiteAction).where(SiteAction.site_id == inp.get("site_id"),
+                                              SiteAction.name == inp.get("action")))
+        v = s.scalar(select(ActionVersion).where(ActionVersion.action_id == a.id,
+                                                 ActionVersion.version == inp.get("version"))) \
+            if a is not None and isinstance(inp.get("version"), int) else None
+        if v is None:
+            return
+        data = result.get("data") if status == "succeeded" and isinstance(result.get("data"), dict) else {}
+        err = result.get("error") if isinstance(result.get("error"), dict) else None
+        dry = {"ok": status == "succeeded", "job_id": j.id, "at": now().isoformat(), "by": inp.get("run_as"),
+               "input": _cut_strings(inp.get("data") if isinstance(inp.get("data"), dict) else {}, MAX_PREVIEW_TEXT),
+               "stopped_at": data.get("stopped_at"), "would_commit": data.get("would_commit"),
+               "shown": data.get("shown") if isinstance(data.get("shown"), dict) else {},
+               "discarded": data.get("discarded") if isinstance(data.get("discarded"), bool) else False,
+               "error": None if status == "succeeded" else {
+                   "code": (err or {}).get("code") or error_code, "message": (err or {}).get("message") or error,
+                   "step": (err or {}).get("step")},
+               "capture": result.get("capture")}
+        v.preview = {**(v.preview if isinstance(v.preview, dict) else {}), "dry_run": dry}
+        return
+    rec = _write_record(s, j)
+    if rec is None:
+        return
+    new = (result.get("write") or {}).get("status") or record_status(status, committed, bool(rec.submit_started))
+    values: dict = {"status": new, "updated_at": now()}
+    if new == "succeeded":
+        values.update(output=result.get("data"), error=None)
+    else:
+        values["error"] = error or error_code or "the write failed"
+    s.execute(update(WriteRecord).where(WriteRecord.id == rec.id, WriteRecord.job_id == j.id,
+                                        WriteRecord.status == "running").values(**values)
+              .execution_options(synchronize_session=False))
 
 
 def _local_of(j: Job) -> dict:
@@ -742,9 +864,16 @@ def _runner_block(s, runner_id: str, duration_ms: int) -> dict:
     return {"runner_id": runner_id, "agent_version": version or "", "duration_ms": duration_ms}
 
 
-def report_progress(runner_id: str, job_id: str, message: str | None, data: dict | None) -> bool:
-    """Heartbeat (always), and with a message or data a `progress` job event and jobs.progress → the job's cancel
-    flag. SiteError 404 not_found | 409 job_not_running | 422 invalid_input (text that cannot be stored)."""
+def report_progress(runner_id: str, job_id: str, message: str | None, data: dict | None
+                    ) -> tuple[bool, bool | None]:
+    """Heartbeat (always), and with a message or data a `progress` job event and jobs.progress → (the job's cancel
+    flag, `commit`). `commit` is None unless the call sent `submit_started` (the commit handshake, P5.6): then it is
+    True only for a local write that is not a dry run, whose cancel flag is not set, and whose write record (this
+    job's, still running) now has submit_started set, in the same transaction as the progress event. A set cancel
+    flag answers (True, False) and changes nothing. SiteError 404 not_found | 409 job_not_running | 422
+    invalid_input (text that cannot be stored)."""
+    asked = isinstance(data, dict) and "submit_started" in data
+    wants_commit = asked and data.get("submit_started") is True
     check_text(message=message)
     for k, v in (data if isinstance(data, dict) else {}).items():
         check_text(data=k)
@@ -757,6 +886,14 @@ def report_progress(runner_id: str, job_id: str, message: str | None, data: dict
         data = GENERIC.value(data)
     with session_scope() as s:
         j = _own_running(s, runner_id, job_id)
+        commit: bool | None = False if asked else None
+        rec = _write_record(s, j) if wants_commit else None
+        if rec is not None:
+            if j.cancel_requested:                 # cancelled before the point of no return: nothing is clicked
+                return True, False
+            commit = bool(s.execute(update(WriteRecord).where(
+                WriteRecord.id == rec.id, WriteRecord.job_id == job_id, WriteRecord.status == "running")
+                .values(submit_started=True, updated_at=now()).execution_options(synchronize_session=False)).rowcount)
         values: dict = {"heartbeat_at": now()}
         scalars = {k: v for k, v in (data if isinstance(data, dict) else {}).items()
                    if isinstance(k, str) and isinstance(v, (int, float, str, bool))}
@@ -773,7 +910,9 @@ def report_progress(runner_id: str, job_id: str, message: str | None, data: dict
             raise _ended()
         if "progress" in values:
             s.add(JobEvent(job_id=job_id, type="progress", data=values["progress"]))
-        return bool(j.cancel_requested)
+        if commit:
+            log.info("runner_commit_confirmed", job_id=job_id, runner_id=runner_id)
+        return bool(j.cancel_requested), commit
 
 
 def _stat_scalar(v):
@@ -895,10 +1034,12 @@ def _page_loads(usage: dict | None):
     return (usage or {}).get("page_loads")
 
 
-def complete(runner_id: str, job_id: str, result: dict, duration_ms: int, usage=None) -> str:
+def complete(runner_id: str, job_id: str, result: dict, duration_ms: int, usage=None, capture=None) -> str:
     """Finish a job with its result → "succeeded". The result is checked against the job's input.local.type; a
     wrong shape fails the job as invalid_result and raises SiteError(422, "invalid_result"). `usage` (P3.8) is
-    stored beside the result and settles the job's page loads. SiteError 404 not_found | 409 job_not_running."""
+    stored beside the result and settles the job's page loads. A dry run's output must say `dry_run: true`, and its
+    `capture` (P5.9) is stored as the job's evidence; a local write's record or a dry run's preview is finalised
+    in the same session (P5.6, P5.7). SiteError 404 not_found | 409 job_not_running."""
     duration_ms = _ms(duration_ms)
     usage = usage_of(usage)
     result = scrub(result)       # a page can hold a lone surrogate: it is stored as U+FFFD, never a 500
@@ -907,6 +1048,10 @@ def complete(runner_id: str, job_id: str, result: dict, duration_ms: int, usage=
         local = (j.input or {}).get("local")
         job_type = local.get("type") if isinstance(local, dict) else None
         problem = _result_problem(job_type, result)
+        dry = _is_local_write(j) and _is_dry_run(j)
+        if not problem and dry and (result.get("output") or {}).get("dry_run") is not True:
+            problem = "a dry run's output must have dry_run: true"
+        summary = _store_evidence(s, job_id, capture) if dry else None
         block = _runner_block(s, runner_id, duration_ms)
         ended = Job.runner_id == runner_id
         stored = _without_none({"data": result, "usage": usage, "runner": block}, "usage")
@@ -921,11 +1066,14 @@ def complete(runner_id: str, job_id: str, result: dict, duration_ms: int, usage=
                       "runner": block}
             if usage is not None:
                 stored["usage"] = usage
+        if summary is not None:
+            stored["capture"] = summary
         if problem:
             text = f"the local runner sent a result of the wrong shape: {problem}"
             failure = {"code": "invalid_result", "message": text, "step": None, "evidence": None}
             won = _finish(s, job_id, "running", "failed", "invalid_result", text,
-                          _without_none({"error": failure, "usage": usage, "runner": block}, "usage"), ended)
+                          _without_none({"error": failure, "usage": usage, "runner": block, "capture": summary},
+                                        "usage", "capture"), ended)
             status, error_code, size = "failed", "invalid_result", 0
         else:
             won = _finish(s, job_id, "running", "succeeded", None, None, stored, ended)
@@ -973,18 +1121,24 @@ def _clean_error(error) -> dict:
     return {"code": code, "message": message or code, "step": step, "evidence": evidence}
 
 
-def fail(runner_id: str, job_id: str, error: dict, duration_ms: int, usage=None, partial=None) -> str:
+def fail(runner_id: str, job_id: str, error: dict, duration_ms: int, usage=None, partial=None,
+         committed: bool | None = None, capture=None) -> str:
     """Finish a job with the runner's failure → "failed", or "cancelled" when the code is `cancelled` and the
     job's cancel flag is set. Stores {"error", "partial", "usage", "safety", "runner"}; settles the job's page loads
     from `usage`; a safety stop (pacing.SAFETY_KIND, the kind derived here from the code, never sent by the runner)
     pauses that person's reads of the site and its end is appended to the message; a code of the error streak
-    counts toward it. SiteError 404 not_found | 409 job_not_running."""
+    counts toward it. A local write (P5.6): `committed` (the runner's word on the commit click; anything but a
+    boolean is no word) decides its write record with the stored handshake, and `capture` (P5.9) is stored as the
+    job's evidence; a dry run's preview records the failure. SiteError 404 not_found | 409 job_not_running."""
     pacing = _pacing()
     duration_ms = _ms(duration_ms)
     err = _clean_error(error)
     usage, partial = usage_of(usage), partial_of(partial)
+    committed = committed if isinstance(committed, bool) else None
     with session_scope() as s:
         j = _own_running(s, runner_id, job_id)
+        write_job = _is_local_write(j)
+        summary = _store_evidence(s, job_id, capture) if write_job else None
         status = "cancelled" if err["code"] == "cancelled" and j.cancel_requested else "failed"
         text = "cancelled by user" if status == "cancelled" else err["message"]
         site_id = (j.input or {}).get("site_id")
@@ -995,8 +1149,10 @@ def fail(runner_id: str, job_id: str, error: dict, duration_ms: int, usage=None,
             safety = {"kind": kind, "url": GENERIC.url(url) if isinstance(url, str) else None, "cooldown_until": None}
         # partial, usage and safety are present only when there is one (a Phase 2 report stores what it did)
         result = _without_none({"error": err, "partial": partial, "usage": usage, "safety": safety,
-                                "runner": _runner_block(s, runner_id, duration_ms)}, "partial", "usage", "safety")
-        if not _finish(s, job_id, "running", status, err["code"], text, result, Job.runner_id == runner_id):
+                                "runner": _runner_block(s, runner_id, duration_ms), "capture": summary},
+                               "partial", "usage", "safety", "capture")
+        if not _finish(s, job_id, "running", status, err["code"], text, result, Job.runner_id == runner_id,
+                       committed=committed if write_job else None):
             raise _ended()
         _settle_job(s, j, usage)
         cooldown = None
@@ -1009,6 +1165,101 @@ def fail(runner_id: str, job_id: str, error: dict, duration_ms: int, usage=None,
                       .execution_options(synchronize_session=False))
         if err["code"] in ("runner_needs_login", "runner_session_missing"):
             _set_job_session(s, runner_id, site_id, "logged_out")
+    extra = {"committed": committed} if write_job else {}
     log.info("runner_job_done", job_id=job_id, runner_id=runner_id, status=status, error_code=err["code"],
-             duration_ms=duration_ms, result_bytes=0, page_loads=_page_loads(usage))
+             duration_ms=duration_ms, result_bytes=0, page_loads=_page_loads(usage), **extra)
     return status
+
+
+# ------------------------------------------------------------------ failure evidence (P5.9)
+
+def _capture_text(value, cap: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return (GENERIC.text(value) or "")[:cap]
+
+
+def _cut_html(html: str, cap: int) -> tuple[str, bool]:
+    """HTML cut to at most `cap` UTF-8 bytes at a tag boundary (after the last complete `>`) → (html, cut)."""
+    raw = html.encode()
+    if len(raw) <= cap:
+        return html, False
+    head = raw[:cap].decode("utf-8", "ignore")
+    end = head.rfind(">")
+    return (head[:end + 1] if end >= 0 else ""), True
+
+
+def _clean_screenshot(value) -> tuple[dict | None, str | None]:
+    """→ (the stored screenshot {"mime", "data_b64", "width", "height", "bytes"}, why it was left out)."""
+    if value is None:
+        return None, None
+    if not isinstance(value, dict) or value.get("mime") != "image/jpeg" or not isinstance(value.get("data_b64"), str):
+        return None, "invalid"
+    try:
+        raw = base64.b64decode(value["data_b64"], validate=True)
+    except (binascii.Error, ValueError):
+        return None, "invalid"
+    if not raw.startswith(JPEG_MAGIC):
+        return None, "not_jpeg"
+    if len(raw) > MAX_SCREENSHOT_BYTES:
+        return None, "too_large"
+    dims = {}
+    for k in ("width", "height"):
+        v = value.get(k)
+        dims[k] = v if isinstance(v, int) and not isinstance(v, bool) and 0 < v <= 20000 else None
+    return {"mime": "image/jpeg", "data_b64": base64.b64encode(raw).decode(), **dims, "bytes": len(raw)}, None
+
+
+def _clean_capture(capture) -> dict | None:
+    """A capture the runner sent → what is stored (types and caps checked again, the server's redaction pass:
+    GENERIC.html on the DOM excerpt, GENERIC.text on the texts; a screenshot must be a JPEG), or None when there is
+    none or it is over MAX_CAPTURE_BYTES JSON-encoded (dropped; the failure still lands)."""
+    if not isinstance(capture, dict):
+        return None
+    try:
+        size = len(json.dumps(capture, ensure_ascii=False, default=str).encode())
+    except (TypeError, ValueError):
+        return None
+    if size > MAX_CAPTURE_BYTES:
+        log.info("capture_dropped", reason="too_large", bytes=size)
+        return None
+    capture = scrub(capture)
+    step = capture.get("step")
+    code = re.sub(r"[^a-z0-9_]", "", str(capture.get("code") or "").lower())[:MAX_ERROR_CODE] or None
+    url = capture.get("url")
+    dom = capture.get("dom_excerpt")
+    dom, cut = _cut_html(GENERIC.html(dom) or "", MAX_DOM_BYTES) if isinstance(dom, str) else (None, False)
+    shot, omitted = _clean_screenshot(capture.get("screenshot"))
+    sent_omitted = capture.get("screenshot_omitted")
+    if omitted is None and isinstance(sent_omitted, str) and shot is None:
+        omitted = re.sub(r"[^a-z0-9_]", "", sent_omitted.lower())[:32] or None
+    return {"step": step[:64] if isinstance(step, str) and step else None, "code": code,
+            "message": _capture_text(capture.get("message"), MAX_ERROR_MESSAGE),
+            "url": (GENERIC.url(url) or "")[:MAX_CAPTURE_URL] if isinstance(url, str) else None,
+            "title": _capture_text(capture.get("title"), MAX_CAPTURE_TITLE),
+            "page_text": _capture_text(capture.get("page_text"), MAX_PAGE_TEXT),
+            "dom_excerpt": dom, "dom_truncated": bool(cut or capture.get("dom_truncated") is True),
+            "screenshot": shot, "screenshot_omitted": omitted}
+
+
+def _store_evidence(s, job_id: str, capture) -> dict | None:
+    """Store a cleaned capture as the job's one `evidence` event → the summary kept in jobs.result.capture, or None."""
+    data = _clean_capture(capture)
+    if data is None:
+        return None
+    data["captured_at"] = now().isoformat()
+    ev = JobEvent(job_id=job_id, type=EVIDENCE_EVENT, data=data)
+    s.add(ev)
+    s.flush()
+    shot = data.get("screenshot")
+    return {"event_id": ev.id, "step": data["step"], "code": data["code"], "has_screenshot": shot is not None,
+            "screenshot_bytes": shot["bytes"] if shot else 0,
+            "dom_bytes": len((data.get("dom_excerpt") or "").encode()),
+            "text_chars": len(data.get("page_text") or "")}
+
+
+def evidence_of(s, job_id: str) -> dict | None:
+    """The newest evidence event of a job (its data), or None."""
+    ev = s.scalar(select(JobEvent).where(JobEvent.job_id == job_id, JobEvent.type == EVIDENCE_EVENT)
+                  .order_by(JobEvent.id.desc()).limit(1))
+    return dict(ev.data or {}) if ev is not None else None
