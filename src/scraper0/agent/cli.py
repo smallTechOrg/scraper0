@@ -279,8 +279,10 @@ def _profile_in_use(message: str) -> bool:
 def cmd_login(args) -> int:
     """`agent login <site_id>` (P2.4): sign the runner's Chrome profile in to a site by hand. Only the site id and
     "ok" are ever sent; nothing of the window is."""
+    import subprocess
+
     from scraper0.agent.browser import (LocalBrowser, RenderError, check_job_url, guard_allows, parse_allow_host,
-                                        printable, profile_pids)
+                                        plain_chrome_command, printable, profile_pids)
     from scraper0.core.urls import same_site_url
     site_id = (args.site_id or "").strip()
     cfg, code = _load(args.home)
@@ -333,35 +335,62 @@ def cmd_login(args) -> int:
         if profile_pids(store.profile_dir(args.home)):          # `agent run` (or a browser) has the profile open
             _err(IN_USE)
             return EXIT_NO_BROWSER
-        browser = LocalBrowser(store.profile_dir(args.home), browser=args.browser, headless=args.headless,
-                               allow_hosts=allow_hosts)
-        try:
+        minutes = max(1, round(float(args.timeout) / 60))
+        waited = []
+
+        def waiting():
+            waited.append(True)
+            print(f"Sign in to {site_id} in the Chrome window that opened (waiting up to {minutes} min)…",
+                  flush=True)
+
+        def signed_in(timeout_s: float, on_wait):
+            """→ True/False, or an exit code when the browser could not be used."""
+            browser = LocalBrowser(store.profile_dir(args.home), browser=args.browser, headless=args.headless,
+                                   allow_hosts=allow_hosts)
             try:
-                browser.start()
-            except RenderError as e:
-                if _profile_in_use(e.message):
-                    _err(IN_USE)
-                else:
+                try:
+                    browser.start()
+                except RenderError as e:
+                    _err(IN_USE if _profile_in_use(e.message) else f"browser unavailable: {e.message}")
+                    return EXIT_NO_BROWSER
+                try:
+                    return browser.sign_in(descriptor, timeout_s=timeout_s, poll_s=2.0, on_wait=on_wait)
+                except RenderError as e:
+                    if e.code == "url_blocked":
+                        _err(refused)
+                        return EXIT_NOT_PAIRED
                     _err(f"browser unavailable: {e.message}")
-                return EXIT_NO_BROWSER
-            minutes = max(1, round(float(args.timeout) / 60))
+                    return EXIT_NO_BROWSER
+            finally:
+                browser.close()
 
-            waited = []
-
-            def waiting():
+        # Google refuses sign-in inside an automated browser ("This browser or app may not be secure"), so the
+        # person signs in in a plain Chrome on the same profile; the automated one only checks before and after.
+        plain = None if (args.headless or args.browser == "chromium") else plain_chrome_command(
+            store.profile_dir(args.home))
+        if plain is None:
+            ok = signed_in(float(args.timeout), waiting)
+        else:
+            ok = signed_in(0, None)
+            if ok is False:
                 waited.append(True)
-                print(f"Sign in to {site_id} in the Chrome window that opened (waiting up to {minutes} min)…",
-                      flush=True)
-            try:
-                ok = browser.sign_in(descriptor, timeout_s=float(args.timeout), poll_s=2.0, on_wait=waiting)
-            except RenderError as e:
-                if e.code == "url_blocked":
-                    _err(refused)
-                    return EXIT_NOT_PAIRED
-                _err(f"browser unavailable: {e.message}")
-                return EXIT_NO_BROWSER
-        finally:
-            browser.close()
+                quit_hint = "quit Chrome with Cmd+Q" if sys.platform == "darwin" else "close that window"
+                print(f"Sign in to {site_id} in the Chrome window that opened (Google sign-in works there), then "
+                      f"{quit_hint} (waiting up to {minutes} min)…", flush=True)
+                proc = subprocess.Popen([*plain, sign_in_url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL)
+                try:
+                    proc.wait(timeout=float(args.timeout))
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                ok = signed_in(0, None)
+        if ok is not True and ok is not False:
+            return ok
         if not ok:
             _err(f"not signed in to {site_id}: the time ran out or the window was closed. Nothing was reported.")
             return EXIT_NOT_SIGNED_IN

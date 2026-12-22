@@ -218,3 +218,8 @@ slices, gate and human test: `spec/roadmap.md` "Phase 2".
 - Also: removed members' runners are revoked; `runner_busy` only when a job is running; `scraper0.core` is lazy and
   the URL/SSRF helpers live in `core/urls.py`, so the agent no longer loads the crawler, `curl_cffi` or `bs4` at
   import; the WebSocket guard is kept (watch for LinkedIn security checks at the human gate).
+
+## 2026-12-23 — Phase 2 human gate (root session)
+- **Google sign-in blocked in the runner's Chrome.** Symptom: "Couldn't sign you in — This browser or app may not be secure" on "Continue with Google". Cause: Playwright-driven Chrome. Fix: `agent login` signs in through a plain Chrome on the same profile with Playwright's keychain switches. Lesson: any flow where a person signs in by hand must not run under automation; the build's fake LinkedIn could never show this.
+- **Selectors written from knowledge failed on the real site** (no `h1`, generated classes). Fixed at the gate by inspecting the real pages and anchoring on `data-testid` / `componentkey` / structure. Lesson: for a third-party site, budget a live selector pass at the gate; the synthetic fixture proves the engine, not the selectors.
+- A plan file's fixed waits are capped at 2 s by a test; a 2.5 s settle had to come down to 2 s.

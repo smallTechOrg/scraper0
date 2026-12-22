@@ -23,8 +23,11 @@ OUTPUTS = {
     "search_people": ["keywords", "results"],
 }
 INPUT = {"read_profile": "profile", "read_company": "company", "search_people": "keywords"}
-SIGNED_IN_ANCHORS = ["img.global-nav__me-photo", "button.global-nav__primary-link-me-menu-trigger", "#global-nav",
+# today's LinkedIn (generated class names) first, the older global-nav markup after as fallbacks
+SIGNED_IN_ANCHORS = ['[data-testid="primary-nav"]', 'header a[href*="/notifications/"]', 'header a[href*="/mynetwork"]',
+                     "img.global-nav__me-photo", "button.global-nav__primary-link-me-menu-trigger", "#global-nav",
                      "header.global-nav"]
+TOPCARD = "[componentkey$='Topcard']"
 SIGNED_OUT_URLS = ["/authwall", "/login", "/uas/login", "/checkpoint/", "/signup"]
 
 
@@ -126,21 +129,27 @@ def test_steps_and_anchors():
     profile, company, search = (load(n) for n in PLANS)
     assert [s["id"] for s in profile["steps"]] == ["open", "session", "found", "top", "scroll", "about", "experience",
                                                    "experience_group"]
-    assert [s["id"] for s in company["steps"]] == ["open", "session", "found", "top"]
+    assert [s["id"] for s in company["steps"]] == ["open", "session", "found", "top", "header"]
     assert [s["id"] for s in search["steps"]] == ["open", "session", "loaded", "people"]
 
     assert step(profile, "found")["message"] == "LinkedIn shows no profile at that address"
     assert step(company, "found")["message"] == "LinkedIn shows no company at that address"
+    # LinkedIn's page has no h1 any more: the name is the top card's h2 (profile) or main's h2 (company)
+    assert step(profile, "found")["all"][0]["visible"][:2] == [{"css": f"{TOPCARD} h2"}, {"css": "main h1"}]
+    assert step(company, "found")["all"][0]["visible"][:2] == [{"css": "main h2"}, {"css": "main h1"}]
     for plan in (profile, company):
-        shown = step(plan, "found")["all"][0]["visible"]
-        assert shown[0] == {"css": "main h1"}
-        assert step(plan, "top")["target"] == {"css": "main"}
-        assert step(plan, "top")["fields"]["name"]["css"] == "h1" and step(plan, "top")["fields"]["name"]["required"]
+        assert step(plan, "top")["target"] == {"css": "main"} and step(plan, "top")["fields"]["name"]["required"]
+    assert step(profile, "top")["fields"]["name"]["css"] == [f"{TOPCARD} h2", "h1"]
+    assert step(company, "top")["fields"]["name"]["css"] == ["h1", "h2"]
     top = step(profile, "top")["fields"]
-    assert top["headline"]["css"][0] == "div.text-body-medium.break-words"
-    assert top["location"]["css"][0] == "span.text-body-small.inline.t-black--light.break-words"
-    assert step(profile, "about")["target"] == {"css": "section:has(#about)"} and step(profile, "about")["optional"]
-    assert step(profile, "experience")["target"] == {"css": "section:has(#experience)"}
+    assert top["headline"]["css"][:2] == [f"{TOPCARD} div:has(h2) + p", "div.text-body-medium.break-words"]
+    assert top["location"]["css"][:2] == [f"{TOPCARD} div:has(h2) ~ div > p:first-child",
+                                          "span.text-body-small.inline.t-black--light.break-words"]
+    assert top["current_company"]["css"] == [f"{TOPCARD} div:has(h2) + p + p"]
+    assert step(profile, "about")["target"] == [{"css": "[componentkey$='About']"}, {"css": "section:has(#about)"}]
+    assert step(profile, "about")["optional"]
+    assert step(profile, "experience")["target"] == [{"css": "[componentkey$='Experience']"},
+                                                     {"css": "section:has(#experience)"}]
     assert step(profile, "experience")["optional"]
     # several roles at one company: only a first Experience item with a nested list of bold role lines is a group;
     # its bold first line is the company, the nested list's first bold line the current title, and the group's
@@ -150,8 +159,14 @@ def test_steps_and_anchors():
     assert group["optional"] and group["timeout_ms"] <= 1000
     assert group["fields"]["current_title"]["css"][0] == "li li div.t-bold span[aria-hidden='true']"
     assert group["fields"]["current_company"]["css"][0] == "div.t-bold span[aria-hidden='true']"
-    for key in ("current_title", "current_company"):
-        assert profile["output"][key] == {"first_of": [f"vars.experience_group.{key}", f"vars.experience.{key}"]}
+    assert profile["output"]["current_title"] == {
+        "first_of": ["vars.experience_group.current_title", "vars.experience.current_title"]}
+    assert profile["output"]["current_company"] == {"first_of": [
+        "vars.experience_group.current_company", "vars.experience.current_company", "vars.top.current_company"]}
+    header = step(company, "header")
+    assert header["optional"] and header["target"] == {"css": "main"}
+    for key in ("industry", "headquarters", "company_size"):
+        assert company["output"][key] == {"first_of": [f"vars.header.{key}", f"vars.top.{key}"]}
 
     labels = step(company, "top")["fields"]
     for key, label in (("overview", "Overview"), ("website", "Website"), ("industry", "Industry"),
@@ -163,7 +178,8 @@ def test_steps_and_anchors():
     assert goto["encode"] is True
     assert goto["url"] == "{site.base_url}/search/results/people/?keywords={input.keywords}&origin=GLOBAL_SEARCH_HEADER"
     people = step(search, "people")
-    assert people["max"] == 10 and people["each"][0] == "li.reusable-search__result-container"
+    assert people["max"] == 10
+    assert people["each"][:2] == ["[role='list'] > div:has(figure)", "li.reusable-search__result-container"]
     assert people["fields"]["profile_url"]["url"] is True and people["fields"]["profile_url"]["attr"] == "href"
     assert people["fields"]["name"]["required"] is True
     assert search["output"]["results"]["type"] == "list"

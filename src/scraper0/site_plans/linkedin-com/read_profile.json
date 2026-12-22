@@ -36,6 +36,15 @@
       "logged_in": {
         "visible": [
           {
+            "css": "[data-testid=\"primary-nav\"]"
+          },
+          {
+            "css": "header a[href*=\"/notifications/\"]"
+          },
+          {
+            "css": "header a[href*=\"/mynetwork\"]"
+          },
+          {
             "css": "img.global-nav__me-photo"
           },
           {
@@ -87,6 +96,9 @@
       "all": [
         {
           "visible": [
+            {
+              "css": "[componentkey$='Topcard'] h2"
+            },
             {
               "css": "main h1"
             },
@@ -141,12 +153,16 @@
       },
       "fields": {
         "name": {
-          "css": "h1",
+          "css": [
+            "[componentkey$='Topcard'] h2",
+            "h1"
+          ],
           "required": true,
           "message": "LinkedIn shows no profile at that address"
         },
         "headline": {
           "css": [
+            "[componentkey$='Topcard'] div:has(h2) + p",
             "div.text-body-medium.break-words",
             "main section div.text-body-medium",
             "section div.text-body-medium"
@@ -154,6 +170,7 @@
         },
         "location": {
           "css": [
+            "[componentkey$='Topcard'] div:has(h2) ~ div > p:first-child",
             "span.text-body-small.inline.t-black--light.break-words",
             "main section span.text-body-small",
             "section span.text-body-small"
@@ -164,6 +181,11 @@
         },
         "connections": {
           "regex": "(\\d+\\+?)\\s+connections"
+        },
+        "current_company": {
+          "css": [
+            "[componentkey$='Topcard'] div:has(h2) + p + p"
+          ]
         }
       }
     },
@@ -179,14 +201,20 @@
     {
       "id": "about",
       "type": "extract",
-      "target": {
-        "css": "section:has(#about)"
-      },
+      "target": [
+        {
+          "css": "[componentkey$='About']"
+        },
+        {
+          "css": "section:has(#about)"
+        }
+      ],
       "optional": true,
       "timeout_ms": 3000,
       "fields": {
         "about": {
           "css": [
+            "[data-testid='expandable-text-box']",
             "div.inline-show-more-text span[aria-hidden='true']",
             "div.display-flex.ph5.pv3 span[aria-hidden='true']"
           ]
@@ -196,9 +224,14 @@
     {
       "id": "experience",
       "type": "extract",
-      "target": {
-        "css": "section:has(#experience)"
-      },
+      "target": [
+        {
+          "css": "[componentkey$='Experience']"
+        },
+        {
+          "css": "section:has(#experience)"
+        }
+      ],
       "optional": true,
       "timeout_ms": 3000,
       "fields": {
@@ -276,7 +309,8 @@
     "current_company": {
       "first_of": [
         "vars.experience_group.current_company",
-        "vars.experience.current_company"
+        "vars.experience.current_company",
+        "vars.top.current_company"
       ]
     }
   }

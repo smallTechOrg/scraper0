@@ -50,7 +50,7 @@ def expected_company(base: str) -> dict:
 
 def expected_people(base: str) -> list[dict]:
     return [{"name": p["name"], "profile_url": f"{base}/in/{p['handle']}", "headline": p["headline"],
-             "location": p["location"]} for p in PEOPLE]
+             "location": p["location"], "current": None} for p in PEOPLE]
 
 
 def leaks(li: FakeLinkedIn, blob) -> list[str]:

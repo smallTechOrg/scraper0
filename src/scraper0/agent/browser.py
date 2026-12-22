@@ -323,6 +323,33 @@ def clear_stale_profile_lock(profile_dir) -> bool:
     return True
 
 
+_CHROME_BINARIES = {
+    "darwin": ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+               str(Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome")],
+    "linux": ["/opt/google/chrome/chrome", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"],
+    "win32": [os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+              os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+              os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe")],
+}
+
+
+def plain_chrome_command(profile_dir) -> list[str] | None:
+    """The command that opens installed Google Chrome on the runner's profile with NO automation attached, or None
+    when Chrome is not installed. Used by `agent login` only: Google (and so "Continue with Google" on LinkedIn)
+    refuses to sign in inside a browser driven by automation ("This browser or app may not be secure").
+
+    The keychain/password-store switches match the ones Playwright passes, so cookies written here are encrypted
+    with the same key the runner's own (automated) Chrome reads them with; without them the runner would find the
+    profile signed out."""
+    import sys
+    key = "linux" if sys.platform.startswith("linux") else sys.platform
+    binary = next((b for b in _CHROME_BINARIES.get(key, []) if b and os.path.isfile(b)), None)
+    if binary is None:
+        return None
+    return [binary, f"--user-data-dir={Path(profile_dir)}", "--no-first-run", "--no-default-browser-check",
+            "--use-mock-keychain", "--password-store=basic", "--new-window"]
+
+
 class _Worker:
     """One worker thread and the browser it owns. A worker that was killed is abandoned: it never opens a browser
     again, and a new worker takes the next job."""

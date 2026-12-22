@@ -297,6 +297,7 @@ def fake_login_browser(monkeypatch, signed_in=True, later=False, error=None, sig
         def close(self):
             made["closed"] = True
     monkeypatch.setattr(browser_mod, "LocalBrowser", LoginBrowser)
+    monkeypatch.setattr(browser_mod, "plain_chrome_command", lambda profile: None)
     return made
 
 
@@ -328,6 +329,99 @@ def test_login_waits_for_the_person_then_reports_ok(cli, monkeypatch):
     assert out.strip().splitlines()[-1] == "signed in: this runner will read fixture-test as you"
     assert "already signed in" not in out
     assert made["waited"] and cli.server.sessions == {"fixture-test": {"state": "ok"}}
+
+
+def fake_plain_chrome(monkeypatch, tmp_path, signs_in=True, checks=None):
+    """The plain (unautomated) Chrome path of `agent login`: the automated browser only checks, before and after
+    a plain Chrome process the person signs in with."""
+    calls, state = {"checks": [], "popen": []}, {"signed_in": False}
+
+    class CheckBrowser:
+        channel = "chrome"
+
+        def __init__(self, profile, browser="auto", headless=False, allow_hosts=(), allow=None):
+            pass
+
+        def start(self):
+            pass
+
+        def sign_in(self, descriptor, timeout_s=600, poll_s=2.0, on_wait=None):
+            calls["checks"].append(timeout_s)
+            assert on_wait is None
+            return state["signed_in"]
+
+        def close(self):
+            pass
+
+    import subprocess
+    real_popen = subprocess.Popen
+
+    class Proc:
+        def __new__(cls, cmd, **kw):
+            if cmd[0] != "/fake/chrome":                 # `ps` and anything else: the real thing
+                return real_popen(cmd, **kw)
+            return super().__new__(cls)
+
+        def __init__(self, cmd, **kw):
+            calls["popen"].append(cmd)
+            state["signed_in"] = signs_in            # the person signed in, then quit Chrome
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(browser_mod, "LocalBrowser", CheckBrowser)
+    monkeypatch.setattr(browser_mod, "plain_chrome_command",
+                        lambda profile: ["/fake/chrome", f"--user-data-dir={profile}", "--use-mock-keychain"])
+    monkeypatch.setattr(subprocess, "Popen", Proc)
+    return calls
+
+
+def test_login_opens_a_plain_chrome_so_google_sign_in_works(cli, monkeypatch, tmp_path):
+    calls = fake_plain_chrome(monkeypatch, tmp_path)
+    paired_login(cli)
+    code, out, err = cli("login", "fixture-test")
+    assert code == 0, err
+    assert "Google sign-in works there" in out
+    assert out.strip().splitlines()[-1] == "signed in: this runner will read fixture-test as you"
+    assert calls["checks"] == [0, 0]                                  # checked before and after, never waited on
+    (cmd,) = calls["popen"]
+    assert cmd[0] == "/fake/chrome" and cmd[-1] == SIGN_IN["sign_in_url"]
+    assert not any("automation" in a or "remote-debugging" in a for a in cmd)
+    assert cli.server.sessions == {"fixture-test": {"state": "ok"}}
+
+
+def test_login_with_plain_chrome_not_signed_in_exits_4(cli, monkeypatch, tmp_path):
+    calls = fake_plain_chrome(monkeypatch, tmp_path, signs_in=False)
+    paired_login(cli)
+    code, _, err = cli("login", "fixture-test")
+    assert code == 4 and "not signed in" in err
+    assert len(calls["popen"]) == 1 and cli.server.sessions == {}
+
+
+def test_login_already_signed_in_opens_no_plain_chrome(cli, monkeypatch, tmp_path):
+    calls = fake_plain_chrome(monkeypatch, tmp_path)
+    paired_login(cli)
+    import subprocess
+    monkeypatch.setattr(browser_mod, "LocalBrowser", type("B", (), {
+        "channel": "chrome", "__init__": lambda self, *a, **k: None, "start": lambda self: None,
+        "sign_in": lambda self, d, timeout_s=0, poll_s=2.0, on_wait=None: True, "close": lambda self: None}))
+    code, out, _ = cli("login", "fixture-test")
+    assert code == 0 and "already signed in" in out and calls["popen"] == []
+    assert subprocess.Popen is not None
+
+
+def test_plain_chrome_command_matches_the_runner_keychain(tmp_path, monkeypatch):
+    import sys
+    fake = tmp_path / "chrome"
+    fake.write_text("")
+    key = "linux" if sys.platform.startswith("linux") else sys.platform
+    monkeypatch.setitem(browser_mod._CHROME_BINARIES, key, [str(fake)])
+    cmd = browser_mod.plain_chrome_command(tmp_path / "profile")
+    assert cmd[0] == str(fake) and f"--user-data-dir={tmp_path / 'profile'}" in cmd
+    assert "--use-mock-keychain" in cmd and "--password-store=basic" in cmd
+    assert not any("automation" in a for a in cmd)
+    monkeypatch.setitem(browser_mod._CHROME_BINARIES, key, [str(tmp_path / "missing")])
+    assert browser_mod.plain_chrome_command(tmp_path / "profile") is None
 
 
 def test_login_timeout_exits_4_and_reports_nothing(cli, monkeypatch):

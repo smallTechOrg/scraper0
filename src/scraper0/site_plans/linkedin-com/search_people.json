@@ -37,6 +37,15 @@
       "logged_in": {
         "visible": [
           {
+            "css": "[data-testid=\"primary-nav\"]"
+          },
+          {
+            "css": "header a[href*=\"/notifications/\"]"
+          },
+          {
+            "css": "header a[href*=\"/mynetwork\"]"
+          },
+          {
             "css": "img.global-nav__me-photo"
           },
           {
@@ -89,6 +98,9 @@
       "timeout_ms": 20000,
       "target": [
         {
+          "css": "[role='list'] figure"
+        },
+        {
           "css": "ul.reusable-search__entity-result-list"
         },
         {
@@ -98,7 +110,8 @@
           "text": "No results found"
         }
       ],
-      "message": "LinkedIn did not show a search result list"
+      "message": "LinkedIn did not show a search result list",
+      "settle_ms": 2000
     },
     {
       "id": "people",
@@ -109,12 +122,14 @@
       "into": "people",
       "max": 10,
       "each": [
+        "[role='list'] > div:has(figure)",
         "li.reusable-search__result-container",
         "div.search-results-container ul[role='list'] > li:has(a[href*='/in/'])"
       ],
       "fields": {
         "name": {
           "css": [
+            "figure + div > p:first-child",
             "span.entity-result__title-text a span[aria-hidden='true']",
             "a[href*='/in/'] span[aria-hidden='true']"
           ],
@@ -130,15 +145,20 @@
         },
         "headline": {
           "css": [
+            "figure + div > div:nth-of-type(1) > p",
             "div.entity-result__primary-subtitle",
             "div.t-14.t-black.t-normal"
           ]
         },
         "location": {
           "css": [
+            "figure + div > div:nth-of-type(2) > p",
             "div.entity-result__secondary-subtitle",
             "div.t-14.t-normal:not(.t-black)"
           ]
+        },
+        "current": {
+          "regex": "(?:Current|Past):\\s*([\\s\\S]+?)(?:\\n(?:View|Connect|Follow|Message)\\b|$)"
         }
       }
     }

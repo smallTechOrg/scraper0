@@ -36,6 +36,15 @@
       "logged_in": {
         "visible": [
           {
+            "css": "[data-testid=\"primary-nav\"]"
+          },
+          {
+            "css": "header a[href*=\"/notifications/\"]"
+          },
+          {
+            "css": "header a[href*=\"/mynetwork\"]"
+          },
+          {
             "css": "img.global-nav__me-photo"
           },
           {
@@ -87,6 +96,9 @@
       "all": [
         {
           "visible": [
+            {
+              "css": "main h2"
+            },
             {
               "css": "main h1"
             },
@@ -149,7 +161,10 @@
       },
       "fields": {
         "name": {
-          "css": "h1",
+          "css": [
+            "h1",
+            "h2"
+          ],
           "required": true,
           "message": "LinkedIn shows no company at that address"
         },
@@ -185,6 +200,32 @@
           "regex": "Specialties\\s*\\n\\s*(.+)"
         }
       }
+    },
+    {
+      "id": "header",
+      "type": "extract",
+      "target": {
+        "css": "main"
+      },
+      "optional": true,
+      "timeout_ms": 3000,
+      "fields": {
+        "industry": {
+          "css": [
+            "div:has(> h2) + div > p:nth-of-type(1)"
+          ]
+        },
+        "headquarters": {
+          "css": [
+            "div:has(> h2) + div > p:nth-of-type(3)"
+          ]
+        },
+        "company_size": {
+          "css": [
+            "div:has(> h2) + div > p:-soup-contains('employees')"
+          ]
+        }
+      }
     }
   ],
   "output": {
@@ -209,13 +250,22 @@
       "from": "vars.top.website"
     },
     "industry": {
-      "from": "vars.top.industry"
+      "first_of": [
+        "vars.header.industry",
+        "vars.top.industry"
+      ]
     },
     "company_size": {
-      "from": "vars.top.company_size"
+      "first_of": [
+        "vars.header.company_size",
+        "vars.top.company_size"
+      ]
     },
     "headquarters": {
-      "from": "vars.top.headquarters"
+      "first_of": [
+        "vars.header.headquarters",
+        "vars.top.headquarters"
+      ]
     },
     "founded": {
       "from": "vars.top.founded"
