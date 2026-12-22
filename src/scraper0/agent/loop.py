@@ -336,8 +336,12 @@ def _run_job(client: AgentClient, job: dict, t0: float, heartbeat_s: float, red,
                 message = NEEDS_LOGIN.format(site_id=site_id)
                 say(message, red)
             elif error.code == "runner_session_missing":
-                say(f"{message} {SESSION_MISSING.format(site_id=site_id)}" if message else
-                    SESSION_MISSING.format(site_id=site_id), red)
+                # the safety guard's own message already says what to run (core/safety.py): print it once
+                if message and "scraper0 agent login" in message:
+                    say(message, red)
+                else:
+                    say(f"{message} {SESSION_MISSING.format(site_id=site_id)}" if message else
+                        SESSION_MISSING.format(site_id=site_id), red)
             elif error.code in STOP_HINT_CODES:
                 say(message, red)
             return _fail(client, job, t0, error.code, message, step=step, evidence=error.evidence, red=red,

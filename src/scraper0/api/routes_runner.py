@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import json
+import threading
 
+import anyio
 from fastapi import APIRouter, Body, Depends, Request, Response
 from sqlalchemy import select
 from starlette.concurrency import run_in_threadpool
@@ -134,16 +136,45 @@ def unpair(request: Request):
     return Response(status_code=204)
 
 
+async def _watch_disconnect(request: Request, gone: threading.Event) -> None:
+    """Wait for the ASGI disconnect of the caller → `gone` set. A plain wait, not `request.is_disconnected()`: that
+    one's immediate cancel never sees the disconnect through the app's `@app.middleware("http")`."""
+    try:
+        while not gone.is_set():
+            if (await request.receive()).get("type") == "http.disconnect":
+                gone.set()
+    except Exception:       # noqa: BLE001 — a receive that cannot be read any more: leave `gone` as it is
+        return
+
+
 @router.post("/runner/claim")
-def claim(request: Request, body: dict | None = Body(None)):
+async def claim(request: Request, body: dict | None = Body(None)):
+    """Async so that a waiting claim can notice its caller went away (an agent stopped with Ctrl-C): it then gives
+    up without taking a job, and a job it took for a caller already gone goes back to the queue (services/runners
+    .claim). The DB work runs in the thread pool, as it would for a sync route."""
     body = body or {}
     wait_s = body.get("wait_s", 0)
     if isinstance(wait_s, bool) or not isinstance(wait_s, (int, float)) or not 0 <= wait_s <= runners.MAX_CLAIM_WAIT_S:
         raise APIError(422, "invalid_input", f"wait_s must be a number from 0 to {runners.MAX_CLAIM_WAIT_S}")
-    runner_id = _runner_id(request, body, seen=False)     # claim marks it seen on every check while it waits
+    # claim marks it seen on every check while it waits
+    runner_id = await run_in_threadpool(_runner_id, request, body, False)
     # plan_level (P3.8): missing (an agent from before Phase 3) or not an integer ≥ 1 counts as 1
     level = runners.plan_level_of(body.get("plan_level"))
-    return {"data": {"job": _call(runners.claim, runner_id, wait_s, level)}}
+    gone, out = threading.Event(), {}
+
+    async def run_claim():
+        try:
+            out["job"] = await run_in_threadpool(_call, runners.claim, runner_id, wait_s, level, gone.is_set)
+        except Exception as e:      # noqa: BLE001 — re-raised below, outside the task group (no ExceptionGroup)
+            out["error"] = e
+        tg.cancel_scope.cancel()    # the claim is done: stop watching for the disconnect
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_watch_disconnect, request, gone)
+        tg.start_soon(run_claim)
+    if "error" in out:
+        raise out["error"]
+    return {"data": {"job": out["job"]}}
 
 
 @router.post("/runner/jobs/{job_id}/progress")

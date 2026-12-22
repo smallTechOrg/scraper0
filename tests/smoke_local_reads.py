@@ -45,7 +45,6 @@ PAGE_LOADS = 12
 PACE_SCALE = "0.02"
 PLANS = (("read_profile", "profile"), ("read_company", "company"), ("search_people", "person"),
          ("search_posts", "post"), ("recent_activity", "post"), ("company_page_text", "company_page"))
-LONG_POLL_S = 25                 # agent.loop.LONG_POLL_S: how long one claim of `agent run --long-poll` waits
 OVERALL_BUDGET_S = 600           # a hard stop for the whole run (a healthy run takes about two minutes)
 
 SETUP = """
@@ -161,10 +160,8 @@ class ReadsSmoke(PlanSmoke):
                 signal_group(agent, 9)
                 agent.wait(timeout=5)
         self.children = [(n, p) for n, p in self.children if p is not agent]
-        # The stopped agent's long-poll claim (up to 25 s, agent.loop.LONG_POLL_S) is still waiting on the server,
-        # which does not notice the closed connection: a job queued now would be handed to it and end runner_lost.
-        # Wait it out (reported as a finding of slice E; services/runners.claim, api/routes_runner.claim).
-        time.sleep(LONG_POLL_S + 2)
+        # No wait here: the server gives up the stopped agent's long-poll claim when its connection closes (and a
+        # newer claim of the runner supersedes it), so a job queued now goes to the next live claim.
 
     def clear(self, site_id: str, *kinds: str) -> None:
         """End a cool-down through the service function (pacing.clear_cooldown), as an admin would."""

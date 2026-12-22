@@ -14,7 +14,9 @@ import json
 import math
 import re
 import secrets
+import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 import structlog
@@ -591,22 +593,23 @@ def _fail_outdated(s, j: Job, runner_id: str) -> bool:
     return True
 
 
-def _claim_once(runner_id: str, plan_level: int = 1) -> tuple[dict | None, bool]:
-    """One check, in its own short session → (the claimed RunnerJob or None, whether the runner may keep waiting).
-    A queued job of a higher plan level than the claim's is failed (runner_outdated) and the next one is tried."""
+def _claim_once(runner_id: str, plan_level: int = 1) -> tuple[dict | None, bool, dict | None]:
+    """One check, in its own short session → (the claimed RunnerJob or None, whether the runner may keep waiting,
+    the claimed job's state before the claim, for _release). A queued job of a higher plan level than the claim's
+    is failed (runner_outdated) and the next one is tried."""
     for _ in range(MAX_OUTDATED_PER_CHECK):
-        payload, keep_waiting, outdated = _claim_step(runner_id, plan_level)
+        payload, keep_waiting, outdated, prior = _claim_step(runner_id, plan_level)
         if not outdated:
-            return payload, keep_waiting
-    return None, True
+            return payload, keep_waiting, prior
+    return None, True, None
 
 
-def _claim_step(runner_id: str, plan_level: int) -> tuple[dict | None, bool, bool]:
+def _claim_step(runner_id: str, plan_level: int) -> tuple[dict | None, bool, bool, dict | None]:
     with session_scope() as s:
         # the row lock serialises two claims of one runner (Postgres); on SQLite the UPDATE below is atomic
         r = s.scalar(select(Runner).where(Runner.id == runner_id).with_for_update())
         if r is None or r.revoked_at is not None or not r.token_hash:
-            return None, False, False
+            return None, False, False, None
         at = now()
         mark_seen(s, r, at)
         other = aliased(Job)
@@ -615,18 +618,19 @@ def _claim_step(runner_id: str, plan_level: int) -> tuple[dict | None, bool, boo
             Job.tenant_id == r.tenant_id, Job.runner_user_id == r.user_id, Job.status == "queued",
             Job.claim_deadline_at > at, idle).order_by(Job.created_at, Job.id).limit(1))
         if job_id is None:
-            return None, True, False
+            return None, True, False, None
         candidate = s.get(Job, job_id)
+        prior = {"input": candidate.input, "progress": candidate.progress}
         if _job_level(candidate) > plan_level:
             _fail_outdated(s, candidate, runner_id)
-            return None, True, True
+            return None, True, True, None
         won = s.execute(update(Job).where(
             Job.id == job_id, Job.tenant_id == r.tenant_id, Job.runner_user_id == r.user_id, Job.status == "queued",
             Job.claim_deadline_at > at, idle).values(
             status="running", runner_id=runner_id, started_at=at, heartbeat_at=at, attempts=Job.attempts + 1,
             progress={"message": "claimed by the local runner"}).execution_options(synchronize_session=False)).rowcount
         if not won:
-            return None, True, False
+            return None, True, False, None
         j = s.get(Job, job_id)
         s.refresh(j)
         local = _local_of(j)
@@ -638,29 +642,80 @@ def _claim_step(runner_id: str, plan_level: int) -> tuple[dict | None, bool, boo
         payload = _runner_job(s, j)
         queued_ms = int((at - _aware(j.created_at)).total_seconds() * 1000)
     log.info("runner_claimed", job_id=job_id, runner_id=runner_id, queued_ms=queued_ms)
-    return payload, False, False
+    return payload, False, False, prior
 
 
-def claim(runner_id: str, wait_s: float = 0, plan_level: int = 1) -> dict | None:
+# The newest claim of each runner (in this process; one small int per runner): a waiting claim gives way as soon as a newer claim of the same
+# runner arrives, so a restarted agent is never beaten to its next job by the claim its old process left waiting.
+_claim_gen: dict[str, int] = {}
+_claim_gen_lock = threading.Lock()
+
+
+def _new_claim(runner_id: str) -> int:
+    with _claim_gen_lock:
+        gen = _claim_gen.get(runner_id, 0) + 1
+        _claim_gen[runner_id] = gen
+        return gen
+
+
+def _superseded(runner_id: str, gen: int) -> bool:
+    with _claim_gen_lock:
+        return _claim_gen.get(runner_id, gen) != gen
+
+
+def _release(runner_id: str, job_id: str, prior: dict | None) -> bool:
+    """Undo a claim the runner can no longer receive (its connection closed before the job reached it): the job is
+    queued again, as it was before (input, progress, attempts), for the runner's next claim → whether it was."""
+    prior = prior or {}
+    with session_scope() as s:
+        won = s.execute(update(Job).where(Job.id == job_id, Job.runner_id == runner_id, Job.status == "running")
+                        .values(status="queued", runner_id=None, started_at=None, heartbeat_at=None,
+                                attempts=Job.attempts - 1, input=prior.get("input"),
+                                progress=prior.get("progress") or {"message": "queued"})
+                        .execution_options(synchronize_session=False)).rowcount
+        if won:
+            s.add(JobEvent(job_id=job_id, type="progress",
+                           data={"message": "back in the queue: the local runner went away before it got the job"}))
+    if won:
+        log.info("runner_claim_released", job_id=job_id, runner_id=runner_id)
+    return bool(won)
+
+
+def claim(runner_id: str, wait_s: float = 0, plan_level: int = 1, gone: Callable[[], bool] | None = None
+          ) -> dict | None:
     """Claim the oldest queued job of this runner's person in its tenant that is still inside its claim window,
     by one atomic UPDATE, only if the runner has no running job → RunnerJob | None. Marks the runner seen.
     With nothing to claim it re-checks about once a second for up to wait_s (0–25); no session is held while
     it sleeps. `plan_level` is the agent's (P3.8; 1 when it sent none): a plan job above it is failed as
-    runner_outdated, never handed out."""
+    runner_outdated, never handed out.
+
+    A waiting claim stops (→ None, nothing assigned) when `gone()` says the caller's connection closed, or when a
+    newer claim of the same runner arrived. A job claimed for a caller found gone right after is put back in the
+    queue (→ None), so it waits for the runner's next live claim instead of ending runner_lost."""
     plan_level = plan_level_of(plan_level)
     try:
         wait_s = float(wait_s or 0)
     except (TypeError, ValueError):
         wait_s = 0.0
     deadline = time.monotonic() + max(0.0, min(wait_s, MAX_CLAIM_WAIT_S))
+    gen = _new_claim(runner_id)
     while True:
-        payload, keep_waiting = _claim_once(runner_id, plan_level)
-        if payload is not None or not keep_waiting:
+        if gone is not None and gone():
+            return None
+        payload, keep_waiting, prior = _claim_once(runner_id, plan_level)
+        if payload is not None:
+            if gone is not None and gone():
+                _release(runner_id, payload["id"], prior)
+                return None
             return payload
+        if not keep_waiting:
+            return None
         left = deadline - time.monotonic()
         if left <= 0:
             return None
         time.sleep(min(CLAIM_RECHECK_S, left))
+        if _superseded(runner_id, gen):
+            return None
 
 
 def _own_running(s, runner_id: str, job_id: str) -> Job:

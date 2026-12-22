@@ -171,10 +171,22 @@ def path_of(url: str) -> str:
 
 
 def _site_id_of(base_url: str) -> str:
-    host = (urlsplit(base_url).hostname or base_url or "site").lower()
-    if host.startswith("www.") and "." in host[4:]:
-        host = host[4:]
-    return host.replace(".", "-")
+    """The site id the server gives this base URL (services/sites.parse_base_url, replicated here to stay standard
+    library only): the host lower-cased and IDNA-normalised, without one leading www. (kept when what remains has no
+    dot), plus "-<port>" when a port is written, dots replaced by dashes → 127-0-0-1-55643, linkedin-com."""
+    p = urlsplit(str(base_url or ""))
+    host = (p.hostname or str(base_url or "") or "site").lower()
+    try:
+        host = host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        pass
+    try:
+        port = p.port
+    except ValueError:
+        port = None
+    rest = host.removeprefix("www.")
+    host = rest if "." in rest else host
+    return (host + (f"-{port}" if port else "")).replace(".", "-")
 
 
 def _site_desc(base_url: str) -> str:

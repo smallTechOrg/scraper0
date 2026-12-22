@@ -1119,3 +1119,116 @@ def test_runner_goes_with_its_person_and_settings_exist(world):
         s.delete(s.get(User, asha.user_id))
     with session_scope() as s:
         assert s.get(Runner, asha.id) is None
+
+
+# ------------------------------------------------------------------ a waiting claim whose caller went away
+
+def test_waiting_claim_of_a_gone_caller_takes_nothing_and_the_next_live_claim_gets_the_job(world, monkeypatch):
+    monkeypatch.setattr(runners, "CLAIM_RECHECK_S", 0.05)
+    asha = Paired(world["app"], world["acme"])
+    gone, box = threading.Event(), {}
+
+    def old_agent():                              # the long-poll claim of an agent that is then stopped
+        t0 = time.monotonic()
+        box["job"] = runners.claim(asha.id, 10, 1, gone.is_set)
+        box["took"] = time.monotonic() - t0
+    t = threading.Thread(target=old_agent)
+    t.start()
+    time.sleep(0.2)
+    gone.set()                                    # Ctrl-C: its connection closed
+    time.sleep(0.2)
+    job_id = asha.submit()                        # submitted at once, before the old claim's 10 s ran out
+    t.join(5)
+    assert box["job"] is None and box["took"] < 2
+    assert job_row(job_id).status == "queued" and job_row(job_id).runner_id is None
+    got = asha.claim(wait_s=2)                    # the restarted agent's claim
+    assert got["id"] == job_id
+    j = job_row(job_id)
+    assert (j.status, j.runner_id, j.attempts) == ("running", asha.id, 1)
+
+
+def test_a_job_claimed_for_a_caller_found_gone_goes_back_to_the_queue(world):
+    asha = Paired(world["app"], world["acme"])
+    job_id = asha.submit()
+    before = job_row(job_id)
+    checks = []
+
+    def gone():                                   # alive at the check, gone by the time the job would be sent
+        checks.append(1)
+        return len(checks) > 1
+    assert runners.claim(asha.id, 0, 1, gone) is None
+    j = job_row(job_id)
+    assert (j.status, j.runner_id, j.attempts, j.started_at, j.heartbeat_at) == ("queued", None, 0, None, None)
+    assert j.input == before.input and j.progress == before.progress
+    assert any("went away" in (e.get("message") or "") for e in events(job_id, "progress"))
+    got = asha.claim()
+    assert got["id"] == job_id and job_row(job_id).attempts == 1
+    assert runners.complete(asha.id, job_id, RENDER, 1) == "succeeded"
+
+
+def test_a_newer_claim_of_the_same_runner_supersedes_an_older_waiting_one(world, monkeypatch):
+    monkeypatch.setattr(runners, "CLAIM_RECHECK_S", 0.05)
+    asha = Paired(world["app"], world["acme"])
+    box = {}
+
+    def poll(name):
+        t0 = time.monotonic()
+        box[name] = runners.claim(asha.id, 10)
+        box[name + "_took"] = time.monotonic() - t0
+    old = threading.Thread(target=poll, args=("old",))
+    old.start()
+    time.sleep(0.2)
+    new = threading.Thread(target=poll, args=("new",))
+    new.start()
+    old.join(3)
+    assert not old.is_alive() and box["old"] is None and box["old_took"] < 2   # gave way, took nothing
+    job_id = asha.submit()
+    new.join(5)
+    assert box["new"]["id"] == job_id
+
+
+def test_claim_route_gives_up_when_the_connection_closes(world, monkeypatch):
+    """Over ASGI: a long-poll claim whose client disconnects returns without taking the job queued afterwards."""
+    import asyncio
+
+    import anyio
+    monkeypatch.setattr(runners, "CLAIM_RECHECK_S", 0.05)
+    app = world["app"]
+    asha = Paired(app, world["acme"])
+    body = json.dumps({"wait_s": 10, "protocol": 1, "agent_version": "0.1.0"}).encode()
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+             "path": "/v1/runner/claim", "raw_path": b"/v1/runner/claim", "query_string": b"", "root_path": "",
+             "headers": [(b"host", b"testserver"), (b"content-type", b"application/json"),
+                         (b"content-length", str(len(body)).encode()),
+                         (b"authorization", f"Bearer {asha.token}".encode())],
+             "client": ("127.0.0.1", 50000), "server": ("testserver", 80)}
+    sent, out = [], {}
+
+    async def run():
+        closed = asyncio.Event()
+        state = {"body_sent": False}
+
+        async def receive():                                      # as uvicorn's: a set event returns at once
+            if not state["body_sent"]:
+                state["body_sent"] = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await closed.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+
+        async def disconnect_soon():
+            await anyio.sleep(0.3)
+            closed.set()
+            out["job_id"] = await anyio.to_thread.run_sync(asha.submit)
+        t0 = time.monotonic()
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(disconnect_soon)
+            await app(scope, receive, send)
+        out["took"] = time.monotonic() - t0
+    anyio.run(run)
+    assert out["took"] < 5                                        # not the full 10 s
+    j = job_row(out["job_id"])
+    assert j.status == "queued" and j.runner_id is None           # the dead claim did not take it
+    assert asha.claim()["id"] == out["job_id"]                    # the next live claim does

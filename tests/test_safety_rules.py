@@ -370,3 +370,30 @@ def test_a_broken_event_object_never_raises():
     ctx.handlers["response"][0](object())
     page.handlers["framenavigated"][0](object())
     assert g.latched is None
+
+
+# ------------------------------------------------------------------ the site id named in login hints
+
+@pytest.mark.parametrize("base_url", ["https://www.linkedin.com", "https://linkedin.com/", "http://127.0.0.1:55643",
+                                      "http://www.example.co.uk:8080/x", "https://www.com", "https://Example.COM:443",
+                                      "https://www.BÜCHER.de", "http://localhost:3001"])
+def test_the_login_hint_site_id_is_the_servers(base_url):
+    from scraper0.services.sites import parse_base_url
+    assert safety._site_id_of(base_url) == parse_base_url(base_url)[0]
+
+
+def test_login_hints_name_the_port_of_an_address():
+    assert safety._site_id_of("https://www.linkedin.com") == "linkedin-com"
+    assert safety._site_id_of("http://127.0.0.1:55643") == "127-0-0-1-55643"
+    g = safety.Guard(dict(LINKEDIN, same_site="origin"), "http://127.0.0.1:55643")
+    with pytest.raises(LocalStop) as e:
+        g.before_goto(FakePage("http://127.0.0.1:55643/feed/"), FakeContext([]), first=True)
+    assert e.value.code == "runner_session_missing"
+    assert e.value.message.endswith("uv run scraper0 agent login 127-0-0-1-55643")
+    with pytest.raises(LocalStop) as e:
+        g.before_goto(FakePage("http://127.0.0.1:55643/feed/"), FakeContext([]), first=False)
+    assert e.value.message.endswith("uv run scraper0 agent login 127-0-0-1-55643")
+    with pytest.raises(LocalStop) as e:
+        g.check(FakePage("http://127.0.0.1:55643/feed/", logout=True), FakeContext(), 200)
+    assert e.value.message.endswith("uv run scraper0 agent login 127-0-0-1-55643")
+    assert safety._site_id_of("not a url") == "not a url"                     # never raises

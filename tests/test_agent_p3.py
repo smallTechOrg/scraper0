@@ -780,3 +780,17 @@ def test_a_real_run_stops_on_should_stop_during_a_collector_that_emits_no_note(t
     assert e.value.partial == {"posts": [{"text": "read before the cancel"}], "loads": 1}
     assert e.value.usage["page_loads"] == 1
     assert notes == []                                # the collector sent no note: should_stop alone stopped it
+
+
+def test_a_session_missing_stop_from_the_guard_prints_its_login_hint_once(server, capsys):
+    from scraper0.core import safety
+    message = safety.Guard({"session_cookie": "li_at"}, "https://fixture.test").message(
+        "session_missing", "no_cookie", "https://fixture.test/feed/")
+    assert message.count("scraper0 agent login") == 1
+    server.add_job(plan_job())
+    loop.run_once(client_for(server), P3Browser(error=RenderError("runner_session_missing", message,
+                                                                  {"url": "https://fixture.test/feed/"})))
+    assert server.jobs["job1"]["error"]["message"] == message
+    hints = [line for line in capsys.readouterr().err.splitlines() if not line.startswith("agent_")]
+    assert hints == [message]
+    assert "".join(hints).count("scraper0 agent login") == 1 and "Chrome profile has no session" not in hints[0]
