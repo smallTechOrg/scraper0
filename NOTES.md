@@ -123,3 +123,31 @@ has no link that names it.
 - Startup adds a changed shipped plan as the next draft version, never locked: production gets v2 as a draft to lock.
 - The dashboard lets admins lock write drafts, with a warning that writes submit for real. The API still lets any
   workspace admin lock any shared action; restricting write locks to platform admins is a follow-up.
+
+## Local runner: spec written (2026-12-22, SMA-187)
+
+Spec only so far; nothing is built. Contract: `spec/local-runner.md`; phases and slices: `spec/roadmap.md`; AI use:
+`spec/agent.md`.
+
+- A local job is an ordinary job with `runner_user_id` set. It is claimed by the named person's runner over HTTPS
+  polling and never dispatched to a worker. Deadlines (claim 20 s, heartbeat 60 s) are enforced inside requests.
+- Phase 1 has one local action type, `implementation: "render"`, so the transport can be tested on example.com and
+  a local demo page with no site-specific logic.
+- The agent polls every 3 s instead of holding a long-poll: a request held open whenever a runner is online would
+  keep the Cloud Run instance billed and never let it scale to zero.
+
+Harness friction met while writing the spec (0shot spec-writer on an existing repo):
+
+- The spec-writer role describes a fresh build (`spec/capabilities/`, `data.md`, `ui.md`, a scaffold phase). For a
+  capability added to an existing spec it was adapted: one capability file (`spec/local-runner.md`), pointer
+  sections in the existing files, and "Scaffold: not applicable" with a baseline check in the roadmap.
+- Three tests in `tests/test_api.py` fail on `main` (`test_api_keys_and_isolation`,
+  `test_refresh_items_and_change_feed`, `test_ai_unavailable_is_reported_not_silent`), so "the suite is green" is
+  not a usable gate. The roadmap's gate deselects exactly those three and must otherwise exit 0.
+- `tests/conftest.py` builds the schema with `Base.metadata.create_all`, so pytest never runs a migration. The gate
+  runs `alembic upgrade head` and `alembic check` on a fresh database as its own step.
+- Dashboard sign-in needs Zer0, so a live-server smoke test cannot click through `/app`. The spec adds
+  `scraper0 create-runner-pairing` so the smoke can pair a runner without a browser session, and an API key cannot
+  onboard a site or lock an action, so the smoke sets those up through the service functions.
+- The frontend has no test runner. The spec does not add one (no new frameworks); the UI is gated by lint,
+  type-check and build plus the human test.

@@ -11,6 +11,7 @@ Sites, actions, reads and writes are in [api-v2.md](api-v2.md).
 | Programs (hashtaglocal-backend, scripts) | `X-API-Key: s0_…` header (tenant API key) | that tenant |
 | Dashboard users | `s0_session` HTTP-only cookie from Sign in with Google via Zer0 (below) | user's tenants; platform admin sees all |
 | Cloud Tasks / Scheduler | `Authorization: Bearer <SCRAPER0_INTERNAL_TOKEN>` | `/internal/*` only |
+| Local runners (`scraper0 agent`) | `Authorization: Bearer s0r_…` (runner token from pairing) | `/v1/runner/*` only: that person's jobs in that tenant |
 
 When a session user belongs to several tenants, they pick one with the `X-Tenant: <tenant_id>` header. Without the header, their first tenant is used.
 State-changing session requests must send the `X-Requested-With: scraper0` header (CSRF guard). API-key requests are exempt.
@@ -122,6 +123,33 @@ result (connector)    = {data: <connector payload>, ai: {...}}
 RunStats = see recipes.md: requests, pages, items, ai_calls, ai_tokens, ai_by_step, entry, entry_changed_to,
            alternatives, retries, expect_failures, outcomes
 ```
+
+Local jobs: a job whose action is `run_on: local` is run by a person's local runner, not by a worker
+([local-runner.md](local-runner.md)). `Job` also carries `error_code` (string or `null`): the machine-readable
+reason a local job failed (`runner_offline`, `runner_busy`, `runner_lost`, `render_failed`, …; always `null` for
+other jobs). A failed local job's `result` holds `{"error": {code, message, step, evidence}, "runner": {…}}`.
+`/internal/tick` also fails local jobs that were not claimed by their deadline or whose runner stopped
+heartbeating.
+
+## Local runners
+
+The exact contract (request and response bodies, error codes, timing) is in [local-runner.md](local-runner.md).
+
+```
+GET    /v1/runners                        → {"data": [Runner]}                    (session; any member)
+POST   /v1/runners                        {name?} → 201 {"data": {runner, pairing_code, expires_at}}   (session; your own runner)
+DELETE /v1/runners/{id}                   → 204 (revoke; the owner or an admin)
+
+POST   /v1/runner/pair                    {code, name, platform, agent_version, protocol} → 201 {"data": {runner_id, token, …}}   (no auth; rate-limited)
+GET    /v1/runner/me                      → {"data": {runner_id, name, status, tenant, account, settings}}
+DELETE /v1/runner/me                      → 204 (the runner revokes itself)
+POST   /v1/runner/claim                   {wait_s?, agent_version, protocol} → {"data": {"job": RunnerJob|null}}
+POST   /v1/runner/jobs/{id}/progress      {message?, data?} → {"data": {"cancel": bool}}
+POST   /v1/runner/jobs/{id}/complete      {result, duration_ms} → {"data": {"status": "succeeded"}}
+POST   /v1/runner/jobs/{id}/fail          {error: {code, message, step?, evidence?}, duration_ms} → {"data": {"status"}}
+```
+
+`/v1/runner/*` uses the runner token (`Authorization: Bearer s0r_…`), never the session cookie or an API key.
 
 ## Sources (schedules on site actions)
 

@@ -151,10 +151,40 @@ Idempotency-Key: hashtaglocal-issue-1234          // optional; default = sha256(
   automatically.
 - **Credentials:** `auth` is never stored in clear (Fernet, as v1 jobs) and never echoed back.
 
+## Local actions (run on a person's machine)
+
+An action with `run_on: "local"` runs its browser work on the local runner of the person the caller names
+([local-runner.md](local-runner.md) has the full contract). The endpoints above are unchanged; a local call adds one
+body field:
+
+```
+POST /v2/sites/example-com/actions/render_page/read
+{"input": {"url": "https://example.com/"}, "run_as": "asha@smalltech.in", "timeout_s": 60}
+→ 200 {"data": {"site_id", "action", "version", "output": RenderWire, "job_id", "run_as"}}
+→ 202 {"data": {"job_id"}}
+→ 404 {"error": {"code": "runner_not_found", …}}
+→ 503 {"error": {"code": "runner_offline" | "runner_busy" | "runner_lost", "message", "job_id"?}}
+→ 422 {"error": {"code": "action_failed", "message", "reason": "<runner error code>", "job_id"}}
+```
+
+- **`run_as`** is the sign-in email of a member of the caller's tenant who has paired a runner. It is ignored on
+  `cloud` actions, so existing calls are unchanged. On a local action it is required with an API key (422
+  `invalid_input` when missing) and defaults to the signed-in person in the dashboard.
+- **`run_on`** is part of `Action`, of each action entry in `SiteSummary`, and of `Contract`
+  (`"cloud"` unless stated). A local action's contract `curl` includes `"run_as"`.
+- **Render actions** are the first local action type:
+  `POST /v2/sites/{site_id}/actions {"name": "render_page", "implementation": "render"}` (tenant admin) creates a
+  lookup action with `run_on: "local"` and a draft version 1, which is locked like any version. Its input is
+  `{"url"}`, a page on that site; its output is the rendered page and the xhr/fetch calls it made (`RenderWire`).
+  `Action.implementation` is then `"render"`. Learn, repair, refresh and schedules do not apply (422).
+- Local plan actions (LinkedIn reads), local writes and the per-site `run_on` setting are later phases
+  ([roadmap.md](roadmap.md)).
+
 ## Errors (v2 codes)
 
 `site_not_onboarded`, `action_not_available`, `action_exists`, `invalid_input`, `action_failed`, `outcome_unknown`,
-`forbidden`, `unauthenticated`.
+`forbidden`, `unauthenticated`. Local actions add `runner_not_found` (404) and `runner_offline`, `runner_busy`,
+`runner_lost` (503).
 
 ## Behaviour details
 

@@ -87,6 +87,22 @@ Idempotency-Key: <caller key>      // optional; default = hash(site, action, nor
 - **Code only, for now:** write implementations are code connectors (BBMP report/track). Learned write
   workflows (login, multi-step forms) are deferred. See the open questions below.
 
+## Where an action runs
+
+Every action runs from the cloud unless it cannot: the site blocks datacenter addresses, or the action needs a real
+person's signed-in session (LinkedIn research, posting to LinkedIn or X). Such an action is marked **local**
+(`run_on: local`) and its browser work runs on a **local runner**, a program on that person's machine with its own
+Chrome profile ([local-runner.md](local-runner.md)).
+
+- **The contract does not change.** A local action is still a site, an action, a locked version, an input schema, an
+  output schema and a curl. The caller adds `run_as` (whose runner) and may get `runner_offline` or a similar code
+  instead of a result.
+- **Locking matters more, not less.** A local action acts as a person. Only an admin-locked version runs, and a
+  local write follows every rule under "Writes" above.
+- **No best effort.** If the person's runner is not there, the call fails at once with the reason. scraper0 does not
+  fall back to the cloud, to another person's runner, or to a queue (scheduled refreshes excepted, in a later
+  phase).
+
 ## Breakage and repair
 
 1. Every run verifies its output (required fields present and valid). Repeated failures mark the locked version
