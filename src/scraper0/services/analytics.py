@@ -34,9 +34,21 @@ _NUM = re.compile(r"\d+")
 __all__ = ["MAX_DAYS", "build", "label_for", "fingerprint"]
 
 
+def plural(word: str) -> str:
+    """issue_status → Issue statuses, event → Events, entity → Entities."""
+    w = (word or "item").replace("_", " ").strip().lower() or "item"
+    if re.search(r"(s|x|z|ch|sh)$", w):
+        w += "es"
+    elif re.search(r"[^aeiou]y$", w):
+        w = w[:-1] + "ies"
+    else:
+        w += "s"
+    return w.capitalize()
+
+
 def label_for(entity: str | None, kind: str | None) -> str:
     """The name of what an action produces, from its entity and kind: Events · read, Issues · write."""
-    return f"{(entity or 'item').capitalize()}s · {kind or 'read'}"
+    return f"{plural(entity or 'item')} · {kind or 'read'}"
 
 
 def fingerprint(message: str) -> str:
@@ -127,7 +139,12 @@ def build(action: str | None = None, site_ids: list[str] | None = None, version:
         if version is not None and ver != version:
             continue
         info = meta.get((site, name), {})
-        label = LEARN_LABEL if op == "learn" else label_for(info.get("entity"), info.get("kind") or ("write" if op == "write" else "read"))
+        if op == "learn":
+            label = LEARN_LABEL
+        elif info:
+            label = label_for(info.get("entity"), info.get("kind"))
+        else:
+            label = f"{name} (removed)"          # an action that no longer exists: kept in the history, not given a card
         res = j.result if isinstance(j.result, dict) else {}
         stored = res.get("stored") if isinstance(res.get("stored"), dict) else {}
         ok, bad = j.status == "succeeded", j.status == "failed"
@@ -142,17 +159,17 @@ def build(action: str | None = None, site_ids: list[str] | None = None, version:
         row["done"] += done
         row["failed"] += 1 if bad else 0
 
-        if op != "learn":
+        if op != "learn" and info:
             card = cards.setdefault(label, {"label": label, "entity": info.get("entity") or "item", "kind": info.get("kind") or "read",
-                                            "mode": info.get("mode") or ("write" if op == "write" else "list"),
+                                            "mode": info.get("mode") or "list",
                                             "done": 0, "updated": 0, "unknown": 0, "runs": 0, "failed": 0})
             card["done"] += done
             card["updated"] += int(stored.get("updated") or 0)
             card["unknown"] += 1 if j.id in unknown else 0
             card["runs"] += 1
             card["failed"] += 1 if bad else 0
-            if ok and j.started_at and j.finished_at:
-                seconds.append((_aware(j.finished_at) - _aware(j.started_at)).total_seconds())
+        if op != "learn" and ok and j.started_at and j.finished_at:
+            seconds.append((_aware(j.finished_at) - _aware(j.started_at)).total_seconds())
 
         if bad:
             msg = (j.error or "").strip() or "The run failed without an error message"

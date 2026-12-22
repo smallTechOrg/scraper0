@@ -133,8 +133,18 @@ def test_writes_count_what_went_through_and_the_unknown_outcomes(app, tenants, e
     assert err["outcome_unknown"] is True and "timed out" in err["message"]
 
 
+def test_an_action_that_no_longer_exists_keeps_its_history_but_gets_no_card(app, tenants, everest):
+    with session_scope() as s:
+        s.add(Job(id="j_gone", tenant_id="x", kind="site_refresh", status="failed", error="gone wrong",
+                  input={"site_id": "teameverest-ngo", "action": "fetch_events_learned", "version": 2}))
+    data = analytics(tenants["acme"])
+    assert all("removed" not in c["label"] for c in data["cards"])
+    assert data["errors"][0]["label"] == "fetch_events_learned (removed)" and data["errors"][0]["version_label"] == "v2 removed"
+
+
 def test_the_helpers():
     assert label_for("event", "read") == "Events · read" and label_for(None, None) == "Items · read"
+    assert label_for("issue_status", "read") == "Issue statuses · read" and label_for("entity", "write") == "Entities · write"
     assert fingerprint("HTTP 502 page=3 id 9f86d081884c7d65") == fingerprint("HTTP 502 page=12 id aaaaaaaabbbbbbbb")
     assert fingerprint("a") != fingerprint("b")
 
