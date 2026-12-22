@@ -107,9 +107,12 @@ def test_json_pairs_in_text_plain_and_escaped():
     assert '"name": "Jane"' in out
 
 
-def test_bare_name_colon_value_in_prose_is_kept():
-    s = "Password: tips for a strong one. Session: Q&A with the team."
+def test_bare_name_colon_value_in_prose():
+    # a label of several words keeps a plain value; an exact strong name loses it (accepted over-redaction)
+    s = "My password: tips for a strong one. Our session: Q&A with the team."
     assert GENERIC.text(s) == s
+    assert GENERIC.text("Password: tips for a strong one. Session: Q&A with the team.") == (
+        "Password: [redacted] for a strong one. Session: [redacted]&A with the team.")
 
 
 # ------------------------------------------------------------------ rule 4: exact values
@@ -339,8 +342,10 @@ def test_javascript_object_literals():
     out = GENERIC.html(f'<script>var cfg = {{csrfToken: "c0ffee-77", page: 2}}; x={{\'sessionId\':\'{AJAX}\'}}</script>')
     _gone(out, "c0ffee-77", AJAX)
     assert 'csrfToken: "[redacted]"' in out and "page: 2" in out
-    prose = 'Headline: "Data Engineer". Password: tips. Session: Q&A.'
+    prose = 'Headline: "Data Engineer". My password: tips. Next session: Q&A.'
     assert GENERIC.text(prose) == prose
+    assert GENERIC.text('Headline: "Data Engineer". Password: tips.') == 'Headline: "Data Engineer". Password: [redacted].'
+
 
 
 def test_token_in_url_encoded_redirect_parameter():
@@ -426,8 +431,10 @@ def test_secret_name_colon_token_in_free_text():
     assert GENERIC.text("csrfToken: ajaxsecret9.") == "csrfToken: [redacted]."
     assert GENERIC.text('{"csrf":12345678}') == '{"csrf":[redacted]}'
     assert is_secret_name("x-li-identity") and is_secret_name("X-Li-Identity")
-    prose = "Password: tips for a strong one. Session: Q&A. Token: none. Headline: Data Engineer at Acme"
+    assert GENERIC.text("csrfToken: ajaxsecret") == "csrfToken: [redacted]"      # strong name: any value
+    prose = "My password: tips for a strong one. Our session: Q&A. Headline: Data Engineer at Acme"
     assert GENERIC.text(prose) == prose
+    assert GENERIC.text("Token: none. Headline: Data Engineer") == "Token: [redacted]. Headline: Data Engineer"
 
 
 def test_header_dump_lines():
@@ -625,11 +632,13 @@ def test_exact_values_as_named_entities():
 
 
 @pytest.mark.parametrize("prose", [
-    "My session: Introduction to AI", "Session: Keynote", "Token: Unbelievable things happened",
-    "Password: Use a strong passphrase", "Session: INTRODUCTION", "Session: Machine-Learning basics",
-    "Signature: Product", "OTP: 123456", "Session: Q&A.",
+    "My session: Introduction to AI", "Keynote session: Keynote", "The token: Unbelievable things happened",
+    "Your password: Use a strong passphrase", "my session: INTRODUCTION", "Next session: Machine-Learning basics",
+    "Signature: Product", "OTP: 123456", "Auth: Unbelievable", "session title: Intro", "the cookie: chocolate chip",
+    "Session title: Keynote", "Sessions: 3", "Tokenomics: Basics",
 ])
 def test_colon_rule_keeps_plain_words(prose):
+    # weak labels (several words, or a secret name that is not strong) keep a value that is not token-shaped
     assert GENERIC.text(prose) == prose
 
 
@@ -646,10 +655,61 @@ def test_colon_rule_redacts_token_shapes(s, want):
     assert GENERIC.text(s) == want
 
 
+@pytest.mark.parametrize("s,want", [
+    ("csrfToken: ajaxsecret", "csrfToken: [redacted]"),
+    ("Session: abc", "Session: [redacted]"),                           # accepted over-redaction of a heading
+    ("Session: Keynote", "Session: [redacted]"),
+    ("Password: hunter", "Password: [redacted]"),
+    ("token: x", "token: [redacted]"),
+    ("access_token: abc.", "access_token: [redacted]."),
+    ("accessToken: abc", "accessToken: [redacted]"),
+    ("refresh-token: abc", "refresh-token: [redacted]"),
+    ("client_secret: abc", "client_secret: [redacted]"),
+    ("XSRF-TOKEN: abc", "XSRF-TOKEN: [redacted]"),
+    ("x-csrf: abc", "x-csrf: [redacted]"),
+    ("JSESSIONID: ab", "JSESSIONID: [redacted]"),
+    ("li_at: q", "li_at: [redacted]"),
+    ("li_rm: q", "li_rm: [redacted]"),
+    ("bcookie: v", "bcookie: [redacted]"),
+    ("X-Li-Identity: abc", "X-Li-Identity: [redacted]"),
+    ("api_key: abc", "api_key: [redacted]"),
+    ("apiKey: abc", "apiKey: [redacted]"),
+    ("sessionId: abc", "sessionId: [redacted]"),
+    ("sid: abc", "sid: [redacted]"),
+    ("__Secure-session: abc", "__Secure-session: [redacted]"),
+    ("my csrf: abc", "my csrf: [redacted]"),                           # compound names stay strong after a word
+    ("(session: abc)", "(session: [redacted])"),                      # not after a word: strong
+    ("my session: Ab3defghij", "my session: [redacted]"),              # weak label, token-shaped value
+    ("Auth: Abcdefgh1", "Auth: [redacted]"),                           # weak name, token-shaped value
+])
+def test_colon_rule_strong_names_lose_any_value(s, want):
+    out = GENERIC.text(s)
+    assert out == want
+    assert GENERIC.text(out) == out
+
+
+@pytest.mark.parametrize("s,want", [
+    ("log: Authorization: Custom abc123, next", "log: Authorization: Custom [redacted], next"),
+    ("x proxy-authorization: Basic plainword.", "x proxy-authorization: Basic [redacted]."),
+    ("Authorization: Bearer [redacted]tail", "Authorization: Bearer [redacted]"),
+    ("Authorization: plain", "Authorization: [redacted]"),
+])
+def test_authorization_inline_keeps_scheme_drops_credentials(s, want):
+    out = GENERIC.text(s)
+    assert out == want
+    assert GENERIC.text(out) == out
+
+
+@pytest.mark.parametrize("s", ["csrf: ", "Session:", "token: ...", "Password:  \n"])
+def test_colon_rule_empty_value_is_kept(s):
+    assert GENERIC.text(s) == s
+
+
 _FUZZ_PIECES = list("abc=;&\"' :/\\?#@%<>[]{}u0022&#34;ajax123AQEtoken csrf li_at Bearer redacted\n") + [
     "[redacted]", "csrf=", "&quot;", "\\u0022", "li_at=", "Bearer ", "ajax:1234567", "https://", "https:\\/\\/",
     '"csrfToken":"', "Cookie: ", "&#34;", ":", "eyJ", "<input ", "<meta ", "<textarea name=csrf>", "</textarea>",
-    "type=hidden ", "value=", ">", "%3D", "//", "u:pw@", "#frag", "Session: ", "Introduction",
+    "type=hidden ", "value=", ">", "%3D", "//", "u:pw@", "#frag", "Session: ", "Introduction", "My ",
+    "Authorization: ", "Token: ", "Bearer x ",
 ]
 
 

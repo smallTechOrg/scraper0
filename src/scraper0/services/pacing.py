@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import structlog
 from sqlalchemy import case, select, update
@@ -102,6 +102,12 @@ def seconds_to_midnight(at: datetime) -> int:
     return max(1, math.ceil((midnight - local).total_seconds()))
 
 
+def _seconds_to_end_of(day: str, at: datetime) -> int:
+    """Whole seconds (at least 1) from `at` to the midnight (Asia/Kolkata) that ends the calendar day `day`."""
+    end = datetime.combine(date.fromisoformat(day) + timedelta(days=1), datetime.min.time(), tzinfo=KOLKATA)
+    return max(1, math.ceil((end - _utc(at)).total_seconds()))
+
+
 def _ensure_row(user_id: str, site_id: str) -> None:
     """Insert the (person, site) row when it is missing, in its own short session. One write statement (INSERT … ON
     CONFLICT DO NOTHING): no read before it, so a concurrent insert of the same row is neither an error nor, on
@@ -131,26 +137,30 @@ def reserve(user_id: str, site_id: str, limits: Limits, at: datetime | None = No
     _ensure_row(user_id, site_id)
     # 2. one conditional UPDATE: one row changed = allowed
     P = RunnerPacing
-    conds = [P.user_id == user_id, P.site_id == site_id, (P.day != today) | (P.day_count < limits.daily_cap)]
+    conds = [P.user_id == user_id, P.site_id == site_id, (P.day < today) | (P.day_count < limits.daily_cap)]
     if limits.min_interval_s > 0:
         # no interval clause at 0: a submit whose clock reading is older than a concurrent winner's must not be
         # refused for a limit that does not exist
         conds.append(P.last_job_at.is_(None) | (P.last_job_at <= at - timedelta(seconds=limits.min_interval_s)))
     # last_job_at never moves backwards: the later of the stored instant and this one
     last_job_at = case((P.last_job_at.is_not(None) & (P.last_job_at > at), P.last_job_at), else_=at)
+    # nor does the day: a submit whose clock reading falls on an earlier day than the stored one (a race at
+    # midnight India time) counts toward the stored day and never resets it. ISO dates compare as text; "" (a new
+    # row) is earlier than any day.
     with session_scope() as s:
         won = s.execute(update(P).where(*conds)
-                        .values(last_job_at=last_job_at, day=today,
-                                day_count=case((P.day == today, P.day_count + 1), else_=1))
+                        .values(last_job_at=last_job_at, day=case((P.day > today, P.day), else_=today),
+                                day_count=case((P.day >= today, P.day_count + 1), else_=1))
                         .execution_options(synchronize_session=False)).rowcount
         if won:
             return
         row = s.scalar(select(P).where(P.user_id == user_id, P.site_id == site_id))
         last = _utc(row.last_job_at) if row is not None and row.last_job_at is not None else None
-        daily = row is not None and row.day == today and row.day_count >= limits.daily_cap
+        daily = row is not None and row.day >= today and row.day_count >= limits.daily_cap
+        counted_day = row.day if row is not None and row.day > today else today
     # 3. refused: daily wins when both hold
     if daily:
-        limit, wait = "daily", seconds_to_midnight(at)
+        limit, wait = "daily", _seconds_to_end_of(counted_day, at)
         reads = "one read" if limits.daily_cap == 1 else f"{limits.daily_cap} reads"
         message = (f"{site_id} allows {reads} per person a day: try again in {wait} s "
                    "(the count starts again at midnight India time)")

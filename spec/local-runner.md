@@ -184,8 +184,8 @@ POST /v2/sites/{site_id}/actions/{name}/read
   - on a `local` action called with an API key it is required: missing or blank → 422 `invalid_input`;
   - on a `local` action called from the dashboard (session) it defaults to the signed-in person (a blank value
     counts as missing).
-- **`auth`** on a local read → 422 `invalid_input`: credentials are never forwarded to a runner, which uses its own
-  browser profile (A28).
+- **`auth`** on a local read → 422 `invalid_input` whenever it is present, even `{}` (`null` counts as absent):
+  credentials are never forwarded to a runner, which uses its own browser profile (A28).
 - **`input.url`** must be a page of the action's own site, by the [same-site rule](#the-same-site-rule) below.
   Every rejection is 422 `invalid_input`, before anything is queued. What is queued in the job input's `data.url`
   is the canonical URL the rule rebuilds, not the caller's string.
@@ -908,7 +908,8 @@ PlanCall = {"method", "url", "status": int, "content_type", "response": str | nu
 `output` is an object; `session` is `"ok"` or `null`; `final_url` is a string; `calls` is a list of at most 20
 objects, each with a string `url` and an integer `status`; `stats` is an object whose `ai_calls`, when present, is
 0 ("a local plan must not call AI"). The server keeps only `method`, `url`, `status`, `content_type` and
-`response` of each `calls[]` entry (any other key is dropped). The job is stored as
+`response` of each `calls[]` entry, and only `outcomes`, `alternatives`, `targets`, `retries`, `failed_step`, `ms`
+and `ai_calls` of `stats` (any other key is dropped). The job is stored as
 `result = {"data": output, "plan_run": {"session", "final_url", "calls", "stats"}, "runner": {…}}`, after the
 server's redaction pass. `/v2` returns `data` as `output`, and `plan_run.calls` as `calls` when it is not empty.
 
@@ -966,7 +967,9 @@ An unknown key, a wrong type or an empty body is 422 `invalid_input`. Rules for 
   `cloud_problem`; else `cloud`. An explicit value that breaks the table above is 422. A learned list action with
   `"run_on": "local"` is 422. Render actions as in Phase 1, plus the `signed_in_site` refusal (A39).
 - **Recipe export/import** carries `run_on` for plan actions too; import restores it under the same rules (422 when
-  it does not fit).
+  it does not fit). A draft import (not locking) onto an action that already has a locked version only adds a draft
+  version: the action's `run_on`, implementation, connector, kind/mode/entity, seed URLs and schemas stay as they
+  are. A render recipe is refused on a site that has a sign-in (A39).
 - `Site` and `SiteSummary` gain `run_on`; `Site` also gains `has_sign_in` (bool: rule of A39) and
   `pacing` = `{"min_interval_s", "daily_cap", "limits": {"min_interval_s", "daily_cap"}}` (the effective values and
   the built-in limits). The contract of a local plan action has `"run_as": "<member email>"` in its curl body.
@@ -997,6 +1000,9 @@ POST /v1/runner/sessions/{site_id}        {"state": "ok" | "logged_out"}
 SignIn = {"site_id", "base_url", "sign_in_url", "check_url", "logged_in": <plan condition>,
           "source": "locked" | "shipped", "action": "<action name>"}
 ```
+
+Like `complete`, every Phase 2 runner endpoint authenticates the runner token in full before it reads any of the
+body: a caller without a live token gets its 401 and nothing it sent is read.
 
 `SignIn` comes from `action_plans.sign_in_descriptor` of, in order: the locked versions of the site's `local` plan
 actions (by action name), then the site's shipped plans (`site_plans/<site_id>/`, through `sites.PLAN_ACTIONS`), so
@@ -1074,7 +1080,11 @@ def reserve(user_id: str, site_id: str, limits: Limits, at: datetime | None = No
    concurrent insert is ignored).
 2. One statement: `UPDATE runner_pacing SET last_job_at = :at, day = :today, day_count = CASE WHEN day = :today
    THEN day_count + 1 ELSE 1 END WHERE user_id = :u AND site_id = :s AND (last_job_at IS NULL OR last_job_at <=
-   :at - min_interval) AND (day <> :today OR day_count < :cap)`. One row changed → allowed.
+   :at - min_interval) AND (day <> :today OR day_count < :cap)`. One row changed → allowed. The interval clause is
+   left out when the minimum interval is 0 (a submit whose clock reading is older than a concurrent winner's is not
+   refused for a limit that does not exist). `last_job_at`, `day` and `day_count` never move backwards: each `SET`
+   keeps the stored value when it is later than this reservation's, so a reservation with an earlier clock reading
+   (one that raced a winner across midnight) counts toward the stored day.
 3. No row changed → read the row and refuse: `limit: "interval"` with `retry_after_s = ceil(last_job_at +
    min_interval − at)` (at least 1), or `limit: "daily"` with the seconds to the next midnight in Asia/Kolkata;
    when both hold, `daily`. Logs `local_call_refused` with `code=runner_rate_limited`, `user_id`, `limit` and
@@ -1183,21 +1193,36 @@ naming the problem, in this order (A48):
 3. (base URLs only) a remainder after `scheme://host[:port]` that contains `//`, or the text `http:` or `https:`
    (any case) anywhere after the leading scheme → "base_url must be one address; it looks like two were pasted
    together ({the part from the second address})";
-4. a host that is not an IPv4 address in dotted-decimal form, not `localhost`, and not a name of at least two
+4. a host whose last label is letters, digits or `-` with `http` or `https` glued on its end (`example.comhttps`,
+   `example.orghttp`: what is left of a doubled paste once a form has tidied it into `https://example.comhttps/`)
+   → "base_url must be one address; it looks like two were pasted together (the host {host} ends in {https|http})".
+   Only the last label is checked, so `https://http.cat` and `https://https.example.com` pass;
+5. a host that is not an IPv4 address in dotted-decimal form, not `localhost`, and not a name of at least two
    labels whose last label is 2–63 letters or `xn--` followed by 1–59 of `[a-z0-9-]`, with no empty label →
    "base_url must have a real host name (like example.com)".
 
+Rule order: a URL that fails rule 2 gets the rule-3 message instead only when it starts with `http://` or
+`https://` and carries a second address (`https://example.comhttps://example.com`); anything else gets the syntax
+message (`https:example.com` is a syntax error, not two addresses).
+
 The site id, base URL and name are then built as before from the ASCII (IDNA) host, which is the same for every
-ASCII host. `site_id_of(url)` (the check of seed URLs, which are pages) calls `parse_base_url(url, page=True)`: rules
-1, 2 and 4 only, so a page URL may carry `//` or another address in its query.
+ASCII host (`https://bücher.de` → host `xn--bcher-kva.de`, site id `xn--bcher-kva-de`). `site_id_of(url)` (the
+check of seed URLs, which are pages) calls `parse_base_url(url, page=True)`: rules 1, 2, 4 and 5 only, so a page URL
+may carry `//` or another address in its query.
+
+The dashboard forms that take a base URL (`/app/runners` "Set up a test action" and "Onboard a site") send the
+typed string trimmed and otherwise unchanged, adding `https://` only when no scheme was typed, so the server's
+check sees the mistake as typed.
 
 Must still pass (tested): `https://www.teameverest.ngo`, `https://mybharat.gov.in`, `https://www.ivolunteer.in`,
 `https://www.smartoneblr.com`, `https://www.linkedin.com` (the seeds); `https://example.com`,
 `https://www.example.com`, `https://www.com` (→ `www-com`), `https://foo-bar.com`, `http://127.0.0.1:8765/`,
 `http://127.0.0.1:<any port>` (test fixtures), `http://Sub.Example.co.uk:8080/`, `https://karmana.in/anything`,
 `http://www.karmana.in/`, `https://www.teameverest.ngo/events?x=1`, `https://acts.org`, `https://ex.org`,
-`https://portal.example.org`, `https://other.org`, `http://www.plain.example.org:8080`, `http://localhost:5001`.
-Must be refused: `https://example.comhttps://example.com`, `https://example.com:`, `https://example.com//x`,
+`https://portal.example.org`, `https://other.org`, `http://www.plain.example.org:8080`, `http://localhost:5001`,
+`https://http.cat`, `https://https.example.com`, IDN hosts (`https://bücher.de` → `xn--bcher-kva-de`).
+Must be refused: `https://example.comhttps://example.com`, `https://example.comhttps/`, `https://example.orghttp`,
+`https://example.comhttps:`, `https://example.com:`, `https://example.com//x`,
 `https://example.com/?next=https://evil.org`, `https://user:pw@example.com`, `https://example.com\@evil.org`,
 `https://exa mple.com`, `https://intranet`, `https://example.123`, `https://example.com.`, `http://[::1]/`,
 `ftp://x`. Sites already stored are not touched (the junk `example.comhttps` row from the Phase 1 test stays
@@ -1229,24 +1254,31 @@ Common to all three:
 
 | Plan (action, entity) | Input | URL | Output (all strings or null unless stated) |
 |---|---|---|---|
-| `read_profile` (`profile`) | `profile` (required): a profile URL or the handle alone. `normalize` pattern `(?i)^(?:https?://(?:[a-z]{2,3}\.)?(?:www\.)?linkedin\.com/in/)?(?P<value>[A-Za-z0-9\-_%]{3,100})/?(?:[?#].*)?$`; example `williamhgates` | `{site.base_url}/in/{input.profile}/` | `profile_url` (template `{site.base_url}/in/{input.profile}/`), `handle`, `name` (required), `headline`, `location`, `followers`, `connections`, `about`, `current_title`, `current_company` |
-| `read_company` (`company`) | `company` (required): a company URL or its slug. `normalize` pattern `(?i)^(?:https?://(?:[a-z]{2,3}\.)?(?:www\.)?linkedin\.com/company/)?(?P<value>[A-Za-z0-9\-_%]{2,100})(?:[/?#].*)?$`; example `microsoft` | `{site.base_url}/company/{input.company}/about/` | `company_url` (template `{site.base_url}/company/{input.company}/`), `slug`, `name` (required), `tagline`, `overview`, `website`, `industry`, `company_size`, `headquarters`, `founded`, `specialties`, `followers` |
-| `search_people` (`person`) | `keywords` (required, at most 200 characters); example `product manager bangalore` | `{site.base_url}/search/results/people/?keywords={input.keywords}&origin=GLOBAL_SEARCH_HEADER` with `"encode": true` | `keywords`, `results` (`type: list`, possibly empty): `[{"name", "profile_url", "headline", "location"}]`, at most 10 |
+| `read_profile` (`profile`) | `profile` (required): a profile URL or the handle alone. `normalize` pattern `(?i)^(?:https?://(?:[a-z]{2,3}\.)?(?:www\.)?linkedin\.com/in/)?(?P<value>(?:[A-Za-z0-9\-_]\|%(?!2e\|2f\|5c)[0-9a-f]{2}){3,100})/?(?:[?#].*)?$`; example `williamhgates` | `{site.base_url}/in/{input.profile}/` | `profile_url` (template `{site.base_url}/in/{input.profile}/`), `handle`, `name` (required), `headline`, `location`, `followers`, `connections`, `about`, `current_title`, `current_company` |
+| `read_company` (`company`) | `company` (required): a company URL or its slug. `normalize` pattern `(?i)^(?:https?://(?:[a-z]{2,3}\.)?(?:www\.)?linkedin\.com/company/)?(?P<value>(?:[A-Za-z0-9\-_]\|%(?!2e\|2f\|5c)[0-9a-f]{2}){2,100})(?:[/?#].*)?$`; example `microsoft` | `{site.base_url}/company/{input.company}/about/` | `company_url` (template `{site.base_url}/company/{input.company}/`), `slug`, `name` (required), `tagline`, `overview`, `website`, `industry`, `company_size`, `headquarters`, `founded`, `specialties`, `followers` |
+| `search_people` (`person`) | `keywords` (required, at most 200 characters; `normalize` pattern `(?s)(?P<value>.+)`, so a blank value is `required`); example `product manager bangalore` | `{site.base_url}/search/results/people/?keywords={input.keywords}&origin=GLOBAL_SEARCH_HEADER` with `"encode": true` | `keywords`, `results` (`type: list`, possibly empty): `[{"name", "profile_url", "headline", "location"}]`, at most 10 |
 
 Steps and anchors (the generator writes the JSON; each target lists the alternatives in this order):
-- **read_profile**: `open` goto → `session` → `found` expect visible `main h1` | `h1.text-heading-xlarge`
+- **read_profile** (steps `open, session, found, top, scroll, about, experience, experience_group`): `open` goto →
+  `session` → `found` expect visible `main h1` | `h1.text-heading-xlarge`
   (message "LinkedIn shows no profile at that address") → `top` extract in `main`: `name` css `h1` (required);
-  `headline` css [`div.text-body-medium.break-words`, `main section div.text-body-medium`]; `location` css
-  [`span.text-body-small.inline.t-black--light.break-words`, `main section span.text-body-small`]; `followers`
-  regex `([\d,.]+[KM]?)\s+followers`; `connections` regex `(\d+\+?)\s+connections` → `about` extract (optional) in
-  `section:has(#about)`: css [`div.inline-show-more-text span[aria-hidden='true']`,
-  `div.display-flex.ph5.pv3 span[aria-hidden='true']`] → `experience` extract (optional) in
+  `headline` css [`div.text-body-medium.break-words`, `main section div.text-body-medium`,
+  `section div.text-body-medium`]; `location` css [`span.text-body-small.inline.t-black--light.break-words`,
+  `main section span.text-body-small`, `section span.text-body-small`]; `followers`
+  regex `([\d,.]+[KM]?)\s+followers`; `connections` regex `(\d+\+?)\s+connections` → `scroll` press `End`
+  (optional, settle 500 ms, timeout 3 s: LinkedIn loads the lower sections lazily) → `about` extract (optional,
+  3 s) in `section:has(#about)`: css [`div.inline-show-more-text span[aria-hidden='true']`,
+  `div.display-flex.ph5.pv3 span[aria-hidden='true']`] → `experience` extract (optional, 3 s) in
   `section:has(#experience)`: `current_title` css [`li.artdeco-list__item div.t-bold span[aria-hidden='true']`,
   `li div.t-bold span`], `current_company` css [`li.artdeco-list__item span.t-14.t-normal span[aria-hidden='true']`,
-  `li span.t-14 span`].
+  `li span.t-14 span`] → `experience_group` extract (optional, 500 ms; several roles grouped under one company) in
+  `section:has(#experience) ul > li:first-child:has(li div.t-bold)`: `current_title` css
+  [`li li div.t-bold span[aria-hidden='true']`, `li li div.t-bold span`], `current_company` css
+  [`div.t-bold span[aria-hidden='true']`, `div.t-bold span`]. Output `current_title` and `current_company` are
+  `first_of` [`vars.experience_group.…`, `vars.experience.…`].
 - **read_company**: `open` goto → `session` → `found` expect visible `main h1` (message "LinkedIn shows no company
   at that address") → `top` extract in `main`: `name` css `h1` (required); `tagline` css
-  [`p.org-top-card-summary__tagline`, `main h1 ~ p`]; `followers` regex `([\d,.]+[KM]?)\s+followers`; and by
+  [`p.org-top-card-summary__tagline`, `main h1 ~ p`, `h1 ~ p`]; `followers` regex `([\d,.]+[KM]?)\s+followers`; and by
   visible text, which is steadier than classes on the About tab: `overview` regex `Overview\s*\n\s*(.+)`, `website`
   regex `Website\s*\n\s*(\S+)`, `industry` regex `Industry\s*\n\s*(.+)`, `company_size` regex
   `Company size\s*\n\s*(.+)`, `headquarters` regex `Headquarters\s*\n\s*(.+)`, `founded` regex
@@ -1262,12 +1294,13 @@ Steps and anchors (the generator writes the JSON; each target lists the alternat
   [`div.entity-result__secondary-subtitle`, `div.t-14.t-normal:not(.t-black)`].
 
 As built:
-- **read_profile** has an optional scroll step after `top` and before `about`/`experience`, because LinkedIn loads
-  those sections lazily.
+- The profile and company `normalize` handle class `(?:[A-Za-z0-9\-_]|%(?!2e|2f|5c)[0-9a-f]{2})` (case-insensitive)
+  allows percent-escapes (non-ASCII handles) but refuses an encoded `.`, `/` or `\`, so a handle cannot climb out
+  of `/in/…/` or `/company/…/`.
 - **search_people**'s `loaded` is one `wait_for` with three alternatives (the two list selectors, or the text
-  `No results found`), and a blank (whitespace-only) `keywords` is refused as missing.
-- Every `found` check also fails on the text "This page doesn't exist" and on a URL containing `/404/` or
-  `/company/unavailable`.
+  `No results found`), and a blank (whitespace-only) `keywords` is refused as missing (`required`).
+- Every `found` check also fails on the text "This page doesn't exist" (straight or curly apostrophe) and on a URL
+  containing `/404/` (and, for `read_company`, `/company/unavailable`).
 
 ### P2.11 Dashboard
 
@@ -1442,7 +1475,7 @@ Phase 2 (A38 on).
 
 > **Assumed (A47):** The WebSocket guard (`route_web_socket`, A25) is kept for plan jobs and the sign-in tab. LinkedIn's reads do not need its realtime channel; if the human gate shows a security check or a broken page caused by it, a CDP-level guard is the follow-up.
 
-> **Assumed (A48):** `parse_base_url` refuses a base URL that `strict_url` refuses (including an empty port), one whose remainder contains `//` or a second `http:`/`https:`, and one whose host is not an IPv4 address, `localhost`, or a dotted name ending in a 2–63-letter (or `xn--`) label. Seed URLs (pages) skip the remainder rule. Every seeded and test site listed in P2.9 still passes; stored sites are not changed.
+> **Assumed (A48):** `parse_base_url` refuses a base URL that `strict_url` refuses (including an empty port), one whose remainder contains `//` or a second `http:`/`https:`, one whose last host label has `http`/`https` glued on (`example.comhttps`), and one whose host is not an IPv4 address, `localhost`, or a dotted name ending in a 2–63-letter (or `xn--`) label. Seed URLs (pages) skip the remainder rule. Every seeded and test site listed in P2.9 still passes; stored sites are not changed.
 
 > **Assumed (A49):** Removing a member from a tenant revokes all their runners in that tenant in the same request (a running job fails `runner_lost`); re-adding them does not restore a runner, they pair again.
 

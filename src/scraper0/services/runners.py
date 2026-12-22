@@ -11,6 +11,7 @@ while it waits. Tokens and pairing codes are stored as SHA-256 only and never lo
 from __future__ import annotations
 
 import json
+import math
 import re
 import secrets
 import time
@@ -49,6 +50,9 @@ LOCAL_PLAN_TIMEOUT_S = 90        # every local plan job (A54): deadline_s 135
 MAX_PLAN_CALLS = 20
 PLAN_RESULT_KEYS = {"output", "session", "final_url", "calls", "stats"}
 PLAN_CALL_KEYS = ("method", "url", "status", "content_type", "response")    # kept per calls[] entry; the rest is dropped
+PLAN_STATS_KEYS = ("outcomes", "alternatives", "targets", "retries", "failed_step", "ms", "ai_calls")   # kept in stats
+MAX_STATS_ENTRIES = 100          # a stats object or list keeps its first this-many scalar entries
+MAX_STATS_TEXT = 200             # characters kept of any text in stats (keys and values)
 SESSION_STATES = ("ok", "logged_out")
 MAX_ERROR_MESSAGE = 500
 MAX_ERROR_CODE = 64
@@ -626,6 +630,43 @@ def report_progress(runner_id: str, job_id: str, message: str | None, data: dict
         return bool(j.cancel_requested)
 
 
+def _stat_scalar(v):
+    """A scalar of a plan's stats (None, bool, int, finite float, or text cut to MAX_STATS_TEXT), or ... (dropped)."""
+    if v is None or isinstance(v, (bool, int)):
+        return v
+    if isinstance(v, float):
+        return v if math.isfinite(v) else ...
+    if isinstance(v, str):
+        return v[:MAX_STATS_TEXT]
+    return ...
+
+
+def _plan_stats(stats) -> dict:
+    """The stats of a plan result as stored: only PLAN_STATS_KEYS, each a scalar or a small flat object / list of
+    scalars (anything nested or of another type is dropped), then the server's redaction pass."""
+    out: dict = {}
+    for key in PLAN_STATS_KEYS:
+        if not isinstance(stats, dict) or key not in stats:
+            continue
+        v = stats[key]
+        if isinstance(v, dict):
+            flat = {}
+            for k, x in v.items():
+                x = _stat_scalar(x)
+                if isinstance(k, str) and x is not ...:
+                    flat[k[:MAX_STATS_TEXT]] = x
+                    if len(flat) >= MAX_STATS_ENTRIES:
+                        break
+            out[key] = flat
+        elif isinstance(v, list):
+            out[key] = [x for x in map(_stat_scalar, v) if x is not ...][:MAX_STATS_ENTRIES]
+        else:
+            v = _stat_scalar(v)
+            if v is not ...:
+                out[key] = v
+    return GENERIC.value(out)
+
+
 def _plan_result_problem(result) -> str | None:
     """Why a PlanWire is not one (P2.2 `complete` for type plan), or None."""
     extra = sorted(str(k) for k in result if k not in PLAN_RESULT_KEYS)
@@ -693,7 +734,8 @@ def complete(runner_id: str, job_id: str, result: dict, duration_ms: int) -> str
             stored = {"data": GENERIC.value(result["output"]),
                       "plan_run": {"session": result.get("session"), "final_url": GENERIC.url(result.get("final_url")),
                                    "calls": GENERIC.value([{k: c[k] for k in PLAN_CALL_KEYS if k in c}
-                                                          for c in result.get("calls") or []]), "stats": result.get("stats") or {}},
+                                                          for c in result.get("calls") or []]),
+                                   "stats": _plan_stats(result.get("stats"))},
                       "runner": block}
         if problem:
             text = f"the local runner sent a result of the wrong shape: {problem}"

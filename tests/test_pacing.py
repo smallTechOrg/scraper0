@@ -211,3 +211,37 @@ def test_an_older_clock_reading_at_no_interval_is_allowed_and_last_job_at_never_
     r = row(site_id="example-com")
     assert r.day_count == 2
     assert pacing._utc(r.last_job_at) == later
+
+
+def test_an_earlier_day_never_moves_the_day_back_nor_resets_its_count(people):
+    """A submit whose clock reading falls on the day before the stored one (a race at midnight India time) counts
+    toward the stored day: it never wipes that day's count."""
+    loose = Limits(0, 100000)
+    pacing.reserve("u_asha", "example-com", loose, datetime(2030, 1, 1, 0, 0, tzinfo=UTC))     # 05:30 IST Jan 1
+    pacing.reserve("u_asha", "example-com", loose, datetime(2029, 12, 31, 0, 0, tzinfo=UTC))   # 05:30 IST Dec 31
+    r = row(site_id="example-com")
+    assert (r.day, r.day_count) == ("2030-01-01", 2)
+    # a later day still starts a fresh count
+    pacing.reserve("u_asha", "example-com", loose, datetime(2030, 1, 1, 18, 30, tzinfo=UTC))   # 00:00 IST Jan 2
+    r = row(site_id="example-com")
+    assert (r.day, r.day_count) == ("2030-01-02", 1)
+
+
+def test_the_daily_cap_holds_across_the_midnight_race(people):
+    cap = Limits(0, 2)
+    after = datetime(2026, 12, 22, 18, 30, 0, tzinfo=UTC)          # 00:00 Dec 23 in Asia/Kolkata
+    before = after - timedelta(milliseconds=1)                     # 23:59:59.999 Dec 22
+    pacing.reserve("u_asha", "example-com", cap, after)
+    pacing.reserve("u_asha", "example-com", cap, before)           # counted toward Dec 23: 2 of 2
+    r = row(site_id="example-com")
+    assert (r.day, r.day_count) == ("2026-12-23", 2)
+    # the cap is full: an earlier-day reading cannot slip past it by "starting" its own day
+    e = refused(lambda: pacing.reserve("u_asha", "example-com", cap, before))
+    assert e.extra["limit"] == "daily"
+    assert e.extra["retry_after_s"] == 86401                       # to the midnight that ends Dec 23 (rounded up)
+    e = refused(lambda: pacing.reserve("u_asha", "example-com", cap, after + timedelta(seconds=1)))
+    assert e.extra == {"retry_after_s": 86399, "limit": "daily"}
+    r = row(site_id="example-com")
+    assert (r.day, r.day_count) == ("2026-12-23", 2)               # refusals count nothing
+    pacing.reserve("u_asha", "example-com", cap, after + timedelta(days=1))
+    assert (row(site_id="example-com").day, row(site_id="example-com").day_count) == ("2026-12-24", 1)

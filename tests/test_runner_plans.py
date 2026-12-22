@@ -159,6 +159,48 @@ def test_plan_result_is_stored_redacted_and_sets_the_session(asha, world):
     assert listed[SITE]["state"] == "ok"
 
 
+def test_plan_stats_are_stored_filtered_small_and_redacted(asha):
+    job_id = submit_plan(asha)
+    asha.claim()
+    wire = copy.deepcopy(WIRE)
+    wire["stats"] = {"outcomes": {"open": "ok", "top": "failed", "nested": {"deep": 1}, "csrfToken": CSRF},
+                     "alternatives": {"top": 2}, "targets": ["a" * 500, 3, {"x": 1}, None],
+                     "retries": {"open": 1}, "failed_step": "top", "ms": 1200, "ai_calls": 0,
+                     "html": "<html>a page</html>", "cookies": {"li_at": "AQEDAT"}, "extra": 1,
+                     "note": f"token {CSRF}"}
+    wire["stats"]["outcomes"].update({f"s{i}": "ok" for i in range(300)})
+    r = complete(asha, job_id, wire)
+    assert r.status_code == 200 and r.json()["data"]["status"] == "succeeded", r.text
+    stats = job_row(job_id).result["plan_run"]["stats"]
+    assert set(stats) == {"outcomes", "alternatives", "targets", "retries", "failed_step", "ms", "ai_calls"}
+    assert stats["outcomes"]["open"] == "ok" and stats["outcomes"]["top"] == "failed"
+    assert "nested" not in stats["outcomes"]                           # nothing nested is kept
+    assert stats["outcomes"]["csrfToken"] == "[redacted]"              # the server's redaction pass
+    assert len(stats["outcomes"]) == runners.MAX_STATS_ENTRIES
+    assert stats["targets"] == ["a" * runners.MAX_STATS_TEXT, 3, None]
+    assert (stats["alternatives"], stats["retries"]) == ({"top": 2}, {"open": 1})
+    assert (stats["failed_step"], stats["ms"], stats["ai_calls"]) == ("top", 1200, 0)
+    dumped = json.dumps(job_row(job_id).result)
+    assert CSRF not in dumped and "AQEDAT" not in dumped and "<html>" not in dumped
+
+
+def test_plan_stats_missing_or_odd_values_store_an_empty_or_partial_object(asha):
+    job_id = submit_plan(asha)
+    asha.claim()
+    wire = copy.deepcopy(WIRE)
+    del wire["stats"]
+    assert complete(asha, job_id, wire).status_code == 200
+    assert job_row(job_id).result["plan_run"]["stats"] == {}
+    job_id = submit_plan(asha)
+    asha.claim()
+    wire = copy.deepcopy(WIRE)
+    wire["stats"] = {"ms": 1.5, "failed_step": "x", "retries": True,
+                     "outcomes": "fine"}
+    assert complete(asha, job_id, wire).status_code == 200
+    assert job_row(job_id).result["plan_run"]["stats"] == {"ms": 1.5, "failed_step": "x", "retries": True,
+                                                            "outcomes": "fine"}
+
+
 def test_plan_without_a_session_step_leaves_sessions_alone(asha):
     job_id = submit_plan(asha)
     asha.claim()
@@ -353,6 +395,20 @@ def test_report_session(asha, world):
     for body in ({"state": "maybe"}, {}):                               # the token is checked before the body
         r = TestClient(world["app"]).post(f"/v1/runner/sessions/{SITE}", json=body)
         assert r.status_code == 401, body
+    for raw in (b"{not json", b"[]", b'"x"', b"\xff\xfe", b""):          # ... even a body that is not an object
+        r = TestClient(world["app"]).post(f"/v1/runner/sessions/{SITE}", content=raw,
+                                          headers={"content-type": "application/json"})
+        assert r.status_code == 401, raw
+        r = TestClient(world["app"]).post(f"/v1/runner/sessions/{SITE}", content=raw,
+                                          headers={"authorization": "Bearer s0r_nope"})
+        assert r.status_code == 401, raw
+    for raw in (b"{not json", b"[]", b'"x"'):                          # a live token: then the body is checked
+        r = asha.http.post(f"/v1/runner/sessions/{SITE}", content=raw, headers={"content-type": "application/json"})
+        assert r.status_code == 422 and err(r) == "invalid_input", raw
+    r = asha.http.post(f"/v1/runner/sessions/{SITE}", content=b"")      # an empty body is {}: no state
+    assert r.status_code == 422 and err(r) == "invalid_input"
+    r = asha.http.post(f"/v1/runner/sessions/{SITE}", content=b" " * (65 * 1024))
+    assert r.status_code == 413
 
 
 def complete_one(runner: Paired) -> str:

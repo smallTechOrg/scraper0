@@ -22,6 +22,7 @@ from scraper0.services.sites import SiteError
 router = APIRouter(prefix="/v1")
 
 MAX_RESULT_BYTES = 10 * 1024 * 1024      # a `complete` body over this is refused (413)
+MAX_SMALL_BODY_BYTES = 64 * 1024        # any other authenticated runner body read after its 401 check
 PAIR_ATTEMPTS, PAIR_WINDOW_S = 10, 600   # per client IP
 
 
@@ -65,20 +66,22 @@ def _runner_id(request: Request, body: dict | None = None, seen: bool = True) ->
         return r.id
 
 
-async def _read_capped(request: Request) -> dict:
-    """A JSON object body, refused with 413 as soon as it passes the cap (never buffered beyond it)."""
-    too_large = APIError(413, "payload_too_large", "the result is larger than 10 MB")
+async def _read_capped(request: Request, cap: int = MAX_RESULT_BYTES, what: str = "the result is larger than 10 MB",
+                       empty: bytes = b"null") -> dict:
+    """A JSON object body, refused with 413 as soon as it passes the cap (never buffered beyond it). An empty body
+    parses as `empty`."""
+    too_large = APIError(413, "payload_too_large", what)
     declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > MAX_RESULT_BYTES:
+    if declared.isdigit() and int(declared) > cap:
         raise too_large
     chunks, size = [], 0
     async for chunk in request.stream():
         size += len(chunk)
-        if size > MAX_RESULT_BYTES:
+        if size > cap:
             raise too_large
         chunks.append(chunk)
     try:
-        body = json.loads(b"".join(chunks) or b"null")
+        body = json.loads(b"".join(chunks) or empty)
     except (ValueError, UnicodeDecodeError):
         raise APIError(422, "invalid_input", "the body must be JSON") from None
     if not isinstance(body, dict):
@@ -92,6 +95,13 @@ async def _authed_result(request: Request) -> tuple[str, dict]:
     reads and holds none of what it sent."""
     runner_id = await run_in_threadpool(_runner_id, request)
     return runner_id, await _read_capped(request)
+
+
+async def _authed_small_body(request: Request) -> tuple[str, dict]:
+    """A small runner call: (runner id, JSON object body; an empty body is {}). Authenticated in full before any of
+    the body is read, so an anonymous caller gets its 401 whatever it sent (never a 422 for a malformed body)."""
+    runner_id = await run_in_threadpool(_runner_id, request)
+    return runner_id, await _read_capped(request, MAX_SMALL_BODY_BYTES, "the body is larger than 64 KB", b"{}")
 
 
 # ------------------------------------------------------------------ runner protocol v1
@@ -168,10 +178,10 @@ def sign_in_info(site_id: str, request: Request):
 
 
 @router.post("/runner/sessions/{site_id}")
-def report_session(site_id: str, request: Request, body: dict | None = Body(None)):
+def report_session(site_id: str, authed: tuple[str, dict] = Depends(_authed_small_body)):
     """`agent login` reports the sign-in state of the runner's profile on a site → the runner's sessions."""
-    runner_id = _runner_id(request)                          # 401 before any check of the body
-    state = (body or {}).get("state")
+    runner_id, body = authed                                 # 401 before any of the body is read
+    state = body.get("state")
     if state not in runners.SESSION_STATES:
         raise APIError(422, "invalid_input", "state must be \"ok\" or \"logged_out\"")
     info = _call(runners.sign_in_for_site, site_id)          # 404 site_not_onboarded | sign_in_unknown

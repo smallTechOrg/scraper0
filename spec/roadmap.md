@@ -359,7 +359,7 @@ does wait is running some tests: B's tests need A, C and R landed; D's need R an
 |---|---|---|
 | **R. redaction + core hygiene** | `src/scraper0/core/redact.py` (new), `src/scraper0/core/urls.py` (new), `src/scraper0/core/__init__.py`, `src/scraper0/core/fetch.py`, `src/scraper0/core/render.py`, `tests/test_redact.py` (new), `tests/test_core_imports.py` (new) | none |
 | **C. plan runtime** | `src/scraper0/core/action_plans.py`, `tests/test_action_plans_local.py` (new) | none |
-| **A. runner server** | `src/scraper0/db/models.py`, `migrations/versions/0006_local_plans.py` (new), `src/scraper0/services/pacing.py` (new), `src/scraper0/services/runners.py`, `src/scraper0/api/routes_runner.py`, `src/scraper0/api/routes_tenant.py`, `tests/test_runner_plans.py` (new), `tests/test_pacing.py` (new) | contracts of C (`sign_in_descriptor`) and R (`redact.GENERIC`); reads B's `sites.PLAN_ACTIONS` (5-tuples, below) |
+| **A. runner server** | `src/scraper0/db/models.py`, `migrations/versions/0006_local_plans.py` (new), `src/scraper0/services/pacing.py` (new), `src/scraper0/services/runners.py`, `src/scraper0/api/routes_runner.py`, `src/scraper0/api/routes_tenant.py`, `migrations/env.py` (SQLite `PRAGMA foreign_keys=OFF`, P2.6), `tests/test_runner_plans.py` (new), `tests/test_pacing.py` (new), `tests/test_migrations_data.py` (new, added by the audit) | contracts of C (`sign_in_descriptor`) and R (`redact.GENERIC`); reads B's `sites.PLAN_ACTIONS` (5-tuples, below) |
 | **B. v2 sites, settings and calls** | `src/scraper0/services/sites.py`, `src/scraper0/services/site_calls.py`, `src/scraper0/services/site_runs.py`, `src/scraper0/services/recipe_export.py`, `src/scraper0/api/routes_v2.py`, `tests/test_local_plans.py` (new), `tests/test_base_url.py` (new) | A (columns, `pacing`, `runners` functions below), C (`local_problem`, `cloud_problem`, `has_session`, `static_goto_urls`, `check_inputs` with `normalize`), R (`core.urls`) |
 | **D. agent** | `src/scraper0/agent/browser.py`, `src/scraper0/agent/loop.py`, `src/scraper0/agent/client.py`, `src/scraper0/agent/wire.py`, `src/scraper0/agent/cli.py`, `src/scraper0/agent/plans.py` (new), `README.md`, `tests/runner_fake.py`, `tests/test_agent.py`, `tests/test_agent_plans.py` (new), `tests/test_agent_redaction.py` (new) | R (`core.redact`, `core.urls`), C (`ActionRunner.run_in_context`, `LocalStop`, `check_condition`, `local_problem`) |
 | **L. LinkedIn plans + fixture** | `src/scraper0/site_plans/linkedin-com/read_profile.json` (new), `src/scraper0/site_plans/linkedin-com/read_company.json` (new), `src/scraper0/site_plans/linkedin-com/search_people.json` (new), `tests/fake_linkedin.py` (new), `tests/test_linkedin_plans.py` (new), `tests/test_local_plans_browser.py` (new, `browser` marker) | C (plan language); D (`LocalBrowser.run_plan`, `sign_in`) and A, B for its browser tests |
@@ -437,7 +437,9 @@ and `runner_busy` for one with a running job. `tests/test_pacing.py`: interval, 
 rollover, `retry_after_s` and `limit` values, one person counted across two tenants, `check_setting` (looser or
 out-of-range values, booleans and unknown keys refused; `null` resets); concurrency: two threads behind a barrier
 with a 20 s interval → exactly one reserved; ten threads with interval 0 and cap 3 → exactly three (the suite's
-Postgres pass runs the same tests on Postgres).
+Postgres pass runs the same tests on Postgres). `tests/test_migrations_data.py` (added by the audit): on a scratch
+SQLite file, rows in the children of `sites` survive `upgrade head`, `downgrade 0005` and `upgrade head` again (a
+batch rebuild of `sites` must not cascade-delete them).
 
 **Slice B: what it builds.** P2.2 "Calling a local plan" (`site_calls._read_local` for plans, the check order, the
 `calls` field, `Retry-After`), P2.3 (both `PATCH` endpoints, the create, lock and import rules, `Site.run_on`,
@@ -556,7 +558,9 @@ uv run pytest -q \
   --deselect tests/test_api.py::test_api_keys_and_isolation \
   --deselect tests/test_api.py::test_refresh_items_and_change_feed \
   --deselect tests/test_api.py::test_ai_unavailable_is_reported_not_silent
-uv run pytest -q tests/test_redact.py tests/test_agent_redaction.py tests/test_core_imports.py   # named: must pass
+uv run pytest -q tests/test_redact.py tests/test_agent_redaction.py tests/test_core_imports.py \
+  tests/test_migrations_data.py tests/test_local_plans_e2e.py tests/test_base_url.py \
+  tests/test_local_plans.py tests/test_pacing.py tests/test_runner_plans.py    # named: must pass
 
 # 3. real Chromium: the new browser tests, then every browser test (Phase 1's included)
 uv run playwright install chromium
@@ -622,7 +626,9 @@ Ctrl-C on anything but the agent.
    out**. Stop the runner, run `agent login` again, start the runner, and reads work again.
 9. **Base URL bug.** As an admin, in **Set up a test action**, enter `https://example.comhttps://example.com`:
    refused with "base_url must be one address; it looks like two were pasted together", and no site is created.
-   `https://example.com:` is refused too; `https://example.com` still works.
+   `https://example.comhttps/` is refused the same way ("the host example.comhttps ends in https"), and
+   `https://example.com:` is refused too; `https://example.com` and `https://http.cat` still work. **Onboard a
+   site** behaves the same.
 10. **Watch for** (A47, A52): a LinkedIn security check that a normal Chrome window does not get, or a read that
     returns `null` where the page clearly shows a value. Either is a finding for the next draft version (an edited
     plan in `src/scraper0/site_plans/linkedin-com/` becomes a new draft on the next server start), not a reason
@@ -712,3 +718,7 @@ push transport (websocket or Pub/Sub) if polling latency ever matters; a package
   check on LinkedIn (A47).
 - **Junk sites created before P2.9** (the `example.comhttps` row from the Phase 1 test) stay in the database; there
   is no delete-site endpoint, and adding one is not part of this capability.
+- **`lock_version` does not copy a version's `run_on` or implementation onto the action** (pre-existing): only the
+  lock check of P2.3 keeps a locked version and its action from disagreeing.
+- **Redaction gaps:** double-encoded query values and secret-looking path segments are not covered by
+  [P2.1](local-runner.md#p21-what-leaves-the-machine-redaction).

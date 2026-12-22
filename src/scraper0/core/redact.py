@@ -12,7 +12,8 @@ Rules (spec/local-runner.md, P2.1). The binding decision is STRIP ON THE MACHINE
    `ajax%3A`, `ajax&#58;`, `ajax&#x3a;`, `ajax\\u003a`) and `AQ[A-Z]…` (li_at-style) blobs;
 3. `name=value` pairs, JSON-style `"name": "value"` pairs (quotes as `"`, `\\"`, `&quot;`, `&#34;`, `&#x22;`,
    `\\u0022`, single quotes alike), `name%3Dvalue` (URL-encoded, in free text) and `name: token` (header-dump
-   style; token-shaped, see _is_token) with a secret name: the WHOLE value goes, even when part of it was already
+   style: a STRONG name (_is_strong_name) loses any non-empty value, a weak one only a token-shaped value, see
+   _is_token) with a secret name: the WHOLE value goes, even when part of it was already
    replaced; `Cookie:`/`Set-Cookie:`/`Authorization:` header lines lose everything after the colon (an
    authorization scheme word is kept). A harmless value is searched for pairs inside it, at most _MAX_DEPTH levels
    deep (deeper: MARK);
@@ -262,14 +263,66 @@ def _is_token(core: str) -> bool:
     return _CASE_TURN.search(core) is not None
 
 
+# The `name: value` rule (free text) has two strengths. A STRONG name loses any non-empty value; a WEAK name (a
+# secret name that is not strong, or a plain-word strong name with another word before it on the line: `My session:`)
+# only a token-shaped one (_is_token). Names are compared normalised: `__Secure-`/`__Host-` dropped, camelCase split,
+# lower-cased, `-` `.` and space as `_` (`csrfToken` = `csrf_token`, `X-Li-Identity` = `x_li_identity`).
+_STRONG_NAMES = frozenset({
+    "token", "authorization", "proxy_authorization", "cookie", "set_cookie", "session", "sessionid", "session_id",
+    "password", "passwd", "secret", "api_key", "apikey", "access_token", "refresh_token", "id_token", "li_at",
+    "jsessionid", "li_rm", "bcookie", "bscookie", "x_li_identity",
+})
+_STRONG_SUFFIXES = ("_token", "_secret", "_password", "_passwd", "_apikey", "_api_key", "_sessionid", "_session_id")
+# Strong names that are also ordinary English words: weak when the label has another word before them.
+_PLAIN_WORD_NAMES = frozenset({"token", "session", "password", "passwd", "secret", "cookie", "authorization"})
+_SEP = re.compile(r"[-. ]+")
+# `Authorization: <scheme> <credentials>` anywhere in a line: the scheme word stays, the credentials go.
+_AFTER_SCHEME = re.compile(r"[ \t]+\S")
+_AUTH_INLINE = re.compile(r"(?i)(?<![\w$.\-])((?:proxy-)?authorization[ \t]*:[ \t]*[A-Za-z][\w-]*[ \t]+)(\S+)")
+
+
+def _auth_inline_sub(m: re.Match) -> str:
+    cred = m.group(2)
+    core = cred.rstrip(".,;)")
+    return m.group(0) if core == MARK else m.group(1) + MARK + cred[len(core):]
+_WORD_BEFORE = re.compile(r"[A-Za-z0-9][ \t]+\Z")
+
+
+@functools.lru_cache(maxsize=4096)
+def _norm_name(name: str) -> str:
+    return _SEP.sub("_", _CAMEL.sub("_", _PREFIX.sub("", name.strip()))).lower()
+
+
+_STRONG_NAMES = _STRONG_NAMES | frozenset(_norm_name(n) for n in _EXACT_NAMES)
+
+
+@functools.lru_cache(maxsize=4096)
+def _is_strong_name(name: str) -> bool:
+    """A name whose `name: value` loses any non-empty value (see _STRONG_NAMES)."""
+    n = _norm_name(name)
+    if not n:
+        return False
+    if n in _STRONG_NAMES or n.endswith(_STRONG_SUFFIXES):
+        return True
+    joined = _NOT_ALNUM.sub("", n)
+    return "csrf" in joined or "xsrf" in joined
+
+
 def _colon_sub(m: re.Match) -> str:
     value = m.group(4)
     core = value.rstrip(".:")
-    if core == MARK or not is_secret_name(m.group(2)):
+    name = m.group(2)
+    if not core or core == MARK or not is_secret_name(name):
         return m.group(0)
-    if MARK not in core and not _is_token(core):
+    strong = _is_strong_name(name)
+    if strong and not m.group(1) and _norm_name(name) in _PLAIN_WORD_NAMES:
+        # `My session: Introduction to AI`: the label is several words, so the name is a word in prose
+        strong = _WORD_BEFORE.search(m.string, max(0, m.start() - 64), m.start()) is None
+    if not strong and MARK not in core and not _is_token(core):
         return m.group(0)
-    return m.group(1) + m.group(2) + m.group(1) + m.group(3) + MARK + value[len(core):]
+    if strong and _norm_name(name).endswith("authorization") and _AFTER_SCHEME.match(m.string, m.end()):
+        return m.group(0)                       # `Authorization: Bearer x`: the scheme word stays, _AUTH_INLINE
+    return m.group(1) + name + m.group(1) + m.group(3) + MARK + value[len(core):]
 
 
 def _header_line_sub(m: re.Match) -> str:
@@ -296,6 +349,8 @@ def _pairs(s: str, depth: int = 0) -> str:
         for rx in _JSON_PAIRS:
             s = rx.sub(_json_sub, s)
         s = _COLON_PAIR.sub(_colon_sub, s)
+        if "uthorization" in s or "UTHORIZATION" in s:
+            s = _AUTH_INLINE.sub(_auth_inline_sub, s)
         s = _HEADER_LINE.sub(_header_line_sub, s)
     return s
 
