@@ -1,0 +1,598 @@
+"""Local runners (spec/local-runner.md): the registry and pairing, and the runner protocol's job handling.
+
+A runner is an agent on a person's machine. It pairs with a one-time code, then polls `claim` for the jobs queued
+for that person in that tenant, runs them in its own Chrome profile and reports back. A local job is an ordinary
+`jobs` row with `runner_user_id` set; it is never dispatched to a worker.
+
+Every job state change here is one conditional UPDATE (`… WHERE status = …`), so a job reaches exactly one final
+state whoever gets there first: the runner, the waiting /v2 request, or the tick. No function holds a DB session
+while it waits. Tokens and pairing codes are stored as SHA-256 only and never logged.
+"""
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import time
+from datetime import datetime, timedelta, timezone
+
+import structlog
+from sqlalchemy import exists, select, update
+from sqlalchemy.orm import aliased
+
+from scraper0.config import get_settings
+from scraper0.core.crypto import sha256, token
+from scraper0.db.models import Job, JobEvent, Membership, Runner, Tenant, User, now
+from scraper0.db.session import session_scope
+from scraper0.jobs import runner as job_runner
+from scraper0.services.sites import SiteError, _encodable
+
+log = structlog.get_logger(__name__)
+
+TOKEN_PREFIX = "s0r_"
+PROTOCOL = 1
+MIN_PROTOCOL = 1
+RUNNER_UNAVAILABLE = {"runner_offline", "runner_busy", "runner_lost", "runner_needs_login"}   # → 503 in /v2
+
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"    # 32 characters: no I, O, 0, 1
+CODE_LENGTH = 10
+DEFAULT_NAME = "Local runner"
+POLL_INTERVAL_S = 3
+HEARTBEAT_INTERVAL_S = 10
+SEEN_WRITE_INTERVAL_S = 10       # last_seen_at is written at most this often
+MAX_CLAIM_WAIT_S = 25            # under the dashboard proxy's 30 s limit
+CLAIM_RECHECK_S = 1.0            # a waiting claim re-checks about once a second
+DEADLINE_MARGIN_S = 45           # RunnerJob.deadline_s = the job's own timeout_s + this (75 → 120)
+MAX_RENDER_REQUESTS = 60
+MAX_ERROR_MESSAGE = 500
+MAX_ERROR_CODE = 64
+MAX_EVIDENCE_BYTES = 256 * 1024
+MAX_EMAIL_CHARS = 320
+
+MESSAGES = {
+    "runner_offline": "the local runner is offline: start it with `scraper0 agent run`",
+    "runner_busy": "the local runner is busy with another job: try again when it has finished",
+    "runner_lost": "the local runner stopped reporting while it ran the job",
+}
+
+
+def _aware(dt: datetime) -> datetime:
+    # SQLite returns naive datetimes; everything we store is UTC
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return _aware(dt).isoformat() if dt else None
+
+
+def settings_public() -> dict:
+    """`Settings` of the protocol: what the agent needs to pace itself."""
+    return {"poll_interval_s": POLL_INTERVAL_S, "heartbeat_interval_s": HEARTBEAT_INTERVAL_S,
+            "online_window_s": get_settings().runner_online_window_s, "protocol": PROTOCOL}
+
+
+# ------------------------------------------------------------------ text a caller sent
+
+def storable(value) -> bool:
+    """Whether a string can be stored and sent. A lone surrogate (JSON carries one as "\\ud800") cannot: it
+    raises UnicodeEncodeError at the database bind, which would be a 500."""
+    return isinstance(value, str) and _encodable(value)
+
+
+def check_text(**fields) -> None:
+    """SiteError(422, "invalid_input") for the first named value that is a string and is not valid text. Other
+    types pass: each caller checks its own types."""
+    for field, value in fields.items():
+        if isinstance(value, str) and not _encodable(value):
+            raise SiteError(422, "invalid_input", f"{field} must be valid text (it has a character that cannot be "
+                                                  f"stored)")
+
+
+def scrub(value):
+    """The value with every lone surrogate in its strings (and its dict keys) replaced by U+FFFD, through dicts
+    and lists. For what must be stored whatever it holds: a failure report, a page's HTML."""
+    if isinstance(value, str):
+        if value.isascii() or _encodable(value):
+            return value
+        return "".join("\ufffd" if 0xD800 <= ord(c) <= 0xDFFF else c for c in value)
+    if isinstance(value, dict):
+        return {scrub(k): scrub(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [scrub(v) for v in value]
+    return value
+
+
+# ------------------------------------------------------------------ pairing
+
+def normalise_code(code: str | None) -> str:
+    """Upper-cased, with the dash (and any space) removed: what the hash is taken of."""
+    return re.sub(r"[\s-]", "", code if isinstance(code, str) else "").upper()
+
+
+def _new_code() -> tuple[str, str]:
+    """→ (hash, the code as shown "XXXXX-XXXXX"). One byte picks one of 32 characters, so there is no bias."""
+    raw = "".join(CODE_ALPHABET[b & 31] for b in secrets.token_bytes(CODE_LENGTH))
+    return sha256(raw), f"{raw[:5]}-{raw[5:]}"
+
+
+def _clean_name(name: str | None) -> str | None:
+    name = name.strip()[:100] if isinstance(name, str) else ""
+    return name or None
+
+
+def create_pairing(s, tenant_id: str, user_id: str, name: str | None = None) -> tuple[Runner, str, datetime]:
+    """A pairing code for this person's own runner in this tenant → (runner, code "XXXXX-XXXXX", expires_at).
+    A pending or expired runner of theirs is reused with a new code. SiteError(409, "runner_exists") when they
+    already have a paired one; SiteError(422, "invalid_input") for a name that is not valid text."""
+    check_text(name=name)
+    # serialise concurrent creates for one person (Postgres; SQLite has a single writer anyway)
+    s.execute(select(User.id).where(User.id == user_id).with_for_update())
+    live = s.scalars(select(Runner).where(Runner.tenant_id == tenant_id, Runner.user_id == user_id,
+                                          Runner.revoked_at.is_(None)).order_by(Runner.created_at)).all()
+    if any(r.token_hash for r in live):
+        raise SiteError(409, "runner_exists", "you already have a paired local runner in this workspace: "
+                                              "revoke it first")
+    code_hash, shown = _new_code()
+    expires = now() + timedelta(seconds=get_settings().runner_pairing_ttl_s)
+    name = _clean_name(name)
+    if live:
+        r = live[0]
+        r.pairing_code_hash, r.pairing_expires_at = code_hash, expires
+        if name:
+            r.name = name
+    else:
+        r = Runner(tenant_id=tenant_id, user_id=user_id, name=name or DEFAULT_NAME, pairing_code_hash=code_hash,
+                   pairing_expires_at=expires, sessions={})
+        s.add(r)
+    s.flush()
+    return r, shown, expires
+
+
+def _is_member(s, user: User | None, tenant_id: str) -> bool:
+    """The person may still act in the tenant: a member, or a platform admin (who can act in any tenant)."""
+    if user is None:
+        return False
+    return user.is_platform_admin or s.get(Membership, (user.id, tenant_id)) is not None
+
+
+def pair(code: str, name: str | None, platform: str, agent_version: str) -> dict:
+    """Trade a pairing code for the runner token → the /pair "data". The code is single use; an unknown, used,
+    expired or revoked code gets one answer: SiteError(404, "pairing_code_invalid")."""
+    invalid = SiteError(404, "pairing_code_invalid", "this pairing code is not valid: it may have been used or "
+                                                     "have expired. Create a new one in Local runners.")
+    check_text(code=code, name=name, platform=platform, agent_version=agent_version)
+    norm = normalise_code(code)
+    if len(norm) != CODE_LENGTH:
+        raise invalid
+    code_hash = sha256(norm)
+    raw = TOKEN_PREFIX + token(30)
+    at = now()
+    with session_scope() as s:
+        r = s.scalar(select(Runner).where(Runner.pairing_code_hash == code_hash))
+        if (r is None or r.revoked_at is not None or r.token_hash is not None or r.pairing_expires_at is None
+                or _aware(r.pairing_expires_at) <= at):
+            raise invalid
+        tenant, user = s.get(Tenant, r.tenant_id), s.get(User, r.user_id)
+        if tenant is None or not _is_member(s, user, r.tenant_id):
+            raise invalid
+        values = {"pairing_code_hash": None, "pairing_expires_at": None, "token_hash": sha256(raw),
+                  "token_prefix": raw[:10], "paired_at": at, "last_seen_at": None,
+                  "platform": str(platform or "")[:64], "agent_version": str(agent_version or "")[:32]}
+        if _clean_name(name):
+            values["name"] = _clean_name(name)
+        # single use: of two requests with the same code, only one finds the hash still there
+        won = s.execute(update(Runner).where(Runner.id == r.id, Runner.pairing_code_hash == code_hash,
+                                             Runner.token_hash.is_(None), Runner.revoked_at.is_(None))
+                        .values(**values)).rowcount
+        if not won:
+            raise invalid
+        data = {"runner_id": r.id, "token": raw, "name": values.get("name", r.name),
+                "tenant": {"id": tenant.id, "slug": tenant.slug, "name": tenant.name},
+                "account": {"email": user.email, "name": user.name}, "settings": settings_public()}
+        ids = {"runner_id": r.id, "tenant_id": tenant.id, "user_id": user.id}
+    log.info("runner_paired", **ids)
+    return data
+
+
+# ------------------------------------------------------------------ token auth, status, public view
+
+def runner_for_token(s, raw: str | None) -> Runner:
+    """The runner a bearer token belongs to. SiteError 401 invalid_runner_token (unknown) | 401 runner_revoked
+    (revoked, or its person is no longer a member of the tenant) | 403 tenant_suspended."""
+    if not raw or not isinstance(raw, str) or not raw.startswith(TOKEN_PREFIX):
+        raise SiteError(401, "invalid_runner_token", "invalid runner token: pair this machine again")
+    r = s.scalar(select(Runner).where(Runner.token_hash == sha256(raw)))
+    if r is None:
+        raise SiteError(401, "invalid_runner_token", "invalid runner token: pair this machine again")
+    tenant = s.get(Tenant, r.tenant_id)
+    if r.revoked_at is not None or tenant is None or not _is_member(s, s.get(User, r.user_id), r.tenant_id):
+        raise SiteError(401, "runner_revoked", "this runner was revoked: pair this machine again")
+    if tenant.status != "active":
+        raise SiteError(403, "tenant_suspended", "this tenant is suspended")
+    return r
+
+
+def _seen_interval_s() -> float:
+    # at most once per 10 s, and always well inside the online window (tests and demos shorten the window)
+    return min(float(SEEN_WRITE_INTERVAL_S), get_settings().runner_online_window_s / 3)
+
+
+def mark_seen(s, r: Runner, at: datetime | None = None) -> None:
+    """Record that the runner called (throttled write). Every authenticated runner call but GET /v1/runner/me."""
+    at = at or now()
+    if r.last_seen_at is None or (at - _aware(r.last_seen_at)).total_seconds() >= _seen_interval_s():
+        r.last_seen_at = at
+
+
+def status_of(r: Runner, at: datetime | None = None) -> str:
+    """pending | expired | online | offline | revoked."""
+    at = at or now()
+    if r.revoked_at is not None:
+        return "revoked"
+    if not r.token_hash:
+        live = r.pairing_expires_at is not None and _aware(r.pairing_expires_at) > at
+        return "pending" if live else "expired"
+    window = timedelta(seconds=get_settings().runner_online_window_s)
+    if r.last_seen_at is not None and at - _aware(r.last_seen_at) <= window:
+        return "online"
+    return "offline"
+
+
+def is_busy(s, runner_id: str) -> bool:
+    return s.scalar(select(Job.id).where(Job.runner_id == runner_id, Job.status == "running").limit(1)) is not None
+
+
+def runner_public(s, r: Runner, viewer_user_id: str | None) -> dict:
+    u = s.get(User, r.user_id)
+    return {"id": r.id, "name": r.name,
+            "account": {"user_id": r.user_id, "email": u.email if u else "", "name": u.name if u else ""},
+            "mine": bool(viewer_user_id) and r.user_id == viewer_user_id,
+            "status": status_of(r), "busy": is_busy(s, r.id),
+            "platform": r.platform or "", "agent_version": r.agent_version or "", "token_prefix": r.token_prefix,
+            "created_at": _iso(r.created_at), "paired_at": _iso(r.paired_at), "last_seen_at": _iso(r.last_seen_at),
+            "sessions": r.sessions or {}}
+
+
+def identity(s, r: Runner) -> dict:
+    """The tenant and account a runner acts as (GET /v1/runner/me)."""
+    t, u = s.get(Tenant, r.tenant_id), s.get(User, r.user_id)
+    return {"runner_id": r.id, "name": r.name, "status": status_of(r),
+            "tenant": {"id": t.id, "slug": t.slug, "name": t.name},
+            "account": {"email": u.email, "name": u.name},
+            "settings": settings_public(), "server_time": now().isoformat()}
+
+
+def revoke(s, r: Runner) -> None:
+    """Revoke a runner: its next call answers 401 runner_revoked, and a job it was running fails as runner_lost."""
+    if r.revoked_at is not None:
+        return
+    r.revoked_at = now()
+    r.pairing_code_hash = r.pairing_expires_at = None     # a pending code can no longer be used
+    s.flush()
+    running = s.scalars(select(Job.id).where(Job.runner_id == r.id, Job.status == "running")).all()
+    for job_id in running:
+        _finish(s, job_id, "running", "failed", "runner_lost", "the local runner was revoked while it ran the job")
+    log.info("runner_revoked", runner_id=r.id, tenant_id=r.tenant_id, jobs_failed=len(running))
+
+
+# ------------------------------------------------------------------ the caller's side: resolve, submit, wait
+
+def _paired_runner(s, tenant_id: str, user_id: str) -> Runner | None:
+    return s.scalar(select(Runner).where(Runner.tenant_id == tenant_id, Runner.user_id == user_id,
+                                         Runner.token_hash.is_not(None), Runner.revoked_at.is_(None))
+                    .order_by(Runner.paired_at.desc()).limit(1))
+
+
+def resolve_account(tenant_id: str, email: str) -> dict:
+    """`run_as` → {"runner_id", "user_id", "email"} for a paired, unrevoked, ONLINE runner of that member.
+    SiteError(404, "runner_not_found") | SiteError(503, "runner_offline"); nothing is queued in either case."""
+    email = (email or "").strip().lower() if isinstance(email, str) else ""
+    if len(email) > MAX_EMAIL_CHARS or not _encodable(email):       # no such person: never reaches the database
+        email = ""
+    code = None
+    with session_scope() as s:
+        u = s.scalar(select(User).where(User.email == email)) if email else None
+        r = _paired_runner(s, tenant_id, u.id) if u is not None and _is_member(s, u, tenant_id) else None
+        if r is None:
+            code = "runner_not_found"
+        elif status_of(r) != "online":
+            code = "runner_offline"
+        else:
+            return {"runner_id": r.id, "user_id": u.id, "email": u.email}
+        runner_id = r.id if r is not None else None
+    log.info("local_call_refused", code=code, tenant_id=tenant_id, runner_id=runner_id)
+    if code == "runner_not_found":
+        raise SiteError(404, "runner_not_found", "that person has no paired local runner in this workspace: "
+                                                 "pair one in Local runners (`scraper0 agent pair <code>`)")
+    raise SiteError(503, "runner_offline", MESSAGES["runner_offline"])
+
+
+def submit_local(tenant_id: str, user_id: str, kind: str, input: dict) -> str:
+    """Queue a job for that person's runner → job id. It is never dispatched: the runner claims it, within
+    runner_claim_timeout_s."""
+    if kind not in job_runner.KINDS:
+        raise job_runner.JobInputError(f"kind must be one of {sorted(job_runner.KINDS)}")
+    with session_scope() as s:
+        j = job_runner.add_job(s, tenant_id, kind, dict(input or {}))
+        j.runner_user_id = user_id
+        j.claim_deadline_at = now() + timedelta(seconds=get_settings().runner_claim_timeout_s)
+        return j.id
+
+
+def wait_local(job_id: str, timeout_s: float) -> str | None:
+    """Poll until the job ends or the timeout passes → its final status, or None when still running. Every poll
+    also enforces the job's deadlines: unclaimed past claim_deadline_at → runner_offline | runner_busy; running
+    with no heartbeat for runner_lost_s → runner_lost. No DB session is held between polls."""
+    deadline = time.monotonic() + timeout_s
+    delay = 0.05
+    while True:
+        with session_scope() as s:
+            _expire(s, job_id)
+        with session_scope() as s:
+            st = s.scalar(select(Job.status).where(Job.id == job_id))
+        if st is None or st in job_runner.TERMINAL:
+            return st or "failed"
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        time.sleep(min(delay, left))
+        delay = min(delay * 1.5, 1.0)
+
+
+# ------------------------------------------------------------------ deadlines
+
+def _finish(s, job_id: str, from_status: str, status: str, error_code: str | None, error: str | None,
+            result: dict | None = None, *extra_where) -> bool:
+    """One conditional UPDATE to a final state, plus the `done` event when it won → whether it did."""
+    progress = dict(s.scalar(select(Job.progress).where(Job.id == job_id)) or {})
+    progress["message"] = {"succeeded": "done", "failed": "failed", "cancelled": "cancelled"}[status]
+    values = {"status": status, "error": error, "error_code": error_code, "finished_at": now(), "progress": progress}
+    if result is not None:
+        values["result"] = result
+    won = s.execute(update(Job).where(Job.id == job_id, Job.status == from_status, *extra_where)
+                    .values(**values).execution_options(synchronize_session=False)).rowcount
+    if won:
+        s.add(JobEvent(job_id=job_id, type="done", data={"status": status, "error": error, "error_code": error_code}))
+    return bool(won)
+
+
+def _expire(s, job_id: str | None = None) -> dict:
+    """Fail local jobs past a deadline (one job, or all of them) → {"unclaimed_failed": n, "lost_failed": n}."""
+    st, at = get_settings(), now()
+    only = (Job.id == job_id,) if job_id else ()
+    unclaimed = lost = 0
+    rows = s.execute(select(Job.id, Job.tenant_id, Job.runner_user_id).where(
+        *only, Job.runner_user_id.is_not(None), Job.status == "queued", Job.claim_deadline_at <= at)).all()
+    for jid, tenant_id, user_id in rows:
+        r = _paired_runner(s, tenant_id, user_id)
+        # online and yet it did not claim: it is running another job
+        code = "runner_busy" if r is not None and status_of(r, at) == "online" else "runner_offline"
+        if _finish(s, jid, "queued", "failed", code, MESSAGES[code]):
+            unclaimed += 1
+            log.info("runner_job_done", job_id=jid, runner_id=r.id if r else None, status="failed", error_code=code,
+                     duration_ms=None, result_bytes=0)
+    cutoff = at - timedelta(seconds=st.runner_lost_s)
+    rows = s.execute(select(Job.id, Job.runner_id).where(
+        *only, Job.runner_user_id.is_not(None), Job.status == "running", Job.heartbeat_at < cutoff)).all()
+    for jid, runner_id in rows:
+        if _finish(s, jid, "running", "failed", "runner_lost", MESSAGES["runner_lost"], None,
+                   Job.heartbeat_at < cutoff):
+            lost += 1
+            log.info("runner_job_done", job_id=jid, runner_id=runner_id, status="failed", error_code="runner_lost",
+                     duration_ms=None, result_bytes=0)
+    return {"unclaimed_failed": unclaimed, "lost_failed": lost}
+
+
+def sweep() -> dict:
+    """Enforce the deadlines of every local job (the tick: for jobs whose caller went away)."""
+    with session_scope() as s:
+        return _expire(s)
+
+
+# ------------------------------------------------------------------ the runner's side: claim, progress, complete, fail
+
+def _runner_job(j: Job) -> dict:
+    """RunnerJob: what the agent gets. type/options = job.input.local; input = job.input.data. No credentials."""
+    inp = j.input or {}
+    local = inp.get("local") if isinstance(inp.get("local"), dict) else {}
+    options = local.get("options") if isinstance(local.get("options"), dict) else {}
+    timeout_s = options.get("timeout_s")
+    timeout_s = timeout_s if isinstance(timeout_s, (int, float)) and not isinstance(timeout_s, bool) else 75
+    return {"id": j.id, "kind": j.kind, "type": local.get("type"), "site_id": inp.get("site_id"),
+            "action": inp.get("action"), "version": inp.get("version"),
+            "input": inp.get("data") if isinstance(inp.get("data"), dict) else {},
+            "options": options, "deadline_s": int(timeout_s) + DEADLINE_MARGIN_S}
+
+
+def _claim_once(runner_id: str) -> tuple[dict | None, bool]:
+    """One check, in its own short session → (the claimed RunnerJob or None, whether the runner may keep waiting)."""
+    with session_scope() as s:
+        # the row lock serialises two claims of one runner (Postgres); on SQLite the UPDATE below is atomic
+        r = s.scalar(select(Runner).where(Runner.id == runner_id).with_for_update())
+        if r is None or r.revoked_at is not None or not r.token_hash:
+            return None, False
+        at = now()
+        mark_seen(s, r, at)
+        other = aliased(Job)
+        idle = ~exists().where(other.runner_id == runner_id, other.status == "running")
+        job_id = s.scalar(select(Job.id).where(
+            Job.tenant_id == r.tenant_id, Job.runner_user_id == r.user_id, Job.status == "queued",
+            Job.claim_deadline_at > at, idle).order_by(Job.created_at, Job.id).limit(1))
+        if job_id is None:
+            return None, True
+        won = s.execute(update(Job).where(
+            Job.id == job_id, Job.tenant_id == r.tenant_id, Job.runner_user_id == r.user_id, Job.status == "queued",
+            Job.claim_deadline_at > at, idle).values(
+            status="running", runner_id=runner_id, started_at=at, heartbeat_at=at, attempts=Job.attempts + 1,
+            progress={"message": "claimed by the local runner"}).execution_options(synchronize_session=False)).rowcount
+        if not won:
+            return None, True
+        j = s.get(Job, job_id)
+        s.add(JobEvent(job_id=job_id, type="progress", data={"message": "claimed by the local runner"}))
+        payload = _runner_job(j)
+        queued_ms = int((at - _aware(j.created_at)).total_seconds() * 1000)
+    log.info("runner_claimed", job_id=job_id, runner_id=runner_id, queued_ms=queued_ms)
+    return payload, False
+
+
+def claim(runner_id: str, wait_s: float = 0) -> dict | None:
+    """Claim the oldest queued job of this runner's person in its tenant that is still inside its claim window,
+    by one atomic UPDATE, only if the runner has no running job → RunnerJob | None. Marks the runner seen.
+    With nothing to claim it re-checks about once a second for up to wait_s (0–25); no session is held while
+    it sleeps."""
+    try:
+        wait_s = float(wait_s or 0)
+    except (TypeError, ValueError):
+        wait_s = 0.0
+    deadline = time.monotonic() + max(0.0, min(wait_s, MAX_CLAIM_WAIT_S))
+    while True:
+        payload, keep_waiting = _claim_once(runner_id)
+        if payload is not None or not keep_waiting:
+            return payload
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        time.sleep(min(CLAIM_RECHECK_S, left))
+
+
+def _own_running(s, runner_id: str, job_id: str) -> Job:
+    """The job, when it is this runner's and still running. SiteError 404 not_found | 409 job_not_running."""
+    j = s.get(Job, job_id)
+    if j is None or j.runner_id != runner_id:
+        raise SiteError(404, "not_found", "job not found")
+    if j.status != "running":
+        raise SiteError(409, "job_not_running", "this job already ended")
+    return j
+
+
+def _ended() -> SiteError:
+    return SiteError(409, "job_not_running", "this job already ended")
+
+
+def _ms(duration_ms) -> int:
+    ok = isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool)
+    return max(0, int(duration_ms)) if ok else 0
+
+
+def _runner_block(s, runner_id: str, duration_ms: int) -> dict:
+    version = s.scalar(select(Runner.agent_version).where(Runner.id == runner_id))
+    return {"runner_id": runner_id, "agent_version": version or "", "duration_ms": duration_ms}
+
+
+def report_progress(runner_id: str, job_id: str, message: str | None, data: dict | None) -> bool:
+    """Heartbeat (always), and with a message or data a `progress` job event and jobs.progress → the job's cancel
+    flag. SiteError 404 not_found | 409 job_not_running | 422 invalid_input (text that cannot be stored)."""
+    check_text(message=message)
+    for k, v in (data if isinstance(data, dict) else {}).items():
+        check_text(data=k)
+        check_text(data=v)
+    with session_scope() as s:
+        j = _own_running(s, runner_id, job_id)
+        values: dict = {"heartbeat_at": now()}
+        scalars = {k: v for k, v in (data if isinstance(data, dict) else {}).items()
+                   if isinstance(k, str) and isinstance(v, (int, float, str, bool))}
+        message = message if isinstance(message, str) and message else None
+        if message or scalars:
+            snap = dict(j.progress or {})
+            snap.update(scalars)
+            if message:
+                snap["message"] = message[:300]
+            values["progress"] = snap
+        won = s.execute(update(Job).where(Job.id == job_id, Job.runner_id == runner_id, Job.status == "running")
+                        .values(**values).execution_options(synchronize_session=False)).rowcount
+        if not won:
+            raise _ended()
+        if "progress" in values:
+            s.add(JobEvent(job_id=job_id, type="progress", data=values["progress"]))
+        return bool(j.cancel_requested)
+
+
+def _result_problem(job_type, result) -> str | None:
+    """Why a `complete` result does not fit the job's type, or None when it does."""
+    if job_type != "render":
+        return f"this server cannot accept a result for job type {job_type!r}"
+    if not isinstance(result, dict):
+        return "result must be an object"
+    if not isinstance(result.get("html"), str):
+        return "result.html must be a string"
+    if not isinstance(result.get("final_url"), str):
+        return "result.final_url must be a string"
+    requests = result.get("requests")
+    if not isinstance(requests, list) or any(not isinstance(x, dict) for x in requests):
+        return "result.requests must be a list of objects"
+    if len(requests) > MAX_RENDER_REQUESTS:
+        return f"result.requests has more than {MAX_RENDER_REQUESTS} entries"
+    return None
+
+
+def complete(runner_id: str, job_id: str, result: dict, duration_ms: int) -> str:
+    """Finish a job with its result → "succeeded". The result is checked against the job's input.local.type; a
+    wrong shape fails the job as invalid_result and raises SiteError(422, "invalid_result").
+    SiteError 404 not_found | 409 job_not_running."""
+    duration_ms = _ms(duration_ms)
+    result = scrub(result)       # a page can hold a lone surrogate: it is stored as U+FFFD, never a 500
+    with session_scope() as s:
+        j = _own_running(s, runner_id, job_id)
+        local = (j.input or {}).get("local")
+        problem = _result_problem(local.get("type") if isinstance(local, dict) else None, result)
+        block = _runner_block(s, runner_id, duration_ms)
+        ended = Job.runner_id == runner_id
+        if problem:
+            text = f"the local runner sent a result of the wrong shape: {problem}"
+            failure = {"code": "invalid_result", "message": text, "step": None, "evidence": None}
+            won = _finish(s, job_id, "running", "failed", "invalid_result", text,
+                          {"error": failure, "runner": block}, ended)
+            status, error_code, size = "failed", "invalid_result", 0
+        else:
+            won = _finish(s, job_id, "running", "succeeded", None, None, {"data": result, "runner": block}, ended)
+            status, error_code = "succeeded", None
+            size = len(json.dumps(result, ensure_ascii=False, default=str).encode())
+        if not won:
+            raise _ended()
+    # outside the session: the failed state above must be committed before the 422 is raised
+    log.info("runner_job_done", job_id=job_id, runner_id=runner_id, status=status, error_code=error_code,
+             duration_ms=duration_ms, result_bytes=size)
+    if problem:
+        raise SiteError(422, "invalid_result", problem)
+    return status
+
+
+def _clean_error(error) -> dict:
+    """Cut a failure report to its limits. Nothing is rejected: a failure report must always land."""
+    error = scrub(error) if isinstance(error, dict) else {}      # text that cannot be stored is replaced
+    code = re.sub(r"[^a-z0-9_]", "", str(error.get("code") or "").lower())[:MAX_ERROR_CODE] or "runner_error"
+    raw = error.get("message")
+    message = (raw if isinstance(raw, str) else "" if raw is None else str(raw))[:MAX_ERROR_MESSAGE]
+    step = error.get("step")
+    step = step[:64] if isinstance(step, str) and step else None
+    evidence = error.get("evidence")
+    if not isinstance(evidence, dict):
+        evidence = None
+    else:
+        try:
+            dumped = json.dumps(evidence, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            dumped, evidence = "", None
+        if evidence is not None and len(dumped.encode()) > MAX_EVIDENCE_BYTES:
+            excerpt = dumped.encode()[:MAX_EVIDENCE_BYTES // 2].decode("utf-8", "ignore")
+            evidence = {"truncated": True, "excerpt": excerpt}
+        elif evidence is not None:
+            evidence = json.loads(dumped)
+    return {"code": code, "message": message or code, "step": step, "evidence": evidence}
+
+
+def fail(runner_id: str, job_id: str, error: dict, duration_ms: int) -> str:
+    """Finish a job with the runner's failure → "failed", or "cancelled" when the code is `cancelled` and the
+    job's cancel flag is set. SiteError 404 not_found | 409 job_not_running."""
+    duration_ms = _ms(duration_ms)
+    err = _clean_error(error)
+    with session_scope() as s:
+        j = _own_running(s, runner_id, job_id)
+        status = "cancelled" if err["code"] == "cancelled" and j.cancel_requested else "failed"
+        text = "cancelled by user" if status == "cancelled" else err["message"]
+        result = {"error": err, "runner": _runner_block(s, runner_id, duration_ms)}
+        if not _finish(s, job_id, "running", status, err["code"], text, result, Job.runner_id == runner_id):
+            raise _ended()
+    log.info("runner_job_done", job_id=job_id, runner_id=runner_id, status=status, error_code=err["code"],
+             duration_ms=duration_ms, result_bytes=0)
+    return status

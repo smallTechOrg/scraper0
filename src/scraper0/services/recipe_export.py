@@ -5,7 +5,8 @@ one deterministic, diff-friendly JSON document per site action (`<dir>/<site_id>
 `index.json`, meant to be kept in a git repository. Nothing here pushes to git.
 
 A document holds the site, the action, the locked version number and who locked it, and the implementation:
-the plans of a learned action, or the connector reference of a code action. It never holds run state
+the plans of a learned action, the connector reference of a code action, or the render options of a render
+action (which runs on a local runner: spec/local-runner.md). It never holds run state
 (freshness, failures, previews, learn statistics) or secrets (credential headers are stripped).
 """
 from __future__ import annotations
@@ -64,6 +65,9 @@ def implementation_of(snapshot: dict | None, action: SiteAction) -> dict:
     if action.implementation == "code" or snap.get("implementation") == "code":
         return {"implementation": "code", "connector": snap.get("connector") or action.connector,
                 "action": snap.get("action") or action.connector_action}
+    if action.implementation == "render" or snap.get("implementation") == "render":
+        options = snap.get("render") if isinstance(snap.get("render"), dict) else sites_svc.RENDER_OPTIONS
+        return {"implementation": "render", "render": json.loads(json.dumps(options, default=str))}
     out = {k: snap[k] for k in _KEEP_LEARNED if k in snap}
     out["implementation"] = "learned"
     return scrub(json.loads(json.dumps(out, default=str)))
@@ -243,8 +247,17 @@ def validate_document(doc) -> dict:
                 raise RecipeError(f"plans[{i}]: {e}") from None
         if scrub(impl) != impl:
             raise RecipeError("a plan carries a credential header (authorization, cookie, …)")
+    elif kind == "render":
+        if (action.get("kind"), action.get("mode")) != ("read", "lookup"):
+            raise RecipeError("a render recipe is a read lookup (action.kind read, action.mode lookup)")
+        try:
+            options = sites_svc.render_options(impl.get("render"))
+        except SiteError as e:
+            raise RecipeError(f"implementation.{e.message}") from None
+        if options != impl.get("render"):
+            raise RecipeError("implementation.render takes only timeout_s and block_resources")
     else:
-        raise RecipeError("implementation.implementation must be learned or code")
+        raise RecipeError("implementation.implementation must be learned, code or render")
     return doc
 
 
@@ -274,6 +287,10 @@ def import_document(doc: dict, lock: bool = False, locked_by: str = "import") ->
             if cur is not None and content_hash(document(s.get(Site, site_id), a, cur)) == content_hash(doc):
                 return "unchanged"
         a.kind, a.mode, a.entity = action["kind"], action["mode"], action.get("entity") or "event"
+        if impl["implementation"] == "render":               # a render action runs on a local runner
+            a.run_on = "local"
+        elif a.implementation == "render":                    # it was one, and no longer is
+            a.run_on = "cloud"
         a.implementation = impl["implementation"]
         a.connector = impl.get("connector") if impl["implementation"] == "code" else None
         a.connector_action = impl.get("action") if impl["implementation"] == "code" else None

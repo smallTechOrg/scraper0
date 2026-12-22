@@ -173,11 +173,19 @@ export function actionName(a: ConnectorAction): string {
 
 /**
  * Every scrape runs through an onboarded site + locked action: site_learn (learn / repair), site_refresh
- * (a read past its freshness, "Refresh now", a schedule), site_write. "connector" runs a code connector for a
+ * (a read past its freshness, "Refresh now", a schedule), site_write, site_lookup (a lookup that runs as a job,
+ * e.g. on a local runner). "connector" runs a code connector for a
  * v2 lookup or the legacy /api/v1/scrape. "crawl" and "ingest" only appear in old history.
  */
-export type JobKind = "site_refresh" | "site_learn" | "site_write" | "connector" | "crawl" | "ingest";
-export const JOB_KINDS: JobKind[] = ["site_refresh", "site_learn", "site_write", "connector"];
+export type JobKind =
+  | "site_refresh"
+  | "site_learn"
+  | "site_write"
+  | "site_lookup"
+  | "connector"
+  | "crawl"
+  | "ingest";
+export const JOB_KINDS: JobKind[] = ["site_refresh", "site_learn", "site_write", "site_lookup", "connector"];
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 export const JOB_STATUSES: JobStatus[] = ["queued", "running", "succeeded", "failed", "cancelled"];
 export const TERMINAL_STATUSES: JobStatus[] = ["succeeded", "failed", "cancelled"];
@@ -246,6 +254,8 @@ export interface Job {
   input: unknown;
   result: CrawlResult | ConnectorResult | RefreshResult | Record<string, unknown> | null;
   error: string | { code?: string; message?: string } | null;
+  /** Machine-readable failure reason of a local-runner job (spec/local-runner.md); null for other jobs. */
+  error_code?: string | null;
   progress: JobProgress | null;
   source_id: string | null;
   /** The site + action a site_* (or lookup connector) job ran for. */
@@ -348,7 +358,9 @@ export interface AdminUsage {
 // ---------------------------------------------------------------------------
 
 export type ActionKind = "read" | "write";
-export type ActionImplementation = "learned" | "code";
+export type ActionImplementation = "learned" | "code" | "render" | "plan";
+/** Where an action's browser work happens: Cloud Run (default) or a person's paired local runner. */
+export type RunOn = "cloud" | "local";
 export type ActionStatus = "draft" | "locked" | "broken";
 export type VersionStatus = "draft" | "locked" | "retired" | "broken";
 
@@ -361,6 +373,7 @@ export interface ActionSummary {
   /** list (stored items) | lookup (input → output) | write */
   mode?: "list" | "lookup" | "write";
   status: ActionStatus;
+  run_on?: RunOn;
 }
 
 export interface SiteSummary {
@@ -377,6 +390,7 @@ export interface Action {
   /** Code actions such as lookups and writes may have no entity. */
   entity: string | null;
   implementation: ActionImplementation;
+  run_on?: RunOn;
   seed_urls: string[];
   status: ActionStatus;
   locked_version: number | null;
@@ -414,6 +428,7 @@ export interface ActionContract {
   site_id: string;
   action: string;
   kind: ActionKind;
+  run_on?: RunOn;
   version: number;
   input_schema: JsonSchema | null;
   output_schema: JsonSchema | null;
@@ -423,9 +438,12 @@ export interface ActionContract {
 
 export interface ActionCreate {
   name: string;
-  kind: ActionKind;
-  entity: string;
+  /** Optional for `implementation: "render"` (always a read lookup of entity "page"). */
+  kind?: ActionKind;
+  entity?: string;
   seed_urls?: string[];
+  /** "render" creates a local render action (run_on "local"); omitted → a learned action. */
+  implementation?: ActionImplementation;
 }
 
 export interface RefreshStarted {
@@ -477,12 +495,79 @@ export interface LookupRequest {
   input: Record<string, unknown>;
   auth?: Record<string, unknown>;
   timeout_s?: number;
+  /**
+   * Local actions only: the sign-in email of the person whose runner runs the job. Dashboard calls may omit
+   * it (the server defaults to the signed-in person); ignored on cloud actions.
+   */
+  run_as?: string;
 }
 
-/** 200 → output; 202 (timed out) → only job_id. */
+/** 200 → output (local actions also name the job and the account); 202 (timed out) → only job_id. */
 export type LookupResult =
-  | { site_id: string; action: string; version: number; output: unknown }
+  | { site_id: string; action: string; version: number; output: unknown; job_id?: string; run_as?: string }
   | { job_id: string };
+
+// ---------------------------------------------------------------------------
+// Local runners (spec/local-runner.md)
+// ---------------------------------------------------------------------------
+
+/** Derived on the server. Revoked runners are never listed. */
+export type RunnerStatus = "pending" | "expired" | "online" | "offline";
+
+export interface RunnerAccount {
+  user_id: string;
+  email: string;
+  name: string;
+}
+
+export interface Runner {
+  id: string;
+  name: string;
+  /** The person who paired it: the `run_as` account. */
+  account: RunnerAccount;
+  /** Belongs to the signed-in person. */
+  mine: boolean;
+  status: RunnerStatus;
+  /** It has a job in status running. */
+  busy: boolean;
+  platform: string;
+  agent_version: string;
+  token_prefix: string | null;
+  created_at: ISODate;
+  paired_at: ISODate | null;
+  last_seen_at: ISODate | null;
+  /** Phase 2: per-site sign-in state. Always {} in Phase 1. */
+  sessions: Record<string, unknown>;
+}
+
+/** The pairing code is shown once; `uv run scraper0 agent pair <code>` trades it for the runner token. */
+export interface RunnerPairing {
+  runner: Runner;
+  pairing_code: string;
+  expires_at: ISODate;
+}
+
+/** One xhr/fetch a locally rendered page made. Credential headers never leave the runner. */
+export interface CapturedWire {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  body: string | null;
+  status: number;
+  content_type: string;
+  response: string | null;
+  secret_headers: string[];
+  response_headers: Record<string, string>;
+}
+
+/** Output of a render action: the page as the runner's Chrome rendered it. */
+export interface RenderWire {
+  html: string;
+  final_url: string;
+  requests: CapturedWire[];
+  opened: unknown[];
+  dropped_responses: number;
+}
 
 export interface WriteRequest {
   input: Record<string, unknown>;
@@ -502,12 +587,15 @@ export type WriteResult =
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  /** Other string fields of the error body, e.g. `reason` (a runner error code) and `job_id`. */
+  readonly details: Record<string, string>;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, details: Record<string, string> = {}) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -541,6 +629,52 @@ const V2_MESSAGES: Record<string, (serverMessage: string) => string> = {
   outcome_unknown: (m) =>
     `The outcome is unknown: it may have been submitted. Check before retrying${m ? ` (${m})` : ""}.`,
   forbidden: () => "Only tenant admins can do that.",
+  // Local runner failures (spec/local-runner.md "Failure reasons").
+  runner_not_found: () => "That person has no paired local runner in this workspace. Add one on the Local runners page.",
+  runner_offline: () => "The local runner is offline. Start it with `uv run scraper0 agent run`.",
+  runner_busy: () => "The local runner is busy with another job. Try again in a moment.",
+  runner_lost: () => "The local runner stopped responding while it ran the job. Check that it is still running.",
+  runner_needs_login: () => "The site is signed out in the runner's Chrome profile. Sign in there, then try again.",
+};
+
+/** True when a v2 error with this code already carries friendly wording (so callers don't repeat the reason). */
+export function hasFriendlyV2Message(code: string): boolean {
+  return Object.prototype.hasOwnProperty.call(V2_MESSAGES, code);
+}
+
+/** Friendly wording for the /v1/runners dashboard endpoints. */
+const RUNNER_MESSAGES: Record<string, string> = {
+  runner_exists: "You already have a paired runner in this workspace. Revoke it first to pair another machine.",
+  read_only: "Your access is read-only, so you can't change local runners.",
+  forbidden: "Only the runner's owner or a workspace admin can do that.",
+  not_found: "That runner no longer exists.",
+};
+
+function friendlyRunner(err: unknown): never {
+  if (err instanceof ApiError && RUNNER_MESSAGES[err.code]) {
+    throw new ApiError(err.status, err.code, RUNNER_MESSAGES[err.code], err.details);
+  }
+  throw err;
+}
+
+/** What a runner-side failure code means, for the reason shown next to a failed local job. */
+export const RUNNER_REASONS: Record<string, string> = {
+  runner_not_found: "No paired runner for that person in this workspace.",
+  runner_offline: "The runner is offline.",
+  runner_busy: "The runner is busy with another job.",
+  runner_lost: "The runner stopped responding while it ran the job.",
+  runner_needs_login: "The site is signed out in the runner's Chrome profile.",
+  url_blocked: "The runner refused the address: it is not a public one (its network guard).",
+  off_site_redirect: "The page redirected to another site, so nothing was returned.",
+  render_failed: "The page could not be loaded in the runner's Chrome.",
+  job_timeout: "The job took too long on the runner.",
+  browser_unavailable: "Chrome could not start on the runner, or its profile is in use by another process.",
+  result_too_large: "The page was too large to send back.",
+  payload_too_large: "The runner's result was too large for the server to accept.",
+  invalid_render_options: "The action's saved render settings are not valid. Create and lock a new version of the action.",
+  unsupported_job: "The runner's agent is too old for this kind of job. Update it.",
+  invalid_result: "The runner sent a result the server could not accept.",
+  cancelled: "The job was cancelled.",
 };
 
 /** Rethrow an ApiError with a friendly v2 message; the code and status are kept. */
@@ -548,7 +682,7 @@ function friendlyV2(err: unknown): never {
   if (err instanceof ApiError) {
     const fn = V2_MESSAGES[err.code];
     const generic = STATUS_TEXT[err.status] === err.message;
-    if (fn) throw new ApiError(err.status, err.code, fn(generic ? "" : err.message));
+    if (fn) throw new ApiError(err.status, err.code, fn(generic ? "" : err.message), err.details);
   }
   throw err;
 }
@@ -556,18 +690,22 @@ function friendlyV2(err: unknown): never {
 async function toApiError(res: Response): Promise<ApiError> {
   let code = `http_${res.status}`;
   let message = STATUS_TEXT[res.status] ?? `Request failed (${res.status}).`;
+  const details: Record<string, string> = {};
   try {
     const body: unknown = await res.json();
     const e = (body as { error?: { code?: unknown; message?: unknown } } | null)?.error;
     if (e && typeof e === "object") {
       if (typeof e.code === "string") code = e.code;
       if (typeof e.message === "string" && e.message) message = e.message;
+      for (const [k, v] of Object.entries(e)) {
+        if (k !== "code" && k !== "message" && typeof v === "string") details[k] = v;
+      }
     }
   } catch {
     // non-JSON body (e.g. proxy error page) — keep defaults
   }
   if (res.status === 502 && code === "http_502") message = "The API is unreachable right now.";
-  return new ApiError(res.status, code, message);
+  return new ApiError(res.status, code, message, details);
 }
 
 // ---------------------------------------------------------------------------
@@ -835,4 +973,14 @@ export const sitesApi = {
   /** Not used by the dashboard (writes are code-only and run by callers); here for completeness. */
   write: (siteId: string, name: string, body: WriteRequest, idempotencyKey?: string) =>
     v2<WriteResult>(`${actionPath(siteId, name)}/write`, { method: "POST", body, headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined }),
+};
+
+/** Local runners of this workspace (spec/local-runner.md "Dashboard API"). */
+export const runnersApi = {
+  /** Every unrevoked runner of the workspace; any member. */
+  list: (signal?: AbortSignal) => data<Runner[]>("/v1/runners", { signal }).catch(friendlyRunner),
+  /** The signed-in person's own runner; a pending or expired one is reused with a new code. */
+  create: (name?: string) =>
+    data<RunnerPairing>("/v1/runners", { method: "POST", body: name ? { name } : {} }).catch(friendlyRunner),
+  revoke: (id: string) => request<void>(`/v1/runners/${enc(id)}`, { method: "DELETE" }).catch(friendlyRunner),
 };

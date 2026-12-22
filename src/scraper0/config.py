@@ -76,6 +76,12 @@ class Settings(BaseSettings):
     cloud_tasks_queue: str | None = None             # projects/<p>/locations/<l>/queues/<q>
     cloud_tasks_service_account: str | None = None
 
+    # --- local runners (spec/local-runner.md): browser jobs on a person's own machine
+    runner_online_window_s: int = Field(45, ge=1)    # a paired runner is online when seen within this window
+    runner_claim_timeout_s: int = Field(20, ge=1)    # a queued local job not claimed within this time fails
+    runner_lost_s: int = Field(60, ge=1)             # a running local job with no heartbeat for this long fails
+    runner_pairing_ttl_s: int = Field(600, ge=1)     # lifetime of a pairing code
+
     # --- crawling
     min_host_interval_s: float = 1.0
     respect_robots: bool = True

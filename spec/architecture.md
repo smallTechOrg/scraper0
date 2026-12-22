@@ -101,7 +101,9 @@ person's machine. Full contract: [local-runner.md](local-runner.md); phases: [ro
   between requests and no request holds a DB connection while it waits.
 - **Isolation.** A runner belongs to one tenant and one person; its token (`s0r_…`, stored hashed) can only claim
   jobs addressed to that person in that tenant.
-- **The session stays local.** Cookies and credentials live in the runner's Chrome profile and are never sent.
+- **The session stays local.** Cookies and credentials live in the runner's Chrome profile and are never sent;
+  credential headers are dropped from captured calls on the runner. Captured bodies and page HTML are not filtered
+  yet: that is decided before signed-in sites (Phase 2 entry gate in [roadmap.md](roadmap.md)).
 - **No AI on the run path.** The agent has no AI client. Repair of a broken local plan uses AI on the server and
   ends in a draft an admin locks.
 - **Fail fast.** `runner_not_found`, `runner_offline`, `runner_busy`, `runner_lost` (later `runner_needs_login`)
@@ -115,7 +117,7 @@ person's machine. Full contract: [local-runner.md](local-runner.md); phases: [ro
 | Constraint | Consequence |
 |---|---|
 | Local runner on Cloud Run | The runner polls (`POST /v1/runner/claim`, 3 s); a held long-poll would bill the instance whenever a runner is online. Deadlines are enforced inside requests: the waiting `/v2` call, the claim query, and `/internal/tick`. |
-| SSRF on a person's machine | A local render can reach that person's network, so the SSRF guard runs on the runner (its DNS, every sub-request). The server only checks that the URL is on the action's site. |
+| SSRF on a person's machine | A local render can reach that person's network, so the SSRF guard runs on the runner (its DNS, every sub-request, redirects included through CDP `Fetch` interception), and a top-level navigation that leaves the job URL's host fails the job (`off_site_redirect`). The server does no DNS lookup: it checks strict URL syntax and that host, scheme and port match the site's `base_url`, and queues the URL it rebuilt. Rule and accepted limits: [local-runner.md](local-runner.md) "The same-site rule" and "SSRF". |
 | Cloud Run: CPU only while a request is in flight | Jobs run inside a request: a read waiting up to `timeout_s`, or Cloud Tasks → `/internal/jobs/{id}/run` (Tasks' 30-min deadline < the 60-min request timeout; a retry finds the job already claimed). |
 | Ephemeral filesystem | Connector state (BBMP cookies) lives in the DB. |
 | ≤ 3 DB connections on the shared instance | `max-instances=1`, pool 2+1, every DB use is a short session, never held across network I/O; Postgres `CONNECTION LIMIT 3`. |

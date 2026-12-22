@@ -21,7 +21,8 @@ scraper0 is already built and is described by the other files in `spec/`.
 - [ ] Once a stopped runner shows offline (45 s after its last call), the same call answers 503 `runner_offline`
       within 1 s and creates no job.
 - [ ] Another person's runner, or a runner of another tenant, can never claim the job (tested).
-- [ ] A local run makes zero LLM calls (the agent has no AI client; tested by the job's `ai` block and by import).
+- [ ] A local run makes zero LLM calls (the agent imports and calls no AI client; tested by the job's `ai` block
+      and by import).
 - [ ] No cookie, password or credential header from the runner's profile reaches scraper0 (tested on the wire format).
 - [ ] Existing `/v2` calls, without `run_as`, behave exactly as before (the existing suite stays green).
 - [ ] (Phase 2) A LinkedIn profile, company or search read returns structured output; a logged-out profile answers
@@ -50,6 +51,7 @@ uv sync && uv run ruff check src tests && uv run pytest -q
 
 Expected: exactly three failures, all in `tests/test_api.py` and all present on `main` before this work
 (`test_api_keys_and_isolation`, `test_refresh_items_and_change_feed`, `test_ai_unavailable_is_reported_not_silent`).
+Date-dependent fixtures are suspected; the cause was not investigated and they are not fixed by this work.
 Every gate below is "no new failures".
 
 ---
@@ -149,8 +151,9 @@ complete; `RenderError` → fail with its code; `JobGone`; 401 → stop; network
 unknown job type → `unsupported_job`; heartbeats sent during a slow render); `wire` (round trip equals the
 `RenderResult`, `json_responses` rebuilt, `raw_secret_values` and `set-cookie` absent, the three size caps); the
 guard (`url_blocked` for `http://127.0.0.1:…` without `--allow-host`, allowed with it); the `agent` commands never
-importing `scraper0.db`, `scraper0.bootstrap`, `scraper0.core.llm` or `scraper0.services.ai` (no database and no
-AI client on the runner: [agent.md](agent.md)). `tests/test_agent_browser.py` (`browser` marker, real headless
+importing `scraper0.db`, `scraper0.bootstrap`, `scraper0.core.llm` or `scraper0.services.ai` (no database, and no
+AI client imported or called on the runner: [agent.md](agent.md); `core.llm_extract`, a prompt builder without a
+client, is still loaded through `core/__init__.py`, see the deferred follow-ups). `tests/test_agent_browser.py` (`browser` marker, real headless
 Chromium, the demo page on a free port) asserts the rendered HTML contains `scraper0 local runner demo`, one
 captured `GET /data.json` with the body `{"hello": "runner"}`, a cookie set in one render being present in the
 next (the profile persists), and no `cookie` header in any captured call.
@@ -176,8 +179,10 @@ of `app/app/api-keys/page.tsx` (modal, copy field, confirm, table) and adds no d
   documented commands on a live server: a temporary SQLite database; `scraper0 migrate`, `create-tenant`,
   `create-api-key`, `create-runner-pairing`; the site, the render action and its lock set up through the service
   functions; `scraper0 serve` on a free port and `scraper0 agent demo-page` as child processes; `scraper0 agent
-  pair` and `scraper0 agent run --once --headless --browser chromium --allow-host 127.0.0.1:<demo port>` with a
-  temporary `--home`; then, over HTTP with the API key, the `/v2` read with `run_as`. It asserts the output HTML
+  pair` and `scraper0 agent run --once --headless --browser chromium --long-poll --allow-host 127.0.0.1:<demo
+  port>` with a temporary `--home` (`--long-poll` because the smoke's 2 s online window is below what a
+  short-polling agent supports: [local-runner.md](local-runner.md) A34); then, over HTTP with the API key, the
+  `/v2` read with `run_as`. It asserts the output HTML
   contains `scraper0 local runner demo` and the captured `/data.json` body, that the server log has a
   `runner_job_done` line for the job, then that a second read (agent exited, `SCRAPER0_RUNNER_ONLINE_WINDOW_S=2`)
   answers 503 `runner_offline`. It prints `SMOKE OK` and exits 0, or exits 1 naming the failed step, and always
@@ -187,9 +192,9 @@ of `app/app/api-keys/page.tsx` (modal, copy field, confirm, table) and adds no d
 
 ```bash
 # 1. migration on a fresh database, and no drift between models and migrations
-rm -f /tmp/scraper0-gate.db
-SCRAPER0_ENV=test SCRAPER0_DATABASE_URL=sqlite:////tmp/scraper0-gate.db uv run alembic upgrade head
-SCRAPER0_ENV=test SCRAPER0_DATABASE_URL=sqlite:////tmp/scraper0-gate.db uv run alembic check
+GATE_DIR="$(mktemp -d)"            # a scratch directory; any empty writable path works
+SCRAPER0_ENV=test SCRAPER0_DATABASE_URL="sqlite:///$GATE_DIR/gate.db" uv run alembic upgrade head
+SCRAPER0_ENV=test SCRAPER0_DATABASE_URL="sqlite:///$GATE_DIR/gate.db" uv run alembic check
 
 # 2. lint and the offline suite: no new failures (the three known ones are deselected, so this must exit 0)
 uv run ruff check src tests
@@ -201,8 +206,10 @@ uv run pytest -q \
 # 3. real Chromium: the agent's browser tests and the end-to-end journey
 uv run playwright install chromium
 uv run pytest -q -m browser tests/test_agent_browser.py tests/test_local_runner_e2e.py
-uv run pytest -q -m browser      # the older browser tests too: slice C refactors core/render.py. A test that
-                                 # fails here must be shown to fail the same way on main, or it blocks.
+uv run pytest -q -m browser      # the older browser tests too (the pre-existing browser-marked files are
+                                 # tests/test_action_plans.py and tests/test_js_sites.py): slice C refactors
+                                 # core/render.py. A test that fails here must be shown to fail the same way
+                                 # on main, or it blocks.
 
 # 4. live server, documented commands, content asserted
 uv run python tests/smoke_local_runner.py          # must print SMOKE OK
@@ -212,14 +219,34 @@ cd frontend && npm ci && npm run lint && npx tsc --noEmit && npm run build
 ```
 
 Production runs Postgres, so the suite and the migration must also pass there. This step is **required whenever a
-local Postgres can be started** (Docker available); if it cannot, the gate report must say so explicitly instead of
-passing silently:
+local Postgres can be started**, by either method below; if neither is possible, the gate report must say so
+explicitly instead of passing silently. Both methods end with a server on `127.0.0.1:55432`, user `scraper0`,
+password `pw`, and two empty databases, `scraper0` and `scraper0_mig`.
+
+Start it, method A (Docker):
 
 ```bash
 docker run -d --rm --name scraper0-pg -e POSTGRES_USER=scraper0 -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=scraper0 \
   -p 55432:5432 postgres:16
 docker exec scraper0-pg sh -c 'until pg_isready -U scraper0; do sleep 1; done'
 docker exec scraper0-pg createdb -U scraper0 scraper0_mig
+```
+
+Start it, method B (no Docker: a throwaway instance from a local PostgreSQL install, e.g. Homebrew's; `initdb`,
+`pg_ctl` and `createdb` must be on `PATH`, for Homebrew under `$(brew --prefix postgresql@16)/bin`):
+
+```bash
+PG_DIR="$(mktemp -d)"
+printf 'pw\n' > "$PG_DIR/pw"
+initdb -D "$PG_DIR/data" -U scraper0 --auth=scram-sha-256 --pwfile="$PG_DIR/pw" >/dev/null
+pg_ctl -D "$PG_DIR/data" -o "-p 55432 -c listen_addresses=127.0.0.1" -l "$PG_DIR/log" -w start
+PGPASSWORD=pw createdb -h 127.0.0.1 -p 55432 -U scraper0 scraper0
+PGPASSWORD=pw createdb -h 127.0.0.1 -p 55432 -U scraper0 scraper0_mig
+```
+
+Then, with either:
+
+```bash
 SCRAPER0_ENV=test SCRAPER0_DATABASE_URL=postgresql+psycopg://scraper0:pw@127.0.0.1:55432/scraper0_mig \
   uv run alembic upgrade head
 SCRAPER0_ENV=test SCRAPER0_DATABASE_URL=postgresql+psycopg://scraper0:pw@127.0.0.1:55432/scraper0_mig \
@@ -228,25 +255,33 @@ SCRAPER0_TEST_POSTGRES_URL=postgresql+psycopg://scraper0:pw@127.0.0.1:55432/scra
   --deselect tests/test_api.py::test_api_keys_and_isolation \
   --deselect tests/test_api.py::test_refresh_items_and_change_feed \
   --deselect tests/test_api.py::test_ai_unavailable_is_reported_not_silent
-docker stop scraper0-pg
 ```
+
+Stop it: `docker stop scraper0-pg` (A), or `pg_ctl -D "$PG_DIR/data" -m fast stop && rm -rf "$PG_DIR"` (B).
 
 No infrastructure changes in Phase 1: no new cloud resource, no change under `deploy/` or `.github/workflows/`.
 The migration runs at start-up as every migration does (`auto_migrate`).
 
-**How the user tests it.** Needs a working dashboard sign-in (Zer0 settings in `.env`) and Google Chrome.
+**How the user tests it.** Needs a working dashboard sign-in (Zer0 settings in `.env`) and Google Chrome. The
+agent commands are the ones in `README.md` "Local runner", run from the repository root after `uv sync`; the agent
+itself needs no `.env` and no database. Without Google Chrome, run `uv run playwright install chromium` once (the
+fallback browser).
 
 1. Terminal 1: `uv run scraper0 serve`. Terminal 2: `cd frontend && npm run dev`. Open `http://localhost:3000`,
    sign in, open **Local runners** in the sidebar.
-2. Click **Add local runner**. The modal shows a code such as `K7M2Q-9XPTD` and two commands.
-3. Terminal 3: `uv run scraper0 agent pair K7M2Q-9XPTD --server http://localhost:3000`. It prints the workspace and
-   your email. The modal changes to "Paired".
+2. Click **Add local runner**. The modal shows a code such as `K7M2Q-9XPTD` and two commands in the
+   `uv run scraper0 agent …` form, to be run from the root of a checkout.
+3. Terminal 3, in the repository root: `uv run scraper0 agent pair K7M2Q-9XPTD --server http://localhost:3000`
+   (`--server` is needed for a local server; without it the agent pairs with `$SCRAPER0_AGENT_SERVER`, else
+   `https://scraper0.smalltech.in`). It prints the workspace and your email, and
+   `start it with: uv run scraper0 agent run`. The modal changes to "Paired".
 4. `uv run scraper0 agent run`. A Chrome window opens on an empty profile. Within 10 s the list shows your runner
-   **online**.
+   **online**. That window is the runner's: a tab you open in it while a job runs is closed when the job ends.
 5. In **Test your runner**, as a workspace admin, click **Set up a test action** with `https://example.com`, then
    **Render on my runner**. The Chrome window opens example.com in a tab and closes it; the card shows the final
    URL, the title "Example Domain", the HTML size and "0 captured calls". The job appears under **Jobs** as
-   `site_lookup`, succeeded.
+   `site_lookup`, succeeded. (The card asks for 25 s and then follows the job, because the dashboard proxy cuts
+   requests at 30 s; a slow page still shows its result.)
 6. The same call from a program:
    ```bash
    curl -sS -X POST "http://127.0.0.1:5001/v2/sites/example-com/actions/render_page/read" \
@@ -255,13 +290,17 @@ The migration runs at start-up as every migration does (`auto_migrate`).
    ```
    Expected: 200 with `data.output.html` containing `Example Domain`.
 7. A local test page with a captured call: Terminal 4 `uv run scraper0 agent demo-page`; stop the agent and start it
-   as `uv run scraper0 agent run --allow-host 127.0.0.1:8765` (it prints a warning about the exemption); set up a
-   test action for `http://127.0.0.1:8765`; render it. Expected: the HTML contains `scraper0 local runner demo` and
+   as `uv run scraper0 agent run --allow-host 127.0.0.1:8765` (it prints a warning about the exemption); below the
+   test form, under **Set up a test action for another site**, set one up for `http://127.0.0.1:8765`; pick it
+   and render it. Expected: the HTML contains `scraper0 local runner demo` and
    one captured call, `GET /data.json` 200, with body `{"hello": "runner"}`. Without `--allow-host` the same render
    fails with `url_blocked`: that is the SSRF guard working.
 8. Stop the agent (Ctrl-C). After at most 45 s the runner shows **offline**; **Render on my runner** now fails at
-   once with `runner_offline` and the hint to start the agent, and no new job appears.
-9. Click **Revoke**. `uv run scraper0 agent status` now exits 2 with "this runner was revoked".
+   once with `runner_offline` and the hint to start the agent, and no new job appears. (A render tried before the
+   runner shows offline waits 20 s and fails as `runner_busy`: a known wording limit,
+   [local-runner.md](local-runner.md) A33.)
+9. Click **Revoke**. `uv run scraper0 agent status` now exits 2 with "this runner was revoked" and the hint to run
+   `uv run scraper0 agent unpair` and pair again.
 
 Do not test against LinkedIn or X in this phase. Labelled stubs, not bugs: the **Site sign-ins** column, the
 **Queue while offline** switch and the **Failures and repair** card (each says "Coming soon").
@@ -272,6 +311,20 @@ Do not test against LinkedIn or X in this phase. Labelled stubs, not bugs: the *
 
 **Goal.** sales0 reads a LinkedIn profile, a company page and a search result list through `/v2`, as a named
 person, from that person's signed-in Chrome profile; a logged-out profile is visible and reported, never guessed.
+
+**Entry gate (decide before any slice touches LinkedIn).**
+- **What captured calls may leave the machine.** In Phase 1 the runner filters headers only: request bodies, URLs,
+  response bodies and the page HTML are returned as the page produced them
+  ([local-runner.md](local-runner.md) A30). A signed-in LinkedIn page carries CSRF and session tokens and other
+  people's private data in exactly those places, which conflicts with the rule that cookies and credentials never
+  leave the machine. Decide and specify the redaction or allow-list first: for example, a plan action returns only
+  its `extract` output and no captured calls, and a render action is refused on a site that has a sign-in.
+- **Revoke a member's runners when they are removed from a tenant** (A31; touches `api/routes_tenant.py`).
+- **Whether the WebSocket guard can stay as it is.** The runner guards WebSockets with Playwright's
+  `route_web_socket`, which replaces `window.WebSocket` with Playwright's mock in job tabs and popups
+  ([local-runner.md](local-runner.md) "SSRF", A25). A site can detect that. Evaluate it against LinkedIn before
+  any plan runs there: keep it, or guard the handshake another way (for example at the CDP level).
+- Optional accuracy fix: tell `runner_busy` from "stopped a moment ago" with `runners.is_busy()` (A33).
 
 **Capabilities (5).**
 1. **Local action plans.** A lookup action plan (`core/action_plans.py`, unchanged schema where possible) with
@@ -365,3 +418,21 @@ an hour later and see the refresh run.
 
 **Deferred beyond these phases (would need infrastructure or a separate decision):** a bucket for screenshots;
 push transport (websocket or Pub/Sub) if polling latency ever matters; a packaged desktop app; Windows support.
+
+**Deferred follow-ups found by the Phase 1 audits:**
+- **Redirect guard on the cloud renderer.** `core/render.py` `Renderer` (the pre-existing cloud path) guards
+  requests through Playwright's route handler, which does not see redirected requests in Chromium, so a rendered
+  page can redirect a sub-request or the navigation to a non-public address. The local runner closes this with CDP
+  `Fetch` interception ([local-runner.md](local-runner.md) "SSRF"); the cloud path needs the same, as its own
+  change with its own tests.
+- **Revoke a member's runners on removal** (Phase 2 entry gate above; until then the token is refused but the row
+  stays, A31).
+- **DNS rebinding on the runner** (the guard resolves once per host per job, Chrome resolves again): needs the
+  browser pinned to the resolved address.
+- **A shared pair rate limit** (today in memory per instance and keyed on a client-supplied header, A32).
+- **Make `scraper0/core/__init__.py` lazy.** Importing any `scraper0.core.*` module runs that `__init__`, which
+  eagerly imports the crawler, so the agent loads `crawler`, `llm_extract` (a prompt builder: no AI client, no
+  key), `bs4` and `curl_cffi` although it uses none of them. No AI client is imported or called on the runner
+  today; a lazy `__init__` would make the agent's import set match what it runs.
+- **A redirect hop of a popup's first navigation** can pass before the CDP guard is attached to the popup
+  ([local-runner.md](local-runner.md) "SSRF", accepted limits).

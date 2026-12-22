@@ -151,3 +151,45 @@ Harness friction met while writing the spec (0shot spec-writer on an existing re
   onboard a site or lock an action, so the smoke sets those up through the service functions.
 - The frontend has no test runner. The spec does not add one (no new frameworks); the UI is gated by lint,
   type-check and build plus the human test.
+
+## Local runner: Phase 1 built and audited, spec reconciled (2026-12-22, SMA-187)
+
+The spec now states what the build and its audits decided; each is a numbered `Assumed` (A24 to A37) in
+`spec/local-runner.md`.
+
+- **Same-site rule.** Comparing `site_id`s was not enough: the id is lossy, and Python and Chrome parse some URLs
+  differently (`https://evil.org\@example.com/` is `example.com` to Python and `evil.org` to Chrome). The rule is
+  now strict syntax plus host, scheme and port against `base_url`, and the server queues the URL it rebuilt.
+- **Redirects.** Playwright's route handler is not called for redirected requests in Chromium. The runner guards
+  them with CDP `Fetch` interception and fails a top-level navigation that leaves the site (`off_site_redirect`).
+  The cloud `Renderer` has the same gap and is a deferred follow-up in `spec/roadmap.md`.
+- **Accepted limits:** a popup's first request is unguarded; DNS rebinding between the guard's lookup and
+  Chrome's; the pair rate limit is per instance and keyed on a client-supplied header; `runner_busy` is also shown
+  for a runner stopped less than the online window ago.
+- **Open before Phase 2 (LinkedIn):** captured bodies, URLs and HTML leave the machine unfiltered (only headers
+  are filtered). Decide the redaction or allow-list first. Also: revoke a removed member's runners.
+- **Online window:** the agent polls every 3 s and heartbeats every 10 s whatever the window is. Short windows
+  (tests, the smoke's 2 s) need `--long-poll`; a deployment should stay at 30 s or more.
+- **Postgres gate without Docker:** a throwaway `initdb`/`pg_ctl` instance on `127.0.0.1:55432` (Homebrew
+  PostgreSQL) works as well as the `postgres:16` container; the roadmap gives both.
+- The three `tests/test_api.py` failures on `main` are still there and still deselected (date-dependent fixtures
+  suspected, not investigated).
+
+## Local runner: final reconciliation after the agent fixes (2026-12-22, SMA-187)
+
+- **Popups (corrects the note above).** A popup's first request is now guarded, by a context-wide route held for
+  the render. What remains open is only a redirect hop of a popup's first navigation, before the CDP guard is
+  attached to the new tab.
+- **The runner's window is the runner's.** Every tab that appears during a render is closed when it ends, a tab
+  the person opened by hand included.
+- **WebSocket guard has a cost.** Playwright's `route_web_socket` replaces `window.WebSocket` with a mock in job
+  tabs, which a site can detect. Fine for Phase 1; it is on the Phase 2 entry gate to evaluate before LinkedIn.
+- **Hang recovery kills only its own.** On a timeout the agent SIGKILLs the browser processes it started on its
+  profile and clears Chrome's Singleton lock files only when nothing runs on the profile. It relies on `ps`, so
+  on Windows nothing is killed.
+- **"No AI on the runner" means no AI client.** `scraper0/core/__init__.py` imports the crawler eagerly, so the
+  agent still loads `core.llm_extract` (a prompt builder, no client, no key), `bs4` and `curl_cffi`. Making that
+  `__init__` lazy is a deferred follow-up in `spec/roadmap.md`.
+- **`cancelled` is decided by the server's flag.** A runner that reports `cancelled` on a job with no cancel flag
+  gets status `failed` with `error_code = "cancelled"`.
+- `runner_online_window_s` minimums (A34) are guidance; `config.py` accepts any value from 1.

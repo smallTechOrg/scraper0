@@ -197,7 +197,8 @@ def read(site_id: str, name: str, request: Request, response: Response, body: di
     with session_scope() as s:
         mode = _call(sites_svc.get_action, s, site_id, name).mode
     if mode == "lookup":
-        status, data = _call(site_calls.read_lookup, p.tenant_id, site_id, name, body)
+        status, data = _call(site_calls.read_lookup, p.tenant_id, site_id, name, body,
+                             caller_email=p.user.email if p.user else None)
         response.status_code = status
         return {"data": data}
     return {"data": _call(site_calls.read_list, p.tenant_id, site_id, name, body)}

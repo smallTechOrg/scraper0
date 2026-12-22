@@ -109,6 +109,28 @@ class ApiKey(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
 
 
+class Runner(Base):
+    """A local runner (spec/local-runner.md): one installed agent, owned by (tenant, person). It is `pending` until
+    its pairing code is traded for the runner token; only hashes of the code and the token are stored. At most one
+    live (unrevoked) runner per person per tenant, enforced in services/runners.py."""
+    __tablename__ = "runners"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)   # the run_as account
+    name: Mapped[str] = mapped_column(String(100), default="Local runner")
+    pairing_code_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)  # NULL once used
+    pairing_expires_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)         # NULL until paired
+    token_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)                    # shown in the UI
+    platform: Mapped[str] = mapped_column(String(64), default="")
+    agent_version: Mapped[str] = mapped_column(String(32), default="")
+    sessions: Mapped[dict] = mapped_column(JSON, default=dict)                                     # Phase 2; {} in Phase 1
+    created_at: Mapped[datetime] = mapped_column(TS, default=now)
+    paired_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+
+
 # ------------------------------------------------------------------ AI
 
 class AIProvider(Base):
@@ -171,6 +193,7 @@ class EntitySpecRow(Base):
 
 class Job(Base):
     __tablename__ = "jobs"
+    __table_args__ = (Index("ix_jobs_runner_queue", "runner_user_id", "status"),)
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     tenant_id: Mapped[str] = mapped_column(String(32), index=True)
     kind: Mapped[str] = mapped_column(String(32))                                # site_* | connector (old: crawl, ingest)
@@ -186,6 +209,11 @@ class Job(Base):
     started_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
     heartbeat_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    # local runner (spec/local-runner.md): all NULL for cloud jobs
+    runner_user_id: Mapped[str | None] = mapped_column(String(32), nullable=True)   # set = a local job for this person's runner
+    runner_id: Mapped[str | None] = mapped_column(String(32), nullable=True)        # the runner that claimed it
+    claim_deadline_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)       # machine-readable failure reason
 
 
 class JobEvent(Base):
@@ -264,7 +292,8 @@ class SiteAction(Base):
     kind: Mapped[str] = mapped_column(String(16))                                # read | write
     mode: Mapped[str] = mapped_column(String(16), default="list")               # list | lookup | write
     entity: Mapped[str] = mapped_column(String(64), default="event")
-    implementation: Mapped[str] = mapped_column(String(16), default="learned")  # learned | code
+    implementation: Mapped[str] = mapped_column(String(16), default="learned")  # learned | code | plan | render
+    run_on: Mapped[str] = mapped_column(String(8), default="cloud", server_default="cloud")   # cloud | local
     connector: Mapped[str | None] = mapped_column(String(64), nullable=True)
     connector_action: Mapped[str | None] = mapped_column(String(64), nullable=True)
     seed_urls: Mapped[list] = mapped_column(JSON, default=list)

@@ -16,6 +16,7 @@ runs the locked version's **plan**, a recipe stored as data, without AI. hashtag
 | **Sites and actions** | Onboard a site (shared by every tenant), learn or attach an action, lock a version: that is the contract callers use (`POST /v2/sites/{site}/actions/{action}/read`). Three failed refreshes mark an action broken; repair learns a new draft to lock. |
 | **Code connectors** | TEAMEVEREST, MYBHARATGOVIN, IVOLUNTEERIN (events), seeded as locked code actions. |
 | **Action plans** | Lookups and writes as data, run in a browser: login with session reuse, AI-read captcha, forms, one commit step, verify. SmartOne BLR (BBMP complaints: `track_issue`, `report_issue`) ships as plans, seeded as drafts for an admin to lock. |
+| **Local runner** | For sites that cannot be reached or acted on from the cloud: a person pairs their machine (`scraper0 agent`), and a locked local action called with `run_as` renders in a dedicated Chrome profile there. No AI runs on the machine, and its cookies never leave it ([spec/local-runner.md](spec/local-runner.md)). |
 | **Jobs** | History of every learn, refresh and write, with live progress over SSE and cancel; Cloud Tasks on Cloud Run. |
 | **Schedules** | `/v1/sources` refresh a locked site action on an interval; admins can also "Refresh now". |
 | **Stored results + change feed** | One item store per site + action, shared by every tenant; `GET /v1/items/changes?cursor=` returns only what is new or changed. |
@@ -50,7 +51,7 @@ The local database is SQLite under `./data`. Jobs run in a local worker pool, an
 uv run pytest                     # offline suite (no network, no AI)
 uv run pytest -m network          # live portal checks
 uv run ruff check src tests
-uv run scraper0 --help            # migrate | tick | create-tenant | create-api-key | gen-secret-key | reencrypt-secrets
+uv run scraper0 --help            # migrate | tick | create-tenant | create-api-key | create-runner-pairing | gen-secret-key | reencrypt-secrets | agent
 ```
 
 ## Using the API
@@ -67,6 +68,42 @@ curl "$API/v1/items/changes?entity=event&cursor=$CURSOR" -H "X-API-Key: $KEY"
 Full contract: [spec/api-v2.md](spec/api-v2.md) (sites and actions) and [spec/api.md](spec/api.md) (auth, jobs history,
 schedules, items). Plans: [spec/recipes.md](spec/recipes.md). Design: [spec/architecture.md](spec/architecture.md) and
 [spec/sites-and-actions.md](spec/sites-and-actions.md). Deploying to Cloud Run: [docs/deploy.md](docs/deploy.md).
+
+## Local runner (browser jobs on your own machine)
+
+The agent runs from a checkout of this repository on the person's machine (macOS or Linux, with Google Chrome; without
+Chrome it falls back to Playwright's Chromium, installed once with `uv run playwright install chromium`). It needs no
+`.env` and no database. Run these from the repository root:
+
+```bash
+uv sync
+uv run playwright install chromium   # only when Google Chrome is not installed (the fallback browser)
+uv run scraper0 agent pair K7M2Q-9XPTD --server https://scraper0.smalltech.in   # the code: dashboard → Local runners → Add local runner
+uv run scraper0 agent run          # opens Chrome on a dedicated profile and takes jobs until Ctrl-C
+uv run scraper0 agent status       # who this machine is paired as, and what the server says (exit 0 ok, 1 not paired, 2 rejected)
+uv run scraper0 agent unpair       # revoke the runner and remove its token; the Chrome profile is kept
+```
+
+`pair` writes the runner token to `~/.scraper0/agent/config.json` (mode `0600`); the Chrome profile is
+`~/.scraper0/agent/chrome-profile/`. `--home DIR` or `SCRAPER0_AGENT_HOME` moves both, and `SCRAPER0_AGENT_SERVER` sets
+the default `--server` (for a local server: `--server http://localhost:3000`). `run` also takes `--headless`,
+`--browser auto|chrome|chromium`, `--once` and `--long-poll`. A `--home` directory the agent creates is private
+(`0700`); one that already exists is used only if it already is, and its mode is never changed.
+
+A page that hangs the browser past the job's deadline fails that job (`job_timeout`); the agent then force-quits the
+runner's own Chrome (only the one it started on its dedicated profile, never another Chrome on the machine) and starts
+a fresh one on the same profile for the next job. Tabs opened in the runner's window during a job are closed when the
+job ends, and a page that ends on another host than the one asked for is refused (`off_site_redirect`).
+
+The runner only opens public addresses. To try it against a page on your own machine:
+
+```bash
+uv run scraper0 agent demo-page                           # a test page on http://127.0.0.1:8765
+uv run scraper0 agent run --allow-host 127.0.0.1:8765     # lets exactly that address through, with a warning
+```
+
+Without the dashboard (an operator, on the server): `uv run scraper0 create-runner-pairing <tenant_slug> <email>` prints
+a pairing code. Details: [spec/local-runner.md](spec/local-runner.md).
 
 ## Backing up what was learned
 
@@ -86,6 +123,7 @@ src/scraper0/
   api/          FastAPI routes (public, tenant, jobs, admin, v2 sites and actions) + auth
   jobs/         runner (claim/run/progress/cancel), execute (per kind), scheduler, cloud_tasks
   services/     sites, site_runs (learn/refresh/write), site_calls (reads, writes), items (change feed), ai, auth
+  agent/        the local runner (`scraper0 agent`): pairing store, protocol client, Chrome profile, loop
   core/         plans (schema + runner), plan_learn, crawler (learning only), recipes (layout rules),
                 json_extract (JSON mapping), fetch (SSRF/robots), render (headless Chromium), llm, signed_urls
   events/       event engine, extractors, classify, dedupe

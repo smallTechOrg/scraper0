@@ -32,18 +32,119 @@ class SiteError(Exception):
 
 # ------------------------------------------------------------------ identity
 
+MAX_URL_CHARS = 8192
+
+
+def _encodable(url: str) -> bool:
+    """False for a string that cannot be stored or sent: a lone surrogate (U+D800..U+DFFF, which JSON can carry as
+    "\\ud800") or anything else that is not UTF-8 text."""
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in url):
+        return False
+    try:
+        url.encode("utf-8")
+    except UnicodeError:
+        return False
+    return True
+
+
+def _bare_host(host: str) -> str:
+    """The host without one leading "www.", kept when what remains has no dot (www.com is not com)."""
+    rest = host.removeprefix("www.")
+    return rest if "." in rest else host
+
+
 def parse_base_url(url: str) -> tuple[str, str, str]:
     """→ (site_id, base_url, name). site_id = host without www., dots replaced by dashes."""
     if not isinstance(url, str) or not url.strip():
         raise SiteError(422, "invalid_input", "base_url is required")
-    p = urlsplit(url.strip())
+    if len(url) > MAX_URL_CHARS or not _encodable(url):
+        raise SiteError(422, "invalid_input", f"base_url must be an http(s) URL of at most {MAX_URL_CHARS} "
+                                              "characters of valid text")
+    try:
+        p = urlsplit(url.strip())
+        port = p.port                       # ValueError: not a number, or out of range
+    except ValueError:
+        raise SiteError(422, "invalid_input", "base_url must be an http(s) URL with a valid host and port") from None
     if p.scheme not in ("http", "https") or not p.hostname:
         raise SiteError(422, "invalid_input", "base_url must be an http(s) URL")
     host = p.hostname.lower()
-    netloc = host + (f":{p.port}" if p.port else "")
-    name = host.removeprefix("www.")
-    site_id = (name + (f"-{p.port}" if p.port else "")).replace(".", "-")
+    netloc = host + (f":{port}" if port else "")
+    name = _bare_host(host)
+    site_id = (name + (f"-{port}" if port else "")).replace(".", "-")
     return site_id, f"{p.scheme}://{netloc}", name
+
+
+DEFAULT_PORTS = {"http": 80, "https": 443}
+_STRICT_URL = re.compile(r"(https?)://([^/?#]*)([^?#]*)(?:\?([^#]*))?(?:#.*)?", re.I | re.S)
+_STRICT_NETLOC = re.compile(r"([^:@\[\]]+)(?::([0-9]{1,5}))?")
+
+
+def strict_url(url) -> tuple[str, str, int | None, str, str]:
+    """Parse an http(s) URL so that this reading and a browser's (WHATWG URL) cannot differ.
+    → (scheme, host, port, path, query): host lower-cased and IDNA-normalised (ASCII), port None when not written,
+    path starting with "/", fragment dropped. ValueError (with the reason) for anything else: not a string, longer
+    than MAX_URL_CHARS, a lone surrogate (not UTF-8 text), a backslash, whitespace or a control character anywhere,
+    userinfo, another scheme, no host, an IPv6 literal, a port that is not 1–65535."""
+    if not isinstance(url, str) or not url:
+        raise ValueError("it must be a string")
+    if len(url) > MAX_URL_CHARS:                    # before anything scans it
+        raise ValueError(f"it must be at most {MAX_URL_CHARS} characters")
+    if not _encodable(url):
+        raise ValueError("it must be valid text (no lone surrogate)")
+    if "\\" in url:
+        raise ValueError("it must not contain a backslash")
+    if any(c.isspace() or ord(c) < 0x21 or 0x7f <= ord(c) <= 0x9f for c in url):
+        raise ValueError("it must not contain spaces or control characters")
+    m = _STRICT_URL.fullmatch(url)
+    if m is None:
+        raise ValueError("it must be an http(s) URL")
+    scheme, netloc, path, query = m.group(1).lower(), m.group(2), m.group(3), m.group(4) or ""
+    if "@" in netloc:
+        raise ValueError("it must not carry a user name or password")
+    n = _STRICT_NETLOC.fullmatch(netloc)
+    if n is None:
+        raise ValueError("it must have a host name and, at most, a numeric port")
+    try:
+        host = n.group(1).lower().encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        raise ValueError("its host name is not valid") from None
+    if not host:
+        raise ValueError("it must have a host name")
+    port = int(n.group(2)) if n.group(2) else None
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("its port must be from 1 to 65535")
+    return scheme, host, port, path or "/", query
+
+
+def same_site_url(url, base_url: str) -> str:
+    """`url` checked to be a page of the site at `base_url` → its canonical form
+    (scheme://host[:port]/path[?query]). ValueError (with the reason) when it is not.
+
+    Same site = the same host, scheme and port, compared against the site's base_url (never its site_id):
+    - host: equal after dropping one leading "www." on each side, and only when what remains still has a dot
+      (www.com is not com); no other subdomain.
+    - base_url written with a port: the URL's scheme and port (its scheme's default when not written) must both
+      equal the base_url's.
+    - base_url without a port: the URL must be on the default port of its own scheme, and its scheme must be the
+      base_url's, except that https is always accepted for an http site. Upgrade allowed, downgrade never: an
+      http URL of an https site would send the signed-in profile's non-Secure cookies in clear text."""
+    scheme, host, port, path, query = strict_url(url)
+    site_scheme, site_host, site_port, _, _ = strict_url(base_url)
+    if _bare_host(host) != _bare_host(site_host):
+        raise ValueError("it is on another host")
+    default = DEFAULT_PORTS[scheme]
+    port = port or default
+    if site_port is not None:
+        if scheme != site_scheme:
+            raise ValueError(f"it must use {site_scheme}, as the site does")
+        if port != site_port:
+            raise ValueError("it is on another port")
+    else:
+        if scheme != site_scheme and not (site_scheme == "http" and scheme == "https"):
+            raise ValueError(f"it must use {site_scheme}, as the site does")
+        if port != default:
+            raise ValueError("it is on another port")
+    return f"{scheme}://{host}" + ("" if port == default else f":{port}") + path + (f"?{query}" if query else "")
 
 
 def site_id_of(url: str) -> str:
@@ -115,6 +216,52 @@ PLAN_ACTIONS = [
 def _plan_kind(plan: dict) -> tuple[str, str]:
     """→ (kind, mode) of an action plan."""
     return ("write", "write") if plan["mode"] == "write" else ("read", "lookup")
+
+
+# The render action (spec/local-runner.md): a lookup that renders one URL of its site on a person's local runner.
+# In Phase 1 it is the only local action, and creating one is what marks it local.
+RENDER_OPTIONS = {"timeout_s": 75, "block_resources": True}
+MAX_RENDER_TIMEOUT_S = 300
+RENDER_INPUT_SCHEMA = {
+    "type": "object",
+    "properties": {"url": {"type": "string", "format": "uri", "description": "a page on this site"}},
+    "required": ["url"],
+}
+_CAPTURED_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "method": _STR, "url": _STR,
+        "headers": {"type": "object", "description": "request headers; credential headers are dropped on the runner"},
+        "body": _NSTR, "status": {"type": "integer"}, "content_type": _STR,
+        "response": {"type": ["string", "null"], "description": "the response body; null when left out for size"},
+        "secret_headers": {"type": "array", "items": _STR, "description": "names of the headers that were dropped"},
+        "response_headers": {"type": "object", "description": "response headers, without Set-Cookie"}},
+}
+RENDER_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "html": {"type": "string", "description": "the rendered DOM"},
+        "final_url": _STR,
+        "requests": {"type": "array", "maxItems": 60, "items": _CAPTURED_SCHEMA,
+                     "description": "every xhr/fetch the page made, any method or host"},
+        "opened": {"type": "array", "maxItems": 0, "description": "always empty on the runner"},
+        "dropped_responses": {"type": "integer", "description": "response bodies left out for size"}},
+    "required": ["html", "final_url", "requests"],
+}
+
+
+def render_options(value) -> dict:
+    """The options of a render action as stored in its version snapshot → {"timeout_s", "block_resources"}.
+    SiteError(422) when they are not that."""
+    if not isinstance(value, dict):
+        raise SiteError(422, "invalid_input", "render must be an object: {\"timeout_s\", \"block_resources\"}")
+    timeout_s, block = value.get("timeout_s"), value.get("block_resources")
+    if (isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float))
+            or not 1 <= timeout_s <= MAX_RENDER_TIMEOUT_S):
+        raise SiteError(422, "invalid_input", f"render.timeout_s must be a number from 1 to {MAX_RENDER_TIMEOUT_S}")
+    if not isinstance(block, bool):
+        raise SiteError(422, "invalid_input", "render.block_resources must be true or false")
+    return {"timeout_s": timeout_s, "block_resources": block}
 
 
 def schemas_for(mode: str) -> tuple[dict, dict]:
@@ -202,7 +349,8 @@ def _iso(d: datetime | None) -> str | None:
 
 def action_public(a: SiteAction) -> dict:
     return {"site_id": a.site_id, "name": a.name, "kind": a.kind, "entity": a.entity,
-            "implementation": a.implementation, "seed_urls": list(a.seed_urls or []), "status": a.status,
+            "implementation": a.implementation, "run_on": a.run_on or "cloud",
+            "seed_urls": list(a.seed_urls or []), "status": a.status,
             "locked_version": a.locked_version, "input_schema": a.input_schema or {},
             "output_schema": a.output_schema or {}, "last_success_at": _iso(a.last_success_at),
             "last_failure_at": _iso(a.last_failure_at), "consecutive_failures": a.consecutive_failures or 0}
@@ -218,10 +366,14 @@ def _actions(s, site_id: str) -> list[SiteAction]:
     return list(s.scalars(select(SiteAction).where(SiteAction.site_id == site_id).order_by(SiteAction.name)))
 
 
+def _action_summary(a: SiteAction) -> dict:
+    return {"name": a.name, "kind": a.kind, "mode": a.mode, "status": a.status, "run_on": a.run_on or "cloud"}
+
+
 def site_summary(s, site: Site, actions: list[SiteAction] | None = None) -> dict:
     actions = actions if actions is not None else _actions(s, site.site_id)
     return {"site_id": site.site_id, "base_url": site.base_url, "name": site.name,
-            "actions": [{"name": a.name, "kind": a.kind, "mode": a.mode, "status": a.status} for a in actions]}
+            "actions": [_action_summary(a) for a in actions]}
 
 
 def site_public(s, site: Site) -> dict:
@@ -280,6 +432,11 @@ def create_action(site_id: str, body: dict, tenant_id: str | None) -> dict:
     name = body.get("name")
     if not isinstance(name, str) or not ACTION_NAME.fullmatch(name):
         raise SiteError(422, "invalid_input", "name must be snake_case (a-z, 0-9, _; ≤ 64 characters)")
+    if body.get("implementation") == "render":
+        return _create_render_action(site_id, name, body, tenant_id)
+    if body.get("run_on", "cloud") != "cloud":
+        raise SiteError(422, "invalid_input", "only a render action (\"implementation\": \"render\") can run on a "
+                                              "local runner; run_on must be cloud here")
     if body.get("plan") is not None:
         return _create_plan_action(site_id, name, body, tenant_id)
     kind = body.get("kind", "read")
@@ -310,6 +467,29 @@ def create_action(site_id: str, body: dict, tenant_id: str | None) -> dict:
                        created_by_tenant=tenant_id)
         s.add(a)
         s.flush()
+        return action_public(a)
+
+
+def _create_render_action(site_id: str, name: str, body: dict, tenant_id: str | None) -> dict:
+    """A render action: a local lookup of one page of this site. Draft version 1 is created with it; it needs no
+    learning and no preview, only an admin's lock."""
+    if body.get("kind", "read") != "read":
+        raise SiteError(422, "invalid_input", "kind must be read for a render action")
+    if body.get("run_on", "local") != "local":
+        raise SiteError(422, "invalid_input", "run_on must be local for a render action")
+    if body.get("plan") is not None:
+        raise SiteError(422, "invalid_input", "a render action takes no plan")
+    with session_scope() as s:
+        site = get_site(s, site_id)
+        if s.scalar(select(SiteAction).where(SiteAction.site_id == site_id, SiteAction.name == name)):
+            raise SiteError(409, "action_exists", f"site {site_id!r} already has an action {name!r}")
+        a = SiteAction(site_id=site_id, name=name, kind="read", mode="lookup", entity="page", implementation="render",
+                       run_on="local", seed_urls=[site.base_url], status="draft", input_schema=RENDER_INPUT_SCHEMA,
+                       output_schema=RENDER_OUTPUT_SCHEMA, created_by_tenant=tenant_id)
+        s.add(a)
+        s.flush()
+        s.add(ActionVersion(action_id=a.id, version=1, status="draft", preview=None,
+                            implementation_snapshot={"implementation": "render", "render": dict(RENDER_OPTIONS)}))
         return action_public(a)
 
 
@@ -423,14 +603,18 @@ def contract(site_id: str, name: str, base: str) -> dict:
                 body["force"] = False
             body["timeout_s"] = 300 if a.mode == "write" else 60
             extra = " \\\n  -H 'Idempotency-Key: <your-unique-key>'" if a.mode == "write" else ""
+        elif a.implementation == "render":                    # a page of this site, rendered on a local runner
+            body = {"input": {"url": f"{s.get(Site, site_id).base_url}/"}, "run_as": "<member email>", "timeout_s": 60}
+            extra = ""
         elif a.mode == "lookup":                              # a code lookup or write: its schema says the input
             body = {"input": {}, "timeout_s": 60}
             extra = ""
         else:
             body = {"input": {}, "force": False, "timeout_s": 300}
             extra = " \\\n  -H 'Idempotency-Key: <your-unique-key>'"
+        run_on = a.run_on or "cloud"
         curl = (f"curl -sS -X POST '{endpoint}' \\\n  -H \"X-API-Key: $SCRAPER0_API_KEY\" \\\n"
                 f"  -H 'Content-Type: application/json'{extra} \\\n  -d '{json.dumps(body)}'")
-        return {"site_id": site_id, "action": name, "kind": a.kind, "version": v.version,
+        return {"site_id": site_id, "action": name, "kind": a.kind, "version": v.version, "run_on": run_on,
                 "input_schema": a.input_schema or {}, "output_schema": a.output_schema or {},
                 "endpoint": endpoint, "curl": curl}

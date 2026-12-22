@@ -169,9 +169,15 @@ POST /v2/sites/example-com/actions/render_page/read
 
 - **`run_as`** is the sign-in email of a member of the caller's tenant who has paired a runner. It is ignored on
   `cloud` actions, so existing calls are unchanged. On a local action it is required with an API key (422
-  `invalid_input` when missing) and defaults to the signed-in person in the dashboard.
-- **`run_on`** is part of `Action`, of each action entry in `SiteSummary`, and of `Contract`
-  (`"cloud"` unless stated). A local action's contract `curl` includes `"run_as"`.
+  `invalid_input` when missing or blank) and defaults to the signed-in person in the dashboard. An API key can
+  list the accounts with `GET /v1/runners`.
+- **`input.url`** must be a page of the action's own site: strict `http(s)` syntax, and the host, scheme and port
+  of the site's `base_url` (`https` is accepted for an `http` site, never the reverse). Anything else is 422
+  `invalid_input` and nothing is queued. The exact rule: [local-runner.md](local-runner.md) "The same-site rule".
+- **`auth`** is refused on a local read (422 `invalid_input`): credentials are never forwarded to a runner.
+- **`run_on`** is part of `Action`, of every action entry in `SiteSummary` (cloud actions too), and of `Contract`
+  (`"cloud"` unless stated). A local action's contract `curl` includes `"run_as"`. On create, `"run_on": "local"`
+  without `"implementation": "render"` is 422 `invalid_input`.
 - **Render actions** are the first local action type:
   `POST /v2/sites/{site_id}/actions {"name": "render_page", "implementation": "render"}` (tenant admin) creates a
   lookup action with `run_on: "local"` and a draft version 1, which is locked like any version. Its input is
@@ -184,7 +190,14 @@ POST /v2/sites/example-com/actions/render_page/read
 
 `site_not_onboarded`, `action_not_available`, `action_exists`, `invalid_input`, `action_failed`, `outcome_unknown`,
 `forbidden`, `unauthenticated`. Local actions add `runner_not_found` (404) and `runner_offline`, `runner_busy`,
-`runner_lost` (503).
+`runner_lost` (503). A local `action_failed` (422) carries a `reason`: a runner code (`url_blocked`,
+`off_site_redirect`, `render_failed`, `job_timeout`, `browser_unavailable`, `result_too_large`, `unsupported_job`,
+`invalid_result`, `cancelled`) with a `job_id`, or `invalid_render_options` with no job (the locked version's
+render options are invalid). The `reason` is the job's `error_code`, unchanged. Two a caller may want to tell
+apart: `url_blocked` (the runner refused the URL, or the page went to an address that is not public) and
+`off_site_redirect` (the page ended on another host or port than the one asked for; the message names both, and
+nothing of the page is returned). The table, and what each failure carries, is in
+[local-runner.md](local-runner.md) "Failure reasons".
 
 ## Behaviour details
 

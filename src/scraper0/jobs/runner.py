@@ -59,7 +59,8 @@ def job_public(j: Job, include_result: bool = True) -> dict:
     if (j.input or {}).get("auth_enc"):
         inp["auth"] = "***"
     site_action = inp.get("site_action") or (inp.get("action") if j.kind.startswith("site_") else None)
-    d = {"id": j.id, "kind": j.kind, "status": j.status, "input": inp, "error": j.error, "progress": j.progress or {},
+    d = {"id": j.id, "kind": j.kind, "status": j.status, "input": inp, "error": j.error,
+         "error_code": j.error_code, "progress": j.progress or {},
          "site_id": inp.get("site_id"), "action": site_action,
          "source_id": j.source_id, "created_at": j.created_at.isoformat() if j.created_at else None,
          "started_at": j.started_at.isoformat() if j.started_at else None,
@@ -187,8 +188,9 @@ def request_cancel(job_id: str) -> None:
 # ------------------------------------------------------------------ run
 
 def run_job(job_id: str) -> None:
-    with session_scope() as s:   # atomic claim: only one worker ever runs a job
-        claimed = s.execute(update(Job).where(Job.id == job_id, Job.status == "queued").values(
+    with session_scope() as s:   # atomic claim: only one worker ever runs a job; never a local runner's job
+        claimed = s.execute(update(Job).where(Job.id == job_id, Job.status == "queued",
+                                              Job.runner_user_id.is_(None)).values(
             status="running", started_at=now(), heartbeat_at=now(), attempts=Job.attempts + 1)).rowcount
         if not claimed:
             return
