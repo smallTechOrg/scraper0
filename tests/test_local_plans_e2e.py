@@ -69,20 +69,23 @@ class PlanBrowser:
     def render(self, url, timeout_s=75, block_resources=True):          # never used by a plan job
         raise AssertionError("a plan job must not render")
 
-    def run_plan(self, plan, input, base_url, timeout_s=90, progress=None):
+    def run_plan(self, plan, input, base_url, timeout_s=90, progress=None, budget=None):
         with self.lock:
-            self.calls.append({"plan": plan, "input": dict(input), "base_url": base_url, "timeout_s": timeout_s})
+            self.calls.append({"plan": plan, "input": dict(input), "base_url": base_url, "timeout_s": timeout_s,
+                               "budget": budget})
+        usage = {"page_loads": 1, "scrolls": 0, "expands": 0, "menus": 0}     # one goto, as LocalBrowser counts it
         if progress is not None:
             progress(f"opened {base_url}/in/{input['profile']}/?trk={TOKEN}", {"step": "open"})
         if self.signed_out:
             raise RenderError("runner_needs_login", f"the session check failed (li_at={TOKEN})",
                               {"url": f"{base_url}/authwall?sessionRedirect=x&trk={TOKEN}", "title": "Sign Up"},
-                              step="session")
+                              step="session", usage=dict(usage))
         return PlanRun(
             output={"profile_url": f"{base_url}/in/{input['profile']}/", "handle": input["profile"], "name": NAME,
                     "headline": HEADLINE, "about": f"Co-chair of the foundation. debug: {TOKEN}"},
             session="ok", final_url=f"{base_url}/in/{input['profile']}/?trk={TOKEN}", calls=[],
-            stats={"outcomes": {}, "alternatives": {}, "targets": {}, "retries": 0, "failed_step": None, "ms": 40})
+            stats={"outcomes": {}, "alternatives": {}, "targets": {}, "retries": 0, "failed_step": None, "ms": 40},
+            usage=dict(usage))
 
 
 class Clock:
@@ -146,7 +149,8 @@ def test_a_local_plan_read_is_redacted_paced_and_reports_a_signed_out_profile(jo
     r = read(key, profile=PROFILE_URL)
     assert r.status_code == 200, r.text
     d = r.json()["data"]
-    assert set(d) == {"site_id", "action", "version", "output", "job_id", "run_as"}     # no "ai", no "calls"
+    assert set(d) == {"site_id", "action", "version", "output", "job_id", "run_as", "usage"}   # no "ai", no "calls"
+    assert d["usage"] == {"page_loads": 1, "scrolls": 0, "expands": 0, "menus": 0}        # P3.7: 200 adds usage
     assert (d["site_id"], d["action"], d["version"], d["run_as"]) == (SITE, ACTION, 1, BOB)
     out = d["output"]
     assert (out["name"], out["headline"], out["handle"]) == (NAME, HEADLINE, "williamhgates")
@@ -155,6 +159,7 @@ def test_a_local_plan_read_is_redacted_paced_and_reports_a_signed_out_profile(jo
     [call] = browser.calls
     assert (call["input"], call["base_url"]) == ({"profile": "williamhgates"}, BASE)     # normalised on the server
     assert call["plan"]["mode"] == "lookup" and call["timeout_s"] == 90
+    assert call["budget"] == 1                                       # P3.8: the job's page budget reaches run_plan
     first = job(d["job_id"])
     assert (first.status, first.error_code, first.runner_id) == ("succeeded", None, agent.id)
     assert "ai" not in first.result and first.result["data"] == out
@@ -190,6 +195,8 @@ def test_a_local_plan_read_is_redacted_paced_and_reports_a_signed_out_profile(jo
     failed = job(e["job_id"])
     assert (failed.status, failed.error_code) == ("failed", "runner_needs_login")
     assert failed.result["error"]["step"] == "session" and failed.result.get("data") is None
+    assert e["usage"]["page_loads"] == 1 and failed.result["usage"]["page_loads"] == 1      # P3.6: the goto counted
+    assert e["safety"]["kind"] == "logout" and e["safety"]["cooldown_until"]               # P3.5: 5 min pause
     assert TOKEN not in stored(e["job_id"]) and TOKEN not in r.text
     view = runner_view(acme, agent.id)
     assert view["sessions"][SITE]["state"] == "logged_out" and view["sessions"][SITE]["checked_at"]
@@ -198,7 +205,10 @@ def test_a_local_plan_read_is_redacted_paced_and_reports_a_signed_out_profile(jo
     # 5. `agent login` reports the sign-in: the runner shows ok again
     reported = agent.client.report_session(SITE, "ok")
     assert reported["sessions"][SITE]["state"] == "ok"
-    assert runner_view(acme, agent.id)["sessions"][SITE]["state"] == "ok"
+    view = runner_view(acme, agent.id)
+    assert view["sessions"][SITE]["state"] == "ok"
+    assert view["pacing"][SITE]["cooldown"] is None                  # agent login clears the logout pause
+    assert view["pacing"][SITE]["page_loads_today"] == 3             # three reads ran, the refused one counted none
 
     # nothing the agent printed carries the token, and the stored jobs never held it
     printed = capsys.readouterr().err

@@ -53,8 +53,10 @@ class FakePlanBrowser:
         self.renders.append(url)
         raise AssertionError("a plan job must not render")
 
-    def run_plan(self, plan, input, base_url, timeout_s=90, progress=None):
-        self.plans.append({"plan": plan, "input": input, "base_url": base_url, "timeout_s": timeout_s})
+    def run_plan(self, plan, input, base_url, timeout_s=90, progress=None, **budget):
+        # P3.8: `budget=` is passed only for a job that has one; a Phase 2 job never has
+        assert set(budget) <= {"budget"}
+        self.plans.append({"plan": plan, "input": input, "base_url": base_url, "timeout_s": timeout_s, **budget})
         if self.on_run:
             self.on_run(progress)
         if self.error:

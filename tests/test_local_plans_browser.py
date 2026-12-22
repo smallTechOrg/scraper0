@@ -5,7 +5,11 @@ tests/fake_linkedin.py on 127.0.0.1. Never LinkedIn, never the person's real pro
 Covers: signing in by the plan's descriptor (and the session surviving a restart), the three plans reading exactly
 the fixture's values (with LinkedIn's legacy classes and with the fallback markup), the failures a person meets
 (an unknown handle, an expired session, a security check, a redirect off the site, a plan leaving the site), that
-no token of the fixture reaches what the runner sends, and the whole journey through the app."""
+no token of the fixture reaches what the runner sends, and the whole journey through the app.
+
+Phase 3 (P3.5, P3.13): the plans carry pace and the LinkedIn safety rules, so the runner here paces at
+`pace_scale` 0.01 (honoured only because the fixture is one of its `allow_hosts`), a security check page is
+`site_checkpoint` (it used to be `runner_needs_login`), and a wrapped "Current:" line is read on one line."""
 import copy
 import json
 import time
@@ -48,9 +52,14 @@ def expected_company(base: str) -> dict:
     return {"company_url": f"{base}/company/microsoft/", "slug": "microsoft", **{k: COMPANY[k] for k in keys}}
 
 
+PACE_SCALE = 0.01
+
+
 def expected_people(base: str) -> list[dict]:
+    """`current` collapsed onto one line (P3.13): the fixture wraps Asha's as "Senior PM at" / "Flipkart"."""
     return [{"name": p["name"], "profile_url": f"{base}/in/{p['handle']}", "headline": p["headline"],
-             "location": p["location"], "current": None} for p in PEOPLE]
+             "location": p["location"], "current": " ".join(p["current"]) if p.get("current") else None}
+            for p in PEOPLE]
 
 
 def leaks(li: FakeLinkedIn, blob) -> list[str]:
@@ -75,11 +84,13 @@ def li():
 
 @pytest.fixture
 def opened(li):
-    """LocalBrowsers made by a test (allowed to reach the fixture and its "other host"), closed whatever happens."""
+    """LocalBrowsers made by a test, closed whatever happens: they reach the fixture and its "other host" (its
+    `allow_hosts`) and nothing else (`allow` denies every other address, so no public address is reachable)."""
     made: list[LocalBrowser] = []
 
     def make(profile):
-        b = LocalBrowser(profile, browser="chromium", headless=True, allow_hosts=(li.host, li.other_host))
+        b = LocalBrowser(profile, browser="chromium", headless=True, allow_hosts=(li.host, li.other_host),
+                         allow=lambda _url: False, pace_scale=PACE_SCALE)
         made.append(b)
         return b
     yield make
@@ -169,7 +180,49 @@ def test_the_fallback_selectors_read_newer_markup(li, signed_in):
     assert search.output["results"] == expected_people(li.base_url)
 
 
-@pytest.mark.parametrize("layout", ["classic", "fallback"])
+@pytest.mark.parametrize("nav_delay_ms", [0, 600])
+def test_todays_markup_is_read_by_the_phase_2_plans(li, signed_in, nav_delay_ms):
+    """Audit L4: today's LinkedIn markup. The only sign-in anchor is `[data-testid="primary-nav"]` (no #global-nav,
+    no global-nav classes, no <header>), rendered after the document (600 ms: the session check sees the page
+    first); the profile has no h1 (its name is the `[componentkey$='Topcard']` h2); people rows are
+    `[role='list'] > div:has(figure)`. Each plan reads exactly the fixture's values."""
+    li.layout, li.nav_delay_ms = "today", nav_delay_ms
+    base = li.base_url
+    before = len(li.hits)
+    profile = run(signed_in, li, "read_profile", "in/williamhgates")
+    assert profile.output == expected_profile(base) and profile.session == "ok"
+    assert profile.stats["outcomes"]["about"] == "ok" and profile.stats["outcomes"]["experience"] == "ok"
+    company = run(signed_in, li, "read_company", "company/microsoft")
+    assert company.output == expected_company(base) and company.session == "ok"
+    search = run(signed_in, li, "search_people", "product manager bangalore")
+    assert search.output == {"keywords": "product manager bangalore", "results": expected_people(base)}
+    assert search.session == "ok"
+    pages = [h for h in li.hits[before:] if not h.startswith(("/voyager/", "POST /__control/", "/favicon"))]
+    assert pages == ["/in/williamhgates/", "/company/microsoft/about/",
+                     "/search/results/people/?keywords=product%20manager%20bangalore&origin=GLOBAL_SEARCH_HEADER"]
+
+
+def test_todays_markup_has_none_of_the_older_anchors(li, signed_in):
+    """The variant really is today's markup: its pages have no #global-nav, global-nav class, <header> or h1, and
+    no legacy profile or search classes, so the plans above passed on the newer anchors alone."""
+    import urllib.request
+    li.layout = "today"
+
+    def page(path: str) -> str:
+        req = urllib.request.Request(li.base_url + path, headers={"Cookie": f"li_at={li.li_at}"})
+        with urllib.request.urlopen(req, timeout=10) as r:     # the fixture on 127.0.0.1, signed in
+            return r.read().decode()
+    profile, people = page("/in/williamhgates/"), page("/search/results/people/?keywords=product%20manager")
+    for html in (profile, people):
+        assert 'data-testid="primary-nav"' in html
+        for older in ("global-nav", "<header", "<h1", "reusable-search", "entity-result", "text-heading-xlarge",
+                      "artdeco", "pv-top-card"):
+            assert older not in html, older
+    assert "componentkey=\"com.linkedin.sdui.profile.card.ref.Topcard\"" in profile
+    assert people.count("<figure") == 3 and 'role="list"' in people and "<li" not in people
+
+
+@pytest.mark.parametrize("layout", ["classic", "fallback", "today"])
 @pytest.mark.parametrize("experience", ["single", "grouped"])
 def test_current_role_reads_single_and_grouped_experience(li, signed_in, layout, experience):
     """LinkedIn shows one role on its own (title in bold, company under it) but several roles at one company as a
@@ -207,19 +260,26 @@ def test_an_expired_session_is_runner_needs_login(li, signed_in, name, raw):
     t0 = time.monotonic()
     with pytest.raises(RenderError) as e:
         run(signed_in, li, name, raw)
-    assert e.value.code == "runner_needs_login" and e.value.step == "session"
+    # Phase 3: the safety check right after the goto sees the authwall URL (before the session step would)
+    assert e.value.code == "runner_needs_login" and e.value.step in ("open", "session")
     assert "/authwall" in e.value.evidence["url"]
-    assert "uv run scraper0 agent login" in e.value.message
     assert time.monotonic() - t0 < 10                            # the authwall URL answers the check at once
 
 
-def test_a_security_check_is_runner_needs_login(li, signed_in):
+@pytest.mark.parametrize("name,raw", [("read_profile", "williamhgates"), ("read_company", "microsoft"),
+                                      ("search_people", "product manager")])
+def test_a_security_check_is_site_checkpoint(li, signed_in, name, raw):
+    """P3.5 / A62: the checkpoint URL rule stops the run right after the goto, nav or not (A55's limit is gone)."""
     li.challenge = True
+    before = len([h for h in li.hits if not h.startswith("POST /__control/")])
     with pytest.raises(RenderError) as e:
-        run(signed_in, li, "read_profile", "williamhgates")
-    assert e.value.code == "runner_needs_login" and e.value.step == "session"
+        run(signed_in, li, name, raw)
+    assert e.value.code == "site_checkpoint"
     assert "/checkpoint/challenge/" in e.value.evidence["url"]
-    assert "csrfToken=" in e.value.evidence["url"]                # raw, on the machine: the loop must redact it
+    assert "security check" in e.value.message
+    assert e.value.usage and e.value.usage["page_loads"] == 1
+    opened = [h for h in li.hits[before:] if not h.startswith(("POST /__control/", "/voyager/", "/favicon"))]
+    assert len([h for h in opened if not h.startswith("/checkpoint/")]) == 1   # one goto, nothing more opened
 
 
 def test_a_redirect_off_the_site_is_off_site_redirect(li, signed_in):
@@ -269,7 +329,7 @@ def test_no_token_of_the_fixture_reaches_what_the_runner_sends(li, signed_in):
     server.add_job(plan_job("p5", plan=load("read_profile"), base_url=base, input={"profile": "williamhgates"}))
     loop.run_once(client, signed_in, heartbeat_s=0.2)
     err = server.jobs["p5"]["error"]
-    assert (err["code"], err["step"]) == ("runner_needs_login", "session")
+    assert err["code"] == "site_checkpoint"
     assert "/checkpoint/challenge/" in err["evidence"]["url"]
     li.challenge = False
     li.expire_sessions()

@@ -63,6 +63,12 @@ def list_jobs(request: Request, status: str | None = None, kind: str | None = No
 def get_job(job_id: str, request: Request):
     p = resolve(request)
     with session_scope() as s:
+        local = _own_job(s, p.tenant_id, job_id).runner_user_id is not None
+    if local:          # a poller sees runner_offline / runner_busy / runner_lost without waiting for the tick (P3.7)
+        from scraper0.services import runners
+        with session_scope() as s:
+            runners._expire(s, job_id)
+    with session_scope() as s:
         return {"data": runner.job_public(_own_job(s, p.tenant_id, job_id))}
 
 
@@ -70,8 +76,15 @@ def get_job(job_id: str, request: Request):
 def cancel_job(job_id: str, request: Request):
     p = resolve(request)
     with session_scope() as s:
-        _own_job(s, p.tenant_id, job_id)
+        j = _own_job(s, p.tenant_id, job_id)
+        queued_local = j.runner_user_id is not None and j.status == "queued"
     runner.request_cancel(job_id)
+    if queued_local:   # a local job cancelled before any runner claimed it opened nothing: refund its page loads
+        from scraper0.services import runners
+        with session_scope() as s:
+            j = s.get(Job, job_id)
+            if j is not None and j.status == "cancelled" and j.started_at is None:
+                runners._refund(s, job_id)
     with session_scope() as s:
         return {"data": runner.job_public(s.get(Job, job_id))}
 

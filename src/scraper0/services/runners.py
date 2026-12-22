@@ -35,6 +35,11 @@ TOKEN_PREFIX = "s0r_"
 PROTOCOL = 1
 MIN_PROTOCOL = 1
 RUNNER_UNAVAILABLE = {"runner_offline", "runner_busy", "runner_lost", "runner_needs_login"}   # → 503 in /v2
+# Phase 3 (P3.5, P3.8): also 503 in /v2. Kept as its own set so RUNNER_UNAVAILABLE stays the Phase 2 set its tests
+# pin; UNAVAILABLE_503 is what /v2 answers 503 for.
+SAFETY_UNAVAILABLE = {"runner_session_missing", "site_rate_limited", "site_captcha", "site_checkpoint",
+                      "runner_outdated"}
+UNAVAILABLE_503 = RUNNER_UNAVAILABLE | SAFETY_UNAVAILABLE
 
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"    # 32 characters: no I, O, 0, 1
 CODE_LENGTH = 10
@@ -46,7 +51,10 @@ MAX_CLAIM_WAIT_S = 25            # under the dashboard proxy's 30 s limit
 CLAIM_RECHECK_S = 1.0            # a waiting claim re-checks about once a second
 DEADLINE_MARGIN_S = 45           # RunnerJob.deadline_s = the job's own timeout_s + this (75 → 120)
 MAX_RENDER_REQUESTS = 60
-LOCAL_PLAN_TIMEOUT_S = 90        # every local plan job (A54): deadline_s 135
+LOCAL_PLAN_TIMEOUT_S = 90        # a local plan job without its own run_timeout_s (A54): deadline_s 135
+MIN_RUN_TIMEOUT_S, MAX_RUN_TIMEOUT_S = 30, 900    # a plan's run_timeout_s (P3.4, P3.7)
+PLAN_LEVEL = 2                   # the highest plan level this server knows (P3.4)
+USAGE_KEYS = ("page_loads", "scrolls", "expands", "menus")
 MAX_PLAN_CALLS = 20
 PLAN_RESULT_KEYS = {"output", "session", "final_url", "calls", "stats"}
 PLAN_CALL_KEYS = ("method", "url", "status", "content_type", "response")    # kept per calls[] entry; the rest is dropped
@@ -63,6 +71,8 @@ MESSAGES = {
     "runner_offline": "the local runner is offline: start it with `scraper0 agent run`",
     "runner_busy": "the local runner is busy with another job: try again when it has finished",
     "runner_lost": "the local runner stopped reporting while it ran the job",
+    "runner_outdated": "this runner's scraper0 is too old for {action}: update the checkout on that machine and "
+                       "restart `scraper0 agent run`",
 }
 # an unclaimed job of a runner that looks online but runs nothing (A50): it was most likely just stopped
 NOT_PICKED_UP = ("the local runner did not pick up the job: it may have just been stopped. Start it with "
@@ -263,7 +273,13 @@ def runner_public(s, r: Runner, viewer_user_id: str | None) -> dict:
             "status": status_of(r), "busy": is_busy(s, r.id),
             "platform": r.platform or "", "agent_version": r.agent_version or "", "token_prefix": r.token_prefix,
             "created_at": _iso(r.created_at), "paired_at": _iso(r.paired_at), "last_seen_at": _iso(r.last_seen_at),
-            "sessions": r.sessions or {}}
+            "sessions": r.sessions or {},
+            "pacing": _pacing().state(s, r.user_id, sites=tuple((r.sessions or {}).keys()))}
+
+
+def _pacing():
+    from scraper0.services import pacing      # pacing imports services.sites: never at module top here
+    return pacing
 
 
 def identity(s, r: Runner) -> dict:
@@ -311,6 +327,8 @@ def set_session(s, r: Runner, site_id: str, state: str) -> dict:
     sessions[site_id] = {"state": state, "checked_at": now().isoformat()}
     r.sessions = sessions
     s.flush()
+    if state == "ok":                 # a working sign-in ends a logout or missing-session pause early (P3.6)
+        _pacing().clear_cooldown(s, r.user_id, site_id, ("logout", "session_missing"))
     return sessions
 
 
@@ -469,6 +487,7 @@ def _expire(s, job_id: str | None = None) -> dict:
         text = MESSAGES[code] if code == "runner_busy" or not online else NOT_PICKED_UP
         if _finish(s, jid, "queued", "failed", code, text):
             unclaimed += 1
+            _refund(s, jid)                   # never claimed: nothing was opened (P3.6)
             log.info("runner_job_done", job_id=jid, runner_id=r.id if r else None, status="failed", error_code=code,
                      duration_ms=None, result_bytes=0)
     cutoff = at - timedelta(seconds=st.runner_lost_s)
@@ -524,16 +543,70 @@ def _runner_job(s, j: Job) -> dict:
             base_url = site.base_url if site is not None else ""
         job["plan"] = _version_plan(s, inp.get("site_id"), inp.get("action"), inp.get("version"))
         job["site"] = {"base_url": base_url}
+        budget = _pacing().budget_of(local.get("budget"))
+        if budget is not None:
+            job["budget"] = {"page_loads": budget["page_loads"]}
     return job
 
 
-def _claim_once(runner_id: str) -> tuple[dict | None, bool]:
-    """One check, in its own short session → (the claimed RunnerJob or None, whether the runner may keep waiting)."""
+def _local_of(j: Job) -> dict:
+    local = (j.input or {}).get("local")
+    return local if isinstance(local, dict) else {}
+
+
+def _refund(s, job_id: str) -> None:
+    """A job that was never claimed gives back all of its reserved page loads."""
+    j = s.get(Job, job_id)
+    if j is not None and j.runner_user_id:
+        _pacing().settle(s, j.runner_user_id, (j.input or {}).get("site_id"), _local_of(j).get("budget"), 0)
+
+
+def plan_level_of(value) -> int:
+    """A claim's `plan_level` → 1 (missing or not an integer ≥ 1: an agent from before Phase 3) or the value."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else 1
+
+
+def _job_level(j: Job) -> int:
+    local = _local_of(j)
+    if local.get("type") != "plan":
+        return 1
+    return plan_level_of(local.get("plan_level"))
+
+
+MAX_OUTDATED_PER_CHECK = 20       # jobs too new for the runner failed in one check before it gives up for now
+
+
+def _fail_outdated(s, j: Job, runner_id: str) -> bool:
+    """A queued plan job whose plan level is above the claim's: failed at once as runner_outdated (never handed
+    out, so an old agent never runs a plan while ignoring its pace and safety rules), its page loads refunded."""
+    action = (j.input or {}).get("action")
+    text = MESSAGES["runner_outdated"].format(action=action if isinstance(action, str) else "this action")
+    failure = {"code": "runner_outdated", "message": text, "step": None, "evidence": None}
+    result = {"error": failure, "runner": _runner_block(s, runner_id, 0)}
+    if not _finish(s, j.id, "queued", "failed", "runner_outdated", text, result):
+        return False
+    _refund(s, j.id)
+    log.info("runner_job_done", job_id=j.id, runner_id=runner_id, status="failed", error_code="runner_outdated",
+             duration_ms=None, result_bytes=0, page_loads=0)
+    return True
+
+
+def _claim_once(runner_id: str, plan_level: int = 1) -> tuple[dict | None, bool]:
+    """One check, in its own short session → (the claimed RunnerJob or None, whether the runner may keep waiting).
+    A queued job of a higher plan level than the claim's is failed (runner_outdated) and the next one is tried."""
+    for _ in range(MAX_OUTDATED_PER_CHECK):
+        payload, keep_waiting, outdated = _claim_step(runner_id, plan_level)
+        if not outdated:
+            return payload, keep_waiting
+    return None, True
+
+
+def _claim_step(runner_id: str, plan_level: int) -> tuple[dict | None, bool, bool]:
     with session_scope() as s:
         # the row lock serialises two claims of one runner (Postgres); on SQLite the UPDATE below is atomic
         r = s.scalar(select(Runner).where(Runner.id == runner_id).with_for_update())
         if r is None or r.revoked_at is not None or not r.token_hash:
-            return None, False
+            return None, False, False
         at = now()
         mark_seen(s, r, at)
         other = aliased(Job)
@@ -542,34 +615,46 @@ def _claim_once(runner_id: str) -> tuple[dict | None, bool]:
             Job.tenant_id == r.tenant_id, Job.runner_user_id == r.user_id, Job.status == "queued",
             Job.claim_deadline_at > at, idle).order_by(Job.created_at, Job.id).limit(1))
         if job_id is None:
-            return None, True
+            return None, True, False
+        candidate = s.get(Job, job_id)
+        if _job_level(candidate) > plan_level:
+            _fail_outdated(s, candidate, runner_id)
+            return None, True, True
         won = s.execute(update(Job).where(
             Job.id == job_id, Job.tenant_id == r.tenant_id, Job.runner_user_id == r.user_id, Job.status == "queued",
             Job.claim_deadline_at > at, idle).values(
             status="running", runner_id=runner_id, started_at=at, heartbeat_at=at, attempts=Job.attempts + 1,
             progress={"message": "claimed by the local runner"}).execution_options(synchronize_session=False)).rowcount
         if not won:
-            return None, True
+            return None, True, False
         j = s.get(Job, job_id)
+        s.refresh(j)
+        local = _local_of(j)
+        if local.get("type") != "plan" and "budget" in local:
+            # a render's budget only serves the refund of a job never claimed: once claimed it stays charged its
+            # one page load whatever it reports, and its stored input is the Phase 2 one
+            j.input = {**(j.input or {}), "local": {k: v for k, v in local.items() if k != "budget"}}
         s.add(JobEvent(job_id=job_id, type="progress", data={"message": "claimed by the local runner"}))
         payload = _runner_job(s, j)
         queued_ms = int((at - _aware(j.created_at)).total_seconds() * 1000)
     log.info("runner_claimed", job_id=job_id, runner_id=runner_id, queued_ms=queued_ms)
-    return payload, False
+    return payload, False, False
 
 
-def claim(runner_id: str, wait_s: float = 0) -> dict | None:
+def claim(runner_id: str, wait_s: float = 0, plan_level: int = 1) -> dict | None:
     """Claim the oldest queued job of this runner's person in its tenant that is still inside its claim window,
     by one atomic UPDATE, only if the runner has no running job → RunnerJob | None. Marks the runner seen.
     With nothing to claim it re-checks about once a second for up to wait_s (0–25); no session is held while
-    it sleeps."""
+    it sleeps. `plan_level` is the agent's (P3.8; 1 when it sent none): a plan job above it is failed as
+    runner_outdated, never handed out."""
+    plan_level = plan_level_of(plan_level)
     try:
         wait_s = float(wait_s or 0)
     except (TypeError, ValueError):
         wait_s = 0.0
     deadline = time.monotonic() + max(0.0, min(wait_s, MAX_CLAIM_WAIT_S))
     while True:
-        payload, keep_waiting = _claim_once(runner_id)
+        payload, keep_waiting = _claim_once(runner_id, plan_level)
         if payload is not None or not keep_waiting:
             return payload
         left = deadline - time.monotonic()
@@ -721,11 +806,46 @@ def _result_problem(job_type, result) -> str | None:
     return None
 
 
-def complete(runner_id: str, job_id: str, result: dict, duration_ms: int) -> str:
+def usage_of(value) -> dict | None:
+    """A reported `usage` → {"page_loads", "scrolls", "expands", "menus"} with the keys that hold an integer ≥ 0
+    (anything else is ignored), or None when nothing usable was sent."""
+    if not isinstance(value, dict):
+        return None
+    out = {k: value[k] for k in USAGE_KEYS
+           if isinstance(value.get(k), int) and not isinstance(value.get(k), bool) and value[k] >= 0}
+    return out or None
+
+
+def partial_of(value) -> dict | None:
+    """A reported `partial` → {"output": {…}} after the server's redaction pass (P3.9), or None (dropped) when it
+    is not {"output": object}."""
+    if not isinstance(value, dict) or not isinstance(value.get("output"), dict):
+        return None
+    out = GENERIC.output(scrub(value["output"]))
+    return {"output": out} if isinstance(out, dict) else None
+
+
+def _without_none(d: dict, *keys: str) -> dict:
+    return {k: v for k, v in d.items() if k not in keys or v is not None}
+
+
+def _settle_job(s, j: Job, usage: dict | None) -> None:
+    """Settle the job's page-load reservation from the runner's report (only after its final UPDATE won)."""
+    if j.runner_user_id:
+        _pacing().settle(s, j.runner_user_id, (j.input or {}).get("site_id"), _local_of(j).get("budget"),
+                         (usage or {}).get("page_loads"))
+
+
+def _page_loads(usage: dict | None):
+    return (usage or {}).get("page_loads")
+
+
+def complete(runner_id: str, job_id: str, result: dict, duration_ms: int, usage=None) -> str:
     """Finish a job with its result → "succeeded". The result is checked against the job's input.local.type; a
-    wrong shape fails the job as invalid_result and raises SiteError(422, "invalid_result").
-    SiteError 404 not_found | 409 job_not_running."""
+    wrong shape fails the job as invalid_result and raises SiteError(422, "invalid_result"). `usage` (P3.8) is
+    stored beside the result and settles the job's page loads. SiteError 404 not_found | 409 job_not_running."""
     duration_ms = _ms(duration_ms)
+    usage = usage_of(usage)
     result = scrub(result)       # a page can hold a lone surrogate: it is stored as U+FFFD, never a 500
     with session_scope() as s:
         j = _own_running(s, runner_id, job_id)
@@ -734,20 +854,23 @@ def complete(runner_id: str, job_id: str, result: dict, duration_ms: int) -> str
         problem = _result_problem(job_type, result)
         block = _runner_block(s, runner_id, duration_ms)
         ended = Job.runner_id == runner_id
-        stored = {"data": result, "runner": block}
+        stored = _without_none({"data": result, "usage": usage, "runner": block}, "usage")
         if not problem and job_type == "plan":
-            # the server's own redaction pass (defence in depth; the runner already stripped it): small fields only
-            stored = {"data": GENERIC.value(result["output"]),
+            # the server's own redaction pass (defence in depth; the runner already stripped it), including each
+            # card's capped raw HTML (Redactor.output, P3.9)
+            stored = {"data": GENERIC.output(result["output"]),
                       "plan_run": {"session": result.get("session"), "final_url": GENERIC.url(result.get("final_url")),
                                    "calls": GENERIC.value([{k: c[k] for k in PLAN_CALL_KEYS if k in c}
                                                           for c in result.get("calls") or []]),
                                    "stats": _plan_stats(result.get("stats"))},
                       "runner": block}
+            if usage is not None:
+                stored["usage"] = usage
         if problem:
             text = f"the local runner sent a result of the wrong shape: {problem}"
             failure = {"code": "invalid_result", "message": text, "step": None, "evidence": None}
             won = _finish(s, job_id, "running", "failed", "invalid_result", text,
-                          {"error": failure, "runner": block}, ended)
+                          _without_none({"error": failure, "usage": usage, "runner": block}, "usage"), ended)
             status, error_code, size = "failed", "invalid_result", 0
         else:
             won = _finish(s, job_id, "running", "succeeded", None, None, stored, ended)
@@ -755,11 +878,14 @@ def complete(runner_id: str, job_id: str, result: dict, duration_ms: int) -> str
             size = len(json.dumps(result, ensure_ascii=False, default=str).encode())
         if not won:
             raise _ended()
+        _settle_job(s, j, usage)
+        if not problem and j.runner_user_id:
+            _pacing().after_success(s, j.runner_user_id, (j.input or {}).get("site_id"))
         if not problem and job_type == "plan" and result.get("session") == "ok":
             _set_job_session(s, runner_id, (j.input or {}).get("site_id"), "ok")
     # outside the session: the failed state above must be committed before the 422 is raised
     log.info("runner_job_done", job_id=job_id, runner_id=runner_id, status=status, error_code=error_code,
-             duration_ms=duration_ms, result_bytes=size)
+             duration_ms=duration_ms, result_bytes=size, page_loads=_page_loads(usage))
     if problem:
         raise SiteError(422, "invalid_result", problem)
     return status
@@ -792,20 +918,42 @@ def _clean_error(error) -> dict:
     return {"code": code, "message": message or code, "step": step, "evidence": evidence}
 
 
-def fail(runner_id: str, job_id: str, error: dict, duration_ms: int) -> str:
+def fail(runner_id: str, job_id: str, error: dict, duration_ms: int, usage=None, partial=None) -> str:
     """Finish a job with the runner's failure → "failed", or "cancelled" when the code is `cancelled` and the
-    job's cancel flag is set. SiteError 404 not_found | 409 job_not_running."""
+    job's cancel flag is set. Stores {"error", "partial", "usage", "safety", "runner"}; settles the job's page loads
+    from `usage`; a safety stop (pacing.SAFETY_KIND, the kind derived here from the code, never sent by the runner)
+    pauses that person's reads of the site and its end is appended to the message; a code of the error streak
+    counts toward it. SiteError 404 not_found | 409 job_not_running."""
+    pacing = _pacing()
     duration_ms = _ms(duration_ms)
     err = _clean_error(error)
+    usage, partial = usage_of(usage), partial_of(partial)
     with session_scope() as s:
         j = _own_running(s, runner_id, job_id)
         status = "cancelled" if err["code"] == "cancelled" and j.cancel_requested else "failed"
         text = "cancelled by user" if status == "cancelled" else err["message"]
-        result = {"error": err, "runner": _runner_block(s, runner_id, duration_ms)}
+        site_id = (j.input or {}).get("site_id")
+        kind = pacing.SAFETY_KIND.get(err["code"]) if status == "failed" else None
+        safety = None
+        if kind is not None:
+            url = (err.get("evidence") or {}).get("url")
+            safety = {"kind": kind, "url": GENERIC.url(url) if isinstance(url, str) else None, "cooldown_until": None}
+        # partial, usage and safety are present only when there is one (a Phase 2 report stores what it did)
+        result = _without_none({"error": err, "partial": partial, "usage": usage, "safety": safety,
+                                "runner": _runner_block(s, runner_id, duration_ms)}, "partial", "usage", "safety")
         if not _finish(s, job_id, "running", status, err["code"], text, result, Job.runner_id == runner_id):
             raise _ended()
-        if err["code"] == "runner_needs_login":
-            _set_job_session(s, runner_id, (j.input or {}).get("site_id"), "logged_out")
+        _settle_job(s, j, usage)
+        cooldown = None
+        if status == "failed" and j.runner_user_id:
+            cooldown = pacing.after_failure(s, j.runner_user_id, site_id, err["code"])
+        if cooldown is not None and safety is not None:
+            # the job's error keeps the runner's words; /v2 appends the pause's end to its answer (P3.5)
+            safety["cooldown_until"] = cooldown["until"].isoformat()
+            s.execute(update(Job).where(Job.id == job_id).values(result=result)
+                      .execution_options(synchronize_session=False))
+        if err["code"] in ("runner_needs_login", "runner_session_missing"):
+            _set_job_session(s, runner_id, site_id, "logged_out")
     log.info("runner_job_done", job_id=job_id, runner_id=runner_id, status=status, error_code=err["code"],
-             duration_ms=duration_ms, result_bytes=0)
+             duration_ms=duration_ms, result_bytes=0, page_loads=_page_loads(usage))
     return status

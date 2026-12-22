@@ -95,7 +95,7 @@ function ActionsTable({
 }
 
 // ---------------------------------------------------------------------------
-// Local runs: the default run_on of new actions, and local-runner pacing (spec/local-runner.md P2.3, P2.5)
+// Local runs: the default run_on of new actions, and local-runner pacing (spec/local-runner.md P2.3, P2.5, P3.6)
 // ---------------------------------------------------------------------------
 
 /** "" → null (back to the built-in value); a value equal to the built-in limit is sent as null too. */
@@ -173,18 +173,22 @@ function PacingSettings({
 }) {
   const [interval, setIntervalValue] = useState(String(pacing.min_interval_s));
   const [cap, setCap] = useState(String(pacing.daily_cap));
+  const [loads, setLoads] = useState(pacing.daily_page_loads == null ? "" : String(pacing.daily_page_loads));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [fieldErrors, setFieldErrors] = useState<{ interval?: string; cap?: string }>({});
+  const [fieldErrors, setFieldErrors] = useState<{ interval?: string; cap?: string; loads?: string }>({});
   const [saved, setSaved] = useState(false);
 
   // A saved (or reloaded) site resets the form to its effective values.
   useEffect(() => {
     setIntervalValue(String(pacing.min_interval_s));
     setCap(String(pacing.daily_cap));
-  }, [pacing.min_interval_s, pacing.daily_cap]);
+    setLoads(pacing.daily_page_loads == null ? "" : String(pacing.daily_page_loads));
+  }, [pacing.min_interval_s, pacing.daily_cap, pacing.daily_page_loads]);
 
   const limits = pacing.limits;
+  // Page loads per day (Phase 3): shown only when the server reports the built-in limit.
+  const loadsLimit = limits.daily_page_loads;
 
   if (!canAdmin) {
     return (
@@ -193,6 +197,12 @@ function PacingSettings({
         <p className="mt-0.5 text-sm text-muted">
           At least {pacing.min_interval_s} s between reads and at most {pacing.daily_cap} reads per person per day
           (built-in: {limits.min_interval_s} s and {limits.daily_cap} per day).
+          {pacing.daily_page_loads != null && loadsLimit != null && (
+            <>
+              {" "}
+              At most {pacing.daily_page_loads} page loads per person per day (built-in: {loadsLimit}).
+            </>
+          )}
         </p>
       </div>
     );
@@ -202,14 +212,24 @@ function PacingSettings({
     e.preventDefault();
     const i = pacingValue(interval, limits.min_interval_s);
     const c = pacingValue(cap, limits.daily_cap);
-    const errs = { interval: i.error, cap: c.error };
+    const l = loadsLimit != null ? pacingValue(loads, loadsLimit) : null;
+    let loadsError = l?.error;
+    if (!loadsError && l && l.value !== null && (l.value < 1 || l.value > (loadsLimit ?? 0))) {
+      loadsError = `Enter a number from 1 to ${loadsLimit}.`;
+    }
+    const errs = { interval: i.error, cap: c.error, loads: loadsError };
     setFieldErrors(errs);
     setSaved(false);
-    if (errs.interval || errs.cap) return;
+    if (errs.interval || errs.cap || errs.loads) return;
     setSaving(true);
     setError(null);
     try {
-      onSaved(await sitesApi.patchSite(site.site_id, { pacing: { min_interval_s: i.value, daily_cap: c.value } }));
+      const body: { min_interval_s: number | null; daily_cap: number | null; daily_page_loads?: number | null } = {
+        min_interval_s: i.value,
+        daily_cap: c.value,
+      };
+      if (l) body.daily_page_loads = l.value;
+      onSaved(await sitesApi.patchSite(site.site_id, { pacing: body }));
       setSaved(true);
     } catch (err) {
       setError(errorMessage(err));
@@ -270,6 +290,29 @@ function PacingSettings({
             />
           )}
         </Field>
+        {loadsLimit != null && (
+          <Field
+            label="Page loads per person per day"
+            hint={`Built-in: ${loadsLimit}. From 1 to ${loadsLimit}. Each page the runner opens counts; scrolls do not.`}
+            error={fieldErrors.loads}
+          >
+            {(id, hint) => (
+              <Input
+                id={id}
+                type="number"
+                inputMode="numeric"
+                min={1}
+                max={loadsLimit}
+                step={1}
+                aria-describedby={hint}
+                aria-invalid={!!fieldErrors.loads || undefined}
+                value={loads}
+                onChange={(e) => setLoads(e.target.value)}
+                disabled={saving}
+              />
+            )}
+          </Field>
+        )}
       </div>
       <div className="flex flex-wrap items-center gap-3">
         <Button type="submit" loading={saving}>

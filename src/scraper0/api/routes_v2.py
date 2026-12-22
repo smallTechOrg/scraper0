@@ -88,7 +88,8 @@ def get_site(site_id: str, request: Request):
 
 @router.patch("/sites/{site_id}")
 def patch_site(site_id: str, request: Request, body=Body(None)):
-    """{"run_on"?: "cloud" | "local", "pacing"?: {"min_interval_s"?, "daily_cap"?}} (tenant admin, A43)."""
+    """{"run_on"?: "cloud" | "local", "pacing"?: {"min_interval_s"?, "daily_cap"?, "daily_page_loads"?}} (tenant
+    admin, A43; P3.6)."""
     _admin(request)
     return {"data": _call(sites_svc.patch_site, site_id, body)}
 
@@ -205,6 +206,18 @@ def contract(site_id: str, name: str, request: Request):
 
 # ------------------------------------------------------------------ calls
 
+def _retry_after(e: SiteError) -> int | None:
+    """The seconds of a 429 or 503 that carries `retry_after_s` (at the top, or in `safety` for a safety stop with
+    a cool-down, P3.5), else None."""
+    if e.status not in (429, 503):
+        return None
+    for holder in (e.extra, e.extra.get("safety")):
+        v = holder.get("retry_after_s") if isinstance(holder, dict) else None
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            return v
+    return None
+
+
 @router.post("/sites/{site_id}/actions/{name}/read")
 def read(site_id: str, name: str, request: Request, response: Response, body: dict | None = Body(None)):
     p = resolve(request)
@@ -216,10 +229,10 @@ def read(site_id: str, name: str, request: Request, response: Response, body: di
             status, data = site_calls.read_lookup(p.tenant_id, site_id, name, body,
                                                   caller_email=p.user.email if p.user else None)
         except SiteError as e:
-            if e.status == 429:            # runner_rate_limited: the wait is also a Retry-After header
+            wait = _retry_after(e)
+            if wait is not None:           # a pace, a budget or a cool-down: the wait is also a Retry-After header
                 r: JSONResponse = error_response(e.status, e.code, e.message, e.extra)
-                if isinstance(e.extra.get("retry_after_s"), int):
-                    r.headers["Retry-After"] = str(e.extra["retry_after_s"])
+                r.headers["Retry-After"] = str(wait)
                 return r
             raise APIError(e.status, e.code, e.message, e.extra) from None
         response.status_code = status

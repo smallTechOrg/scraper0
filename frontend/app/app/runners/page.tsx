@@ -30,6 +30,8 @@ import {
 import {
   api,
   ApiError,
+  clockTime,
+  COOLDOWN_KINDS,
   errorMessage,
   hasFriendlyV2Message,
   RUNNER_REASONS,
@@ -41,7 +43,10 @@ import {
   type JsonSchema,
   type RenderWire,
   type Runner,
+  type RunnerPacing,
   type RunnerPairing,
+  type RunSafety,
+  type RunUsage,
   type SiteSummary,
 } from "@/lib/api";
 import { formatDate, jobErrorText, timeAgo } from "@/lib/format";
@@ -83,23 +88,56 @@ function RunnerStatusBadge({ runner }: { runner: Runner }) {
   }
 }
 
-/** One badge per site in the runner's `sessions`: signed in (green) or signed out (red), checked_at as tooltip. */
+/** Page loads today and an active cool-down of this person on one site (P3.12). */
+function PacingLine({ pacing }: { pacing: RunnerPacing }) {
+  const cd = pacing.cooldown;
+  const active = cd && new Date(cd.until).getTime() > Date.now();
+  return (
+    <span className="mt-1 block">
+      <span className="text-muted">
+        {pacing.page_loads_today.toLocaleString()} / {pacing.page_loads_cap.toLocaleString()} page loads today
+      </span>
+      {active && cd && (
+        <span className="block font-medium text-danger" title={formatDate(cd.until)}>
+          paused until {clockTime(cd.until)} ({COOLDOWN_KINDS[cd.kind] ?? cd.kind})
+        </span>
+      )}
+    </span>
+  );
+}
+
+/**
+ * One badge per site in the runner's `sessions`: signed in (green) or signed out (red), checked_at as tooltip;
+ * beside it the person's page loads today and any cool-down (`pacing`).
+ */
 function SessionBadges({ runner }: { runner: Runner }) {
-  const entries = Object.entries(runner.sessions ?? {}).sort(([a], [b]) => a.localeCompare(b));
-  if (entries.length === 0) return <span className="text-xs text-subtle">none yet</span>;
+  const sessions = runner.sessions ?? {};
+  const pacing = runner.pacing ?? {};
+  const siteIds = Array.from(new Set([...Object.keys(sessions), ...Object.keys(pacing)])).sort((a, b) =>
+    a.localeCompare(b),
+  );
+  if (siteIds.length === 0) return <span className="text-xs text-subtle">none yet</span>;
   return (
     <ul className="flex flex-col gap-1.5">
-      {entries.map(([siteId, sess]) => {
+      {siteIds.map((siteId) => {
+        const sess = sessions[siteId];
         const ok = sess?.state === "ok";
         const checked = sess?.checked_at ? `Checked ${timeAgo(sess.checked_at)} (${formatDate(sess.checked_at)})` : "Not checked yet";
         return (
           <li key={siteId} className="text-xs">
             <span title={checked} className="inline-flex">
-              <Badge tone={ok ? "success" : "danger"} className="font-mono">
-                {siteId}: {ok ? "signed in" : "signed out"}
-              </Badge>
+              {sess ? (
+                <Badge tone={ok ? "success" : "danger"} className="font-mono">
+                  {siteId}: {ok ? "signed in" : "signed out"}
+                </Badge>
+              ) : (
+                <Badge tone="neutral" className="font-mono">
+                  {siteId}
+                </Badge>
+              )}
             </span>
-            {!ok && runner.mine && (
+            {pacing[siteId] && <PacingLine pacing={pacing[siteId]} />}
+            {sess && !ok && runner.mine && (
               <span className="mt-1 block text-subtle">
                 Sign in: <Cmd>{`uv run scraper0 agent login ${siteId}`}</Cmd>
               </span>
@@ -519,13 +557,28 @@ interface TestFailure {
   siteId?: string;
   /** runner_rate_limited: seconds until the runner may read this site again. */
   retryAfter?: string;
+  /** runner_rate_limited: which limit refused the call (interval, daily, cooldown, page_loads). */
+  limit?: string;
+  /** A safety stop (P3.5): what the runner saw and the cool-down it set. */
+  safety?: RunSafety;
+  /** The output read before the run stopped. */
+  partial?: unknown;
+  usage?: RunUsage;
 }
 
 type TestState =
   | { phase: "idle" }
   | { phase: "running"; jobId?: string }
   | { phase: "done"; kind: "render"; output: RenderWire; jobId?: string; runAs?: string }
-  | { phase: "done"; kind: "plan"; output: unknown; calls: CapturedWire[]; jobId?: string; runAs?: string }
+  | {
+      phase: "done";
+      kind: "plan";
+      output: unknown;
+      calls: CapturedWire[];
+      usage?: RunUsage;
+      jobId?: string;
+      runAs?: string;
+    }
   | { phase: "error"; failure: TestFailure };
 
 function toFailure(err: unknown, siteId?: string): TestFailure {
@@ -538,6 +591,10 @@ function toFailure(err: unknown, siteId?: string): TestFailure {
       jobId: err.details.job_id,
       siteId,
       retryAfter: err.details.retry_after_s,
+      limit: err.details.limit,
+      safety: err.extra.safety,
+      partial: err.extra.partial?.output,
+      usage: err.extra.usage,
     };
   }
   return { code: "error", message: errorMessage(err), siteId };
@@ -546,6 +603,75 @@ function toFailure(err: unknown, siteId?: string): TestFailure {
 /** The calls a local plan kept: `plan_run.calls` of a stored job. */
 function keptCalls(v: unknown): CapturedWire[] {
   return Array.isArray(v) ? (v.filter((c) => asObject(c)) as CapturedWire[]) : [];
+}
+
+function asUsage(v: unknown): RunUsage | undefined {
+  const o = asObject(v);
+  return o ? (o as RunUsage) : undefined;
+}
+
+/** "1 page load · 4 scrolls · 2 "see more" clicks": only the counters the run reported. */
+function UsageLine({ usage }: { usage?: RunUsage }) {
+  if (!usage) return null;
+  const parts: string[] = [];
+  const add = (n: unknown, one: string, many: string) => {
+    if (typeof n === "number" && Number.isFinite(n)) parts.push(`${n.toLocaleString()} ${n === 1 ? one : many}`);
+  };
+  add(usage.page_loads, "page load", "page loads");
+  add(usage.scrolls, "scroll", "scrolls");
+  add(usage.expands, "\"see more\" click", "\"see more\" clicks");
+  add(usage.menus, "menu", "menus");
+  if (parts.length === 0) return null;
+  return (
+    <p className="text-xs text-muted">
+      <span className="font-medium text-fg">Used:</span> {parts.join(" · ")}
+    </p>
+  );
+}
+
+interface PostRow {
+  author: string;
+  text: string;
+  link: string | null;
+}
+
+/** The `posts` of a feed plan's output (search_posts, recent_activity; P3.2 post fields), or null when none. */
+function postRows(output: unknown): PostRow[] | null {
+  const posts = asObject(output)?.posts;
+  if (!Array.isArray(posts) || posts.length === 0) return null;
+  return posts.map((p) => {
+    const o = asObject(p) ?? {};
+    const name = typeof o.author_name === "string" ? o.author_name : "";
+    const text = typeof o.text === "string" ? o.text : "";
+    return { author: name, text, link: typeof o.url === "string" && o.url ? httpUrl(o.url) : null };
+  });
+}
+
+function PostsList({ output }: { output: unknown }) {
+  const rows = useMemo(() => postRows(output), [output]);
+  if (!rows) return null;
+  return (
+    <div>
+      <p className="mb-1 text-sm font-medium">
+        {rows.length} {rows.length === 1 ? "post" : "posts"}
+      </p>
+      <ul className="divide-y divide-border rounded-md border border-border">
+        {rows.map((r, i) => (
+          <li key={i} className="px-3 py-2 text-xs">
+            <span className="font-medium">{r.author || "Unknown author"}</span>
+            <span className="mt-0.5 block text-muted">
+              {r.text.length > 120 ? `${r.text.slice(0, 120)}…` : r.text || "(no text)"}
+            </span>
+            {r.link && (
+              <a className="mt-0.5 block break-all underline" href={r.link} target="_blank" rel="noreferrer noopener">
+                {r.link}
+              </a>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -636,7 +762,19 @@ function CallsTable({ calls }: { calls: CapturedWire[] }) {
   );
 }
 
-function PlanOutput({ output, calls, jobId, runAs }: { output: unknown; calls: CapturedWire[]; jobId?: string; runAs?: string }) {
+function PlanOutput({
+  output,
+  calls,
+  usage,
+  jobId,
+  runAs,
+}: {
+  output: unknown;
+  calls: CapturedWire[];
+  usage?: RunUsage;
+  jobId?: string;
+  runAs?: string;
+}) {
   const text = useMemo(() => {
     try {
       return JSON.stringify(output, null, 2) ?? "null";
@@ -657,6 +795,8 @@ function PlanOutput({ output, calls, jobId, runAs }: { output: unknown; calls: C
           </>
         )}
       </Alert>
+      <UsageLine usage={usage} />
+      <PostsList output={output} />
       <div>
         <p className="mb-1 text-sm font-medium">Output</p>
         <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border bg-surface-2 p-3 font-mono text-xs leading-relaxed">
@@ -701,10 +841,44 @@ function TestFailureView({ failure }: { failure: TestFailure }) {
           <Cmd>{`uv run scraper0 agent login ${failure.siteId ?? "<site_id>"}`}</Cmd>, then try again.
         </p>
       )}
-      {failure.code === "runner_rate_limited" && (
+      {failure.code === "runner_session_missing" && (
+        <p className="mt-1">
+          Stop the runner and run <Cmd>{`uv run scraper0 agent login ${failure.siteId ?? "<site_id>"}`}</Cmd>, then
+          try again.
+        </p>
+      )}
+      {failure.code === "runner_rate_limited" && failure.limit !== "page_loads" && (
         <p className="mt-1 font-medium">
           {failure.retryAfter ? `Try again in ${failure.retryAfter} s.` : "Try again later."}
         </p>
+      )}
+      {failure.safety?.cooldown_until && (
+        <p className="mt-1 font-medium">
+          Reads of this site {new Date(failure.safety.cooldown_until).getTime() > Date.now() ? "are" : "were"} paused
+          until {clockTime(failure.safety.cooldown_until)} (
+          {COOLDOWN_KINDS[failure.safety.kind] ?? failure.safety.kind}).
+        </p>
+      )}
+      {failure.safety?.url && (
+        <p className="mt-1 break-all text-xs">
+          Stopped at <span className="font-mono">{failure.safety.url}</span>
+        </p>
+      )}
+      {failure.usage && (
+        <div className="mt-1">
+          <UsageLine usage={failure.usage} />
+        </div>
+      )}
+      {failure.partial !== undefined && failure.partial !== null && (
+        <div className="mt-2 space-y-2">
+          <p className="text-xs font-medium">Read before it stopped:</p>
+          <PostsList output={failure.partial} />
+          {!postRows(failure.partial) && (
+            <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border bg-surface-2 p-2 font-mono text-xs">
+              {JSON.stringify(failure.partial, null, 2)}
+            </pre>
+          )}
+        </div>
       )}
       {failure.jobId && (
         <p className="mt-1">
@@ -837,12 +1011,12 @@ function TestRunnerCard({ canAdmin }: { canAdmin: boolean }) {
     setState({ phase: "idle" });
   }, [currentKey, currentBase]);
 
-  function done(output: unknown, calls: unknown, jobId?: string, runAs?: string) {
+  function done(output: unknown, calls: unknown, jobId?: string, runAs?: string, usage?: unknown) {
     if (isRender) {
       if (!isRenderWire(output)) throw new Error("The runner's result was not a rendered page.");
       return setState({ phase: "done", kind: "render", output, jobId, runAs });
     }
-    setState({ phase: "done", kind: "plan", output, calls: keptCalls(calls), jobId, runAs });
+    setState({ phase: "done", kind: "plan", output, calls: keptCalls(calls), usage: asUsage(usage), jobId, runAs });
   }
 
   async function run(e: FormEvent) {
@@ -865,7 +1039,7 @@ function TestRunnerCard({ canAdmin }: { canAdmin: boolean }) {
       // so ask the server to answer within 25 s: a slower run comes back as 202 and is followed below.
       const res = await sitesApi.lookup(current.site_id, current.action, { input, timeout_s: 25 });
       if (!alive.current) return;
-      if ("output" in res) return done(res.output, res.calls, res.job_id, res.run_as);
+      if ("output" in res) return done(res.output, res.calls, res.job_id, res.run_as, res.usage);
       // 202: the runner is still working. Follow the job until it ends.
       const jobId = res.job_id;
       setState({ phase: "running", jobId });
@@ -877,9 +1051,12 @@ function TestRunnerCard({ canAdmin }: { canAdmin: boolean }) {
         if (!alive.current) return;
         if (!TERMINAL_STATUSES.includes(job.status)) continue;
         if (job.status === "succeeded") {
-          const result = job.result as { data?: unknown; plan_run?: { calls?: unknown } } | null;
-          return done(result?.data, result?.plan_run?.calls, jobId);
+          const result = job.result as { data?: unknown; plan_run?: { calls?: unknown }; usage?: unknown } | null;
+          return done(result?.data, result?.plan_run?.calls, jobId, undefined, result?.usage);
         }
+        // A failed local job keeps what it read so far, its usage and any safety stop (P3.7).
+        const failed = asObject(job.result);
+        const safety = asObject(failed?.safety) as RunSafety | null;
         return setState({
           phase: "error",
           failure: {
@@ -887,6 +1064,9 @@ function TestRunnerCard({ canAdmin }: { canAdmin: boolean }) {
             message: jobErrorText(job.error) ?? `The job ${job.status}.`,
             jobId,
             siteId: current.site_id,
+            safety: safety && typeof safety.kind === "string" ? safety : undefined,
+            partial: asObject(failed?.partial)?.output,
+            usage: asUsage(failed?.usage),
           },
         });
       }
@@ -1047,7 +1227,13 @@ function TestRunnerCard({ canAdmin }: { canAdmin: boolean }) {
                   <RenderOutput output={state.output} jobId={state.jobId} runAs={state.runAs} />
                 )}
                 {state.phase === "done" && state.kind === "plan" && (
-                  <PlanOutput output={state.output} calls={state.calls} jobId={state.jobId} runAs={state.runAs} />
+                  <PlanOutput
+                    output={state.output}
+                    calls={state.calls}
+                    usage={state.usage}
+                    jobId={state.jobId}
+                    runAs={state.runAs}
+                  />
                 )}
                 {canAdmin && (
                   <div className="border-t border-border pt-4">

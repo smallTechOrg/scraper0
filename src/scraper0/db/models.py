@@ -283,19 +283,27 @@ class Site(Base):
     run_on: Mapped[str] = mapped_column(String(8), default="cloud", server_default="cloud")   # cloud | local
     pace_min_interval_s: Mapped[int | None] = mapped_column(Integer, nullable=True)
     pace_daily_cap: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Phase 3 (P3.6, P3.10): page loads per person per day (NULL = the built-in value; never looser than it)
+    pace_daily_page_loads: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_by_tenant: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(TS, default=now)
 
 
 class RunnerPacing(Base):
-    """Pacing counters of local jobs per (person, site) (spec/local-runner.md P2.5): the last job queued and the
-    jobs queued on `day` (the Asia/Kolkata date). Changed only by services/pacing.reserve's conditional UPDATE."""
+    """Pacing counters of local jobs per (person, site) (spec/local-runner.md P2.5, P3.6): the last job queued, the
+    jobs queued and page loads counted on `day` (the Asia/Kolkata date), the cool-down after a safety stop and the
+    run of consecutive errors. Changed only by services/pacing's conditional UPDATEs."""
     __tablename__ = "runner_pacing"
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     site_id: Mapped[str] = mapped_column(ForeignKey("sites.site_id", ondelete="CASCADE"), primary_key=True)
     last_job_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
     day: Mapped[str] = mapped_column(String(10), default="", server_default="")                 # YYYY-MM-DD
     day_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    day_page_loads: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cooldown_until: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    # rate_limited | captcha | checkpoint | logout | error_streak
+    cooldown_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    error_streak: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class SiteAction(Base):

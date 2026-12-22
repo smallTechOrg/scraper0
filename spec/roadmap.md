@@ -1162,3 +1162,12 @@ an hour later and see the refresh run.
 - **Fail fast on a busy runner** (refuse a submit at once when the person's runner already runs a job, instead of
   a 20 s claim wait): useful with ten-minute calls, but it changes Phase 2 behaviour; callers keep one call in
   flight per person meanwhile (A64).
+- **`captcha` matches any path segment** (accepted limit): the safety rule
+  `{"kind": "captcha", "segment_contains": "captcha"}` stops on any same-site path segment containing `captcha`,
+  so a real page such as `/company/2captcha/` stops as `site_captcha` (15 min cool-down). Kept as sales0 does it:
+  conservative, it fails safe. Narrow it (e.g. to the first segment or known captcha paths) only if a real target
+  trips it.
+- **Unicode in echoed URLs** (accepted limit): for a decoded Unicode profile or company input, the output URLs
+  built from the goto string (`search_url`/`activity_url`, `company_url`, `profile_url`) show the Unicode form,
+  not the percent-encoded one Chromium sends. A path-safe goto `encode: "path"` mode, or taking the URL from
+  `page.url`, would fix it.

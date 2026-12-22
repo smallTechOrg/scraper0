@@ -218,8 +218,19 @@ def cmd_unpair(args) -> int:
     return 0
 
 
+def pace_scale_arg(value: str) -> float:
+    """--pace-scale: a number from 0.01 to 1 (argparse type)."""
+    try:
+        v = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"--pace-scale must be a number from 0.01 to 1, not {value!r}") from None
+    if not (0.01 <= v <= 1.0):          # also refuses nan
+        raise argparse.ArgumentTypeError(f"--pace-scale must be from 0.01 to 1, not {value}")
+    return v
+
+
 def cmd_run(args) -> int:
-    from scraper0.agent.browser import LocalBrowser, RenderError, parse_allow_host
+    from scraper0.agent.browser import LocalBrowser, RenderError, is_local_host, parse_allow_host
     from scraper0.agent.loop import emit, run_forever
     cfg, code = _load(args.home)
     if cfg is None:
@@ -242,8 +253,25 @@ def cmd_run(args) -> int:
     for host in allow_hosts:
         _err(f"WARNING: --allow-host {host}: pages on this machine's network at {host} can be rendered and "
              "returned to scraper0. Use it for local testing only.")
+    pace_scale = getattr(args, "pace_scale", None)
+    if pace_scale is not None and pace_scale < 1.0:
+        local = [h for h in allow_hosts if is_local_host(h)]
+        for host in allow_hosts:
+            if host not in local:
+                _err(f"WARNING: --pace-scale {pace_scale:g} is ignored for {host}: it is not localhost or a loopback "
+                     "or private IP address, so it is paced in full")
+        if local:
+            _err(f"--pace-scale {pace_scale:g} applies only to {', '.join(local)} (--allow-host); every other "
+                 "site, LinkedIn included, is paced in full")
+        elif allow_hosts:
+            _err(f"WARNING: --pace-scale {pace_scale:g} is ignored: it applies only to --allow-host sites on "
+                 "localhost or a loopback or private IP address; every site is paced in full")
+        else:
+            _err(f"WARNING: --pace-scale {pace_scale:g} is ignored: it applies only to --allow-host sites; every "
+                 "site is paced in full")
+    extra = {"pace_scale": pace_scale} if pace_scale is not None else {}
     browser = LocalBrowser(store.profile_dir(args.home), browser=args.browser, headless=args.headless,
-                           allow_hosts=allow_hosts)
+                           allow_hosts=allow_hosts, **extra)
     stop = threading.Event()
     try:
         try:
@@ -455,6 +483,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="let this exact local address through the SSRF guard (testing only; repeatable)")
     r.add_argument("--long-poll", action="store_true", help="hold each claim request for up to 25 s")
     r.add_argument("--once", action="store_true", help="exit after one job")
+    r.add_argument("--pace-scale", type=pace_scale_arg, default=None, metavar="X",
+                   help="0.01-1: shorten a plan's pace waits, only for --allow-host sites on localhost or a loopback or "
+                        "private IP (tests and demos)")
     r.set_defaults(fn=cmd_run)
     s = sub.add_parser("status", parents=[common], help="show the pairing and what the server says about it")
     s.set_defaults(fn=cmd_status)

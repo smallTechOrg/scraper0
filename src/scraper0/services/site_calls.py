@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -459,11 +460,22 @@ def _local_url(site_id: str, base_url: str, inp: dict) -> str:
             from None
 
 
+def _run_timeout(plan: dict, default: int) -> int:
+    """A plan's run_timeout_s (P3.4) → the job's options.timeout_s; the default when it has none."""
+    from scraper0.services import runners
+    v = plan.get("run_timeout_s")
+    if isinstance(v, bool) or not isinstance(v, int):
+        return default
+    return max(runners.MIN_RUN_TIMEOUT_S, min(v, runners.MAX_RUN_TIMEOUT_S))
+
+
 def _local_plan(site_id: str, base_url: str, name: str, version: int, snapshot: dict, inp: dict) -> tuple[dict, dict]:
-    """A locked lookup plan called on a local runner → (the normalised input, the job's "local" block). Checked in
-    the order of spec/local-runner.md P2.2, before anything is queued: the plan can run locally (else 422
-    action_failed, reason plan_not_local: a version locked before the rule existed), the input passes the plan's
-    inputs, and every goto URL the server can work out from the input is a page of the site."""
+    """A locked lookup plan called on a local runner → (the normalised input, the job's "local" block, with
+    `plan_level`, `options.timeout_s` from the plan's run_timeout_s and `page_loads`: the run's upper bound of page
+    loads, reserved at submit and replaced by `budget`). Checked in the order of spec/local-runner.md P2.2, before
+    anything is queued: the plan can run locally (else 422 action_failed, reason plan_not_local: a version locked
+    before the rule existed), the input passes the plan's inputs, and every goto URL the server can work out from
+    the input is a page of the site."""
     from scraper0.core import action_plans
     from scraper0.core.plans import PlanError
     from scraper0.services import runners
@@ -490,7 +502,13 @@ def _local_plan(site_id: str, base_url: str, name: str, version: int, snapshot: 
             sites_svc.same_site_url(url, base_url)
         except ValueError:
             raise SiteError(422, "invalid_input", f"the input makes the plan open a page outside {base_url}") from None
-    return data, {"type": "plan", "options": {"timeout_s": runners.LOCAL_PLAN_TIMEOUT_S}, "base_url": base_url}
+    try:
+        n = action_plans.nav_upper_bound(plan, data, {"base_url": base_url})
+    except PlanError as e:
+        raise SiteError(422, "invalid_input", str(e)) from None
+    n = n if isinstance(n, int) and not isinstance(n, bool) and n >= 1 else 1
+    return data, {"type": "plan", "options": {"timeout_s": _run_timeout(plan, runners.LOCAL_PLAN_TIMEOUT_S)},
+                  "base_url": base_url, "plan_level": action_plans.plan_level(plan), "page_loads": n}
 
 
 def _local_render(site_id: str, base_url: str, name: str, version: int, snapshot: dict,
@@ -542,28 +560,65 @@ def _read_local(tenant_id: str, site_id: str, base_url: str, name: str, version:
     account = runners.resolve_account(tenant_id, email)       # 404 runner_not_found | 503 runner_offline; no job
     with session_scope() as s:
         limits = pacing.effective(sites_svc.get_site(s, site_id))
-    pacing.reserve(account["user_id"], site_id, limits)       # 429 runner_rate_limited; no job
+    n = local.pop("page_loads", 1)       # a render is one page load
+    # 429 runner_rate_limited (cooldown | page_loads | daily | interval); no job
+    budget = pacing.reserve(account["user_id"], site_id, limits, page_loads=n)
+    # the budget the runner enforces and the server settles. A render job carries it only while queued, so that one
+    # never claimed (runner_offline at its deadline, cancelled while queued) gets its page load back; the claim
+    # takes it off (the runner is handed the Phase 2 render job, and a claimed render stays charged its one load)
+    local["budget"] = budget
     job = {"site_id": site_id, "action": name, "version": version, "data": data, "run_as": account["email"],
            "local": local}
-    job_id = runners.submit_local(tenant_id, account["user_id"], "site_lookup", job)      # never dispatched
-    st = runners.wait_local(job_id, timeout)
+    try:
+        job_id = runners.submit_local(tenant_id, account["user_id"], "site_lookup", job)      # never dispatched
+    except Exception:
+        with session_scope() as s:         # nothing was queued: the reserved page loads go back
+            pacing.settle(s, account["user_id"], site_id, budget, 0)
+        raise
+    st = runners.wait_local(job_id, timeout)        # timeout_s 0: one check of the deadlines, then 202 (P3.7)
     if st is None:
         return 202, {"job_id": job_id}
     with session_scope() as s:
         j = s.get(Job, job_id)
         status, code, error = (j.status, j.error_code, j.error) if j is not None else ("failed", None, None)
         result = (j.result or {}) if j is not None else {}
+    return _local_answer(site_id, name, version, job_id, account["email"], status, code, error, result)
+
+
+def _local_answer(site_id: str, name: str, version: int, job_id: str, run_as: str, status: str, code: str | None,
+                  error: str | None, result: dict) -> tuple[int, dict]:
+    """A finished local job → the /v2 answer (P3.5, P3.11): 200 with `usage`; 503 for the runner, its sign-in and
+    the site's safety pages, with `safety` (and its `retry_after_s`), `partial` and `usage`; 429 page_loads for a
+    run stopped by its page budget; 422 action_failed otherwise, with `partial` when one is stored."""
+    from scraper0.services import pacing, runners
+    usage = result.get("usage") if isinstance(result.get("usage"), dict) else None
     if status == "succeeded":
         out = {"site_id": site_id, "action": name, "version": version, "output": result.get("data"),
-               "job_id": job_id, "run_as": account["email"]}
+               "job_id": job_id, "run_as": run_as}
+        if usage is not None:              # the runner reported its usage (an agent from Phase 3 on)
+            out["usage"] = usage
         calls = (result.get("plan_run") or {}).get("calls") if isinstance(result.get("plan_run"), dict) else None
         if calls:                          # only when the plan declares capture and some calls were kept
             out["calls"] = calls
         return 200, out
-    if code in runners.RUNNER_UNAVAILABLE:                    # the runner or its sign-in, not the action: 503
-        raise SiteError(503, code, error or runners.MESSAGES.get(code) or "the local runner is unavailable",
-                        job_id=job_id)
-    raise SiteError(422, "action_failed", error or "the action failed", reason=code or status, job_id=job_id)
+    partial = result.get("partial") if isinstance(result.get("partial"), dict) else None
+    extras: dict = {"job_id": job_id, "partial": partial, "usage": usage}
+    if code in runners.UNAVAILABLE_503:                       # the runner, its sign-in or a safety page: 503
+        safety = result.get("safety") if isinstance(result.get("safety"), dict) else None
+        message = error or runners.MESSAGES.get(code) or "the local runner is unavailable"
+        if safety is not None:
+            safety = dict(safety)
+            until = _parse_iso(safety.get("cooldown_until"))
+            left = math.ceil((_aware(until) - now()).total_seconds()) if until is not None else 0
+            safety["retry_after_s"] = left if left > 0 else None
+            if left > 0:                   # the server appends the pause (P3.5)
+                message = f"{message.rstrip()} ({pacing.paused_text(site_id, _aware(until))})"
+        extras["safety"] = safety
+        raise SiteError(503, code, message, **extras)
+    if code == "page_budget":                                 # the run reached its page budget (P3.5)
+        raise SiteError(429, "runner_rate_limited", error or "the call reached its page budget",
+                        limit="page_loads", **extras)
+    raise SiteError(422, "action_failed", error or "the action failed", reason=code or status, **extras)
 
 
 # ------------------------------------------------------------------ write (idempotent)

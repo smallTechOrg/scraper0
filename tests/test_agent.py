@@ -758,6 +758,7 @@ import scraper0.agent.loop, scraper0.agent.plans, scraper0.agent.store, scraper0
 bad = sorted(m for m in sys.modules if m in FORBIDDEN or m.startswith(tuple(f + "." for f in FORBIDDEN)))
 print("CODES", codes)
 print("LOADED", bad)
+print("FEED", "scraper0.core.collectors.feed_posts" in sys.modules)
 """
 
 
@@ -774,6 +775,7 @@ def test_agent_commands_never_load_the_database_the_server_or_an_ai_client(tmp_p
     assert done.returncode == 0, done.stderr
     assert "CODES [1, 1, 0]" in done.stdout                            # not paired ×2; unpair of nothing is fine
     assert "LOADED []" in done.stdout, done.stdout
+    assert "FEED False" in done.stdout, done.stdout                   # loaded on a collect step only (P3.14)
     assert list((tmp_path / "cwd").iterdir()) == []                   # and no database (or any file) appeared
 
 

@@ -840,5 +840,30 @@ class Redactor:
         except Exception:                     # noqa: BLE001 - fail closed
             return MARK
 
+    def output(self, v):
+        """A plan's output (P3.9): as value(), except that a string under a key named `outer_html` or ending in
+        `_html` (a card's capped HTML) goes through html()."""
+        try:
+            if isinstance(v, dict):
+                out = {}
+                for k, x in v.items():
+                    if isinstance(k, str) and is_secret_name(k):
+                        out[k] = MARK
+                    elif isinstance(k, str) and isinstance(x, str) and _is_html_key(k):
+                        out[k] = self.html(x)
+                    else:
+                        out[k] = self.output(x)
+                return out
+            if isinstance(v, (list, tuple)):
+                return [self.output(x) for x in v]
+            return self.value(v)
+        except Exception:                     # noqa: BLE001 - fail closed
+            return MARK
 
-GENERIC = Redactor()                  # no exact values: the second pass at the client's door, and the logs
+
+def _is_html_key(k: str) -> bool:
+    low = k.lower()
+    return low == "outer_html" or low.endswith("_html")
+
+
+GENERIC = Redactor()                 # no exact values: the second pass at the client's door, and the logs

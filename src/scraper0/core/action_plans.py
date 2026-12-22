@@ -39,15 +39,25 @@ Chrome profile where they signed in (`ActionRunner.run_in_context`), with zero A
 `{site.base_url}`, input `normalize`, goto `encode`, session `sign_in`, extract `each`/`max`, field `css`
 alternatives and `url: true`, output `type: "list"`, plan-level `capture` — are all optional: a plan without them
 validates and runs exactly as before. `local_problem` / `cloud_problem` say where a plan can run.
+
+Phase 3 (spec/local-runner.md P3.4, P3.5): plan `pace`, `safety` and `run_timeout_s`, input `minimum`/`maximum`,
+plan `inputs_one_of`, `pace`, `collect` and `scroll` steps, extract field `whitespace`/`max_chars`/`page`, output
+type `dict` and `from: "usage.*"`. A plan using any of them is level 2 (`plan_level`). In a local run the runner
+paces every page action, applies the safety rules (core/safety.py) before and after every navigation and after
+every scroll and click, counts `usage` and enforces the job's page budget; a stop carries the output built so far
+(`LocalStop.partial`).
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
+import random
 import re
 import tempfile
 import time
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Callable
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
@@ -59,9 +69,9 @@ log = structlog.get_logger(__name__)
 
 KIND = "action"
 MODES = {"lookup", "write"}
-STEP_TYPES = {"browser", "session", "captcha", "extract", "expect", "any_of"}
+STEP_TYPES = {"browser", "session", "captcha", "extract", "expect", "any_of", "pace", "collect"}
 AI_STEP_TYPES = {"captcha"}
-BROWSER_DO = {"goto", "click", "fill", "select", "upload", "press", "check", "wait_for", "wait"}
+BROWSER_DO = {"goto", "click", "fill", "select", "upload", "press", "check", "wait_for", "wait", "scroll"}
 LOCATOR_KEYS = ("label", "role", "text", "placeholder", "css", "test_id")
 INPUT_TYPES = {"string", "number", "integer", "boolean"}
 
@@ -74,7 +84,7 @@ MAX_STEP_ATTEMPTS = 3
 POLL_MS = 150
 UPLOAD_EXTS = (".jpg", ".jpeg", ".png", ".pdf", ".webp", ".gif")
 SHOWN_CHARS = 300          # page text quoted in the error of a step that fails after the commit step
-OUTPUT_TYPES = ("str", "int", "float", "bool", "list")
+OUTPUT_TYPES = ("str", "int", "float", "bool", "list", "dict")
 EACH_DEFAULT_MAX = 25      # records an `each` extract reads by default
 EACH_MAX = 100             # and at most
 MAX_CAPTURE_ENTRIES = 10   # `capture` entries in a plan
@@ -82,6 +92,22 @@ MAX_CAPTURE_CALLS = 20     # captured calls kept in all, per local run
 CAPTURE_DEFAULT_MAX = 5    # per capture entry by default
 MAX_CAPTURE_BODY = 500 * 1024   # bytes; a larger response body is kept as null
 LOGIN_MODES = ("run", "report")
+PACE_MIN_MS, PACE_MAX_MS = 500, 60_000          # plan and step pace bounds (P3.4)
+RUN_TIMEOUT_MIN_S, RUN_TIMEOUT_MAX_S, RUN_TIMEOUT_DEFAULT_S = 30, 900, 90
+MAX_COLLECT_STEPS = 2
+MAX_CHARS_MAX = 100_000
+WHITESPACE = ("collapse", "lines")
+PAGE_FIELDS = ("title", "url")
+SCROLL_MAX_TIMES = 5
+SCROLL_MAX_PX = 20_000
+USAGE_KEYS = ("page_loads", "scrolls", "expands", "menus")
+PACED_DO = ("click", "fill", "select", "check", "press")         # paced before; goto and scroll pace themselves
+CHECKED_DO = ("click", "press", "select", "check")               # the safety check runs after these
+WAIT_SLICE_MS = 250
+CANCEL_MESSAGE = "the job was cancelled while the plan was running"
+# stops whose run returns the output built so far (P3.4): the safety stops, the page budget and a cancel
+PARTIAL_CODES = frozenset({"site_rate_limited", "site_captcha", "site_checkpoint", "runner_needs_login",
+                           "site_http_error", "page_budget", "cancelled"})
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][\w.\-]*)\}")     # the same placeholder syntax as plans.render
 
 
@@ -96,9 +122,11 @@ class LocalStop(PlanError):
     """Stops a local run with a runner error code (`runner_needs_login`, `url_blocked`, `off_site_redirect`, …).
     The runner never re-words, wraps, retries or skips it: it reaches the caller of `run_in_context` unchanged."""
 
-    def __init__(self, code: str, message: str, step: str | None = None, evidence: dict | None = None):
+    def __init__(self, code: str, message: str, step: str | None = None, evidence: dict | None = None,
+                 partial: dict | None = None):
         super().__init__(message)
         self.code, self.message, self.step, self.evidence = code, message, step, evidence
+        self.partial = partial               # the output built so far, when the run stopped after a page loaded
 
 
 class ActionError(PlanError):
@@ -150,6 +178,19 @@ def validate(plan: dict) -> dict:
                 raise PlanError(f"input {name}: bad pattern ({e})") from e
         if "normalize" in spec:
             _validate_normalize(name, spec)
+        if "minimum" in spec or "maximum" in spec:
+            _validate_bounds(name, spec)
+    if "inputs_one_of" in plan:
+        _validate_one_of(plan["inputs_one_of"], inputs)
+    if "pace" in plan:
+        _validate_pace(plan["pace"])
+    if "safety" in plan:
+        from scraper0.core import safety
+        safety.validate(plan["safety"])
+    if "run_timeout_s" in plan:
+        rt = plan["run_timeout_s"]
+        if isinstance(rt, bool) or not isinstance(rt, int) or not RUN_TIMEOUT_MIN_S <= rt <= RUN_TIMEOUT_MAX_S:
+            raise PlanError(f"run_timeout_s must be an integer from {RUN_TIMEOUT_MIN_S} to {RUN_TIMEOUT_MAX_S}")
     auth = plan.get("auth")
     if auth is not None and not (isinstance(auth, dict) and isinstance(auth.get("fields", []), list)):
         raise PlanError("auth must be {required, fields: [...]}")
@@ -161,6 +202,12 @@ def validate(plan: dict) -> dict:
     ids: set[str] = set()
     for i, st in enumerate(steps):
         _validate_step(st, str(i), ids, top=True)
+    all_steps = list(_walk(steps))
+    if sum(1 for st in all_steps if st.get("type") == "collect") > MAX_COLLECT_STEPS:
+        raise PlanError(f"a plan has at most {MAX_COLLECT_STEPS} collect steps")
+    for st in all_steps:
+        if st.get("type") == "pace":
+            _pace_bounds(plan, st)
     commits = [st for st in steps if isinstance(st, dict) and st.get("commit")]
     if plan["mode"] == "write" and len(commits) != 1:
         raise PlanError("a write plan needs exactly one top-level step with \"commit\": true (the point of no return)")
@@ -211,6 +258,61 @@ def _validate_normalize(name: str, spec: dict) -> None:
         raise PlanError(f"input {name}: normalize must keep its own result ({ex!r} → {once!r} does not)")
 
 
+def _is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v
+
+
+def _validate_bounds(name: str, spec: dict) -> None:
+    if spec.get("type", "string") not in ("integer", "number"):
+        raise PlanError(f"input {name}: minimum and maximum apply to integer and number inputs")
+    for k in ("minimum", "maximum"):
+        if k in spec and not _is_num(spec[k]):
+            raise PlanError(f"input {name}: {k} must be a number")
+    if "minimum" in spec and "maximum" in spec and spec["minimum"] > spec["maximum"]:
+        raise PlanError(f"input {name}: minimum is above maximum")
+
+
+def _validate_one_of(groups, inputs: dict) -> None:
+    if not isinstance(groups, list) or not groups:
+        raise PlanError('inputs_one_of must be a list of groups of input names, e.g. [["profile", "company"]]')
+    for g in groups:
+        if not isinstance(g, list) or len(g) < 2 or len(set(map(str, g))) != len(g) \
+                or not all(isinstance(n, str) for n in g):
+            raise PlanError("inputs_one_of: each group names two or more different inputs")
+        for n in g:
+            if n not in inputs:
+                raise PlanError(f"inputs_one_of: unknown input {n!r}")
+
+
+def _validate_pace(p) -> None:
+    if not isinstance(p, dict) or set(p) != {"min_ms", "max_ms"}:
+        raise PlanError("pace must be {min_ms, max_ms}")
+    _check_pace_pair(p["min_ms"], p["max_ms"], "pace")
+
+
+def _check_pace_pair(lo, hi, where: str) -> None:
+    for k, v in (("min_ms", lo), ("max_ms", hi)):
+        if not _is_int(v) or not PACE_MIN_MS <= v <= PACE_MAX_MS:
+            raise PlanError(f"{where}: {k} must be an integer from {PACE_MIN_MS} to {PACE_MAX_MS}")
+    if lo > hi:
+        raise PlanError(f"{where}: min_ms is above max_ms")
+
+
+def _pace_bounds(plan: dict, st: dict) -> tuple[int, int]:
+    """A pace step's (min_ms, max_ms): its own, else the plan's. PlanError when there is neither."""
+    base = plan.get("pace") if isinstance(plan.get("pace"), dict) else {}
+    lo, hi = st.get("min_ms", base.get("min_ms")), st.get("max_ms", base.get("max_ms"))
+    where = f"step {st.get('id') or 'pace'}"
+    if lo is None or hi is None:
+        raise PlanError(f"{where}: a pace step needs min_ms and max_ms, or a plan pace to default to")
+    _check_pace_pair(lo, hi, where)
+    return lo, hi
+
+
 def _validate_capture(cap) -> None:
     if not isinstance(cap, list) or len(cap) > MAX_CAPTURE_ENTRIES:
         raise PlanError(f"capture must be a list of at most {MAX_CAPTURE_ENTRIES} {{url, method?, max?}}")
@@ -237,7 +339,7 @@ def _validate_output(name: str, spec) -> None:
     if not any(k in spec for k in ("from", "first_of", "template", "value")):
         raise PlanError(f"output {name}: needs from, first_of, template, value or object")
     if spec.get("type", "str") not in OUTPUT_TYPES:
-        raise PlanError(f"output {name}: type must be str, int, float, bool or list")
+        raise PlanError(f"output {name}: type must be str, int, float, bool, list or dict")
 
 
 def _validate_target(spec, where: str) -> None:
@@ -321,6 +423,23 @@ def _validate_step(st, sid: str, ids: set, top: bool = False) -> None:
             _validate_target(st["target"], f"step {sid}")
         if do == "wait" and not isinstance(st.get("ms"), int):
             raise PlanError(f"step {sid}: wait needs ms")
+        if do == "scroll":
+            px = st.get("px")
+            if not (isinstance(px, list) and len(px) == 2 and all(_is_int(x) for x in px)
+                    and 1 <= px[0] <= px[1] <= SCROLL_MAX_PX):
+                raise PlanError(f"step {sid}: scroll needs px: [lo, hi] (1 <= lo <= hi <= {SCROLL_MAX_PX})")
+            times = st.get("times", 1)
+            if not _is_int(times) or not 1 <= times <= SCROLL_MAX_TIMES:
+                raise PlanError(f"step {sid}: scroll times must be 1..{SCROLL_MAX_TIMES}")
+            if "hover" in st and not (isinstance(st["hover"], str) and st["hover"].strip()):
+                raise PlanError(f"step {sid}: hover is a css selector")
+    elif t == "pace":
+        for k in ("min_ms", "max_ms"):
+            if k in st and (not _is_int(st[k]) or not PACE_MIN_MS <= st[k] <= PACE_MAX_MS):
+                raise PlanError(f"step {sid}: {k} must be an integer from {PACE_MIN_MS} to {PACE_MAX_MS}")
+    elif t == "collect":
+        from scraper0.core import collectors
+        collectors.validate({**st, "id": sid})
     elif t == "session":
         login = st.get("login")
         login_ok = isinstance(login, list) and bool(login) or ("sign_in" in st and login in (None, []))
@@ -372,8 +491,14 @@ def _validate_step(st, sid: str, ids: set, top: bool = False) -> None:
         elif "max" in st:
             raise PlanError(f"step {sid}: max goes with each")
         for name, f in (st.get("fields") or {}).items():
-            if not isinstance(f, dict) or not any(k in f for k in ("regex", "css", "json", "text")):
-                raise PlanError(f"step {sid}: field {name} needs regex, css, json or text")
+            if not isinstance(f, dict) or not any(k in f for k in ("regex", "css", "json", "text", "page")):
+                raise PlanError(f"step {sid}: field {name} needs regex, css, json, text or page")
+            if "page" in f and (f["page"] not in PAGE_FIELDS or "each" in st):
+                raise PlanError(f"step {sid}: field {name}: page is \"title\" or \"url\" (not in an each extract)")
+            if "whitespace" in f and f["whitespace"] not in WHITESPACE:
+                raise PlanError(f"step {sid}: field {name}: whitespace is \"collapse\" or \"lines\"")
+            if "max_chars" in f and (not _is_int(f["max_chars"]) or not 1 <= f["max_chars"] <= MAX_CHARS_MAX):
+                raise PlanError(f"step {sid}: field {name}: max_chars must be 1..{MAX_CHARS_MAX}")
             if "css" in f and not _css_alts_ok(f["css"]):
                 raise PlanError(f"step {sid}: field {name}: css is a selector or a list of alternative selectors")
             if "url" in f and not isinstance(f["url"], bool):
@@ -448,10 +573,55 @@ def local_problem(plan: dict) -> str | None:
 def cloud_problem(plan: dict) -> str | None:
     """Why this plan cannot run on the cloud, or None when it can: a session that has a sign_in descriptor and no
     login steps can sign in only on a person's machine."""
+    if isinstance(plan, dict) and any(st.get("type") == "collect" for st in _walk(plan.get("steps") or [])):
+        return "it has a collect step (local runners only)"
     sess = _session_step(plan) if isinstance(plan, dict) else None
     if sess is not None and "sign_in" in sess and not sess.get("login"):
         return "it can sign in only on a person's machine"
     return None
+
+
+_LEVEL2_PLAN_KEYS = ("pace", "safety", "run_timeout_s", "inputs_one_of")
+_LEVEL2_FIELD_KEYS = ("whitespace", "max_chars", "page")
+
+
+def _output_uses_level2(spec) -> bool:
+    if not isinstance(spec, dict):
+        return False
+    for s in spec.values():
+        if not isinstance(s, dict):
+            continue
+        if "object" in s and _output_uses_level2(s["object"]):
+            return True
+        if s.get("type") == "dict":
+            return True
+        paths = [s["from"]] if isinstance(s.get("from"), str) else []
+        paths += [x for x in s.get("first_of") or [] if isinstance(x, str)]
+        if any(x == "usage" or x.startswith("usage.") for x in paths):
+            return True
+        if isinstance(s.get("template"), str) and "{usage." in s["template"]:
+            return True
+    return False
+
+
+def plan_level(plan: dict) -> int:
+    """2 when the plan uses any Phase 3 addition (P3.4), else 1. Only an agent that declares level 2 runs it."""
+    if not isinstance(plan, dict):
+        return 1
+    if any(k in plan for k in _LEVEL2_PLAN_KEYS):
+        return 2
+    for spec in (plan.get("inputs") or {}).values():
+        if isinstance(spec, dict) and ("minimum" in spec or "maximum" in spec):
+            return 2
+    for st in _walk(plan.get("steps") or []):
+        t = st.get("type")
+        if t in ("pace", "collect") or (t == "browser" and st.get("do") == "scroll"):
+            return 2
+        if t == "extract":
+            for f in (st.get("fields") or {}).values():
+                if isinstance(f, dict) and any(k in f for k in _LEVEL2_FIELD_KEYS):
+                    return 2
+    return 2 if _output_uses_level2(plan.get("output")) else 1
 
 
 def _site_ctx(site: dict | None) -> dict | None:
@@ -529,6 +699,42 @@ def static_goto_urls(plan: dict, input: dict, site: dict) -> list[str]:
     return out
 
 
+def _attempts(st: dict) -> int:
+    r = st.get("retry")
+    try:
+        return max(1, min(int((r or {}).get("attempts", 1)), MAX_STEP_ATTEMPTS)) if not st.get("commit") else 1
+    except (TypeError, ValueError, AttributeError):
+        return 1
+
+
+def nav_upper_bound(plan: dict, input: dict, site: dict) -> int:
+    """The page loads one run can make: every goto whose URL renders from site.*, input.* and {today} (a goto left
+    out for a missing optional input, or skipped by a `when` on a missing input, does not count), plus every goto
+    whose template uses vars.* or output.*; each goto times its retry attempts; at least 1."""
+    ctx = {"input": dict(input or {}), "site": _site_ctx(site), "today": today_ist()}
+    n = 0
+    for st in _gotos(plan.get("steps") or []):
+        tpl = st.get("url")
+        if not isinstance(tpl, str):
+            continue
+        when = st.get("when")
+        if isinstance(when, dict) and set(when) == {"input"} and ctx["input"].get(when["input"]) in (None, ""):
+            continue
+        names = _PLACEHOLDER.findall(tpl)
+        if any(p.startswith(("vars.", "output.")) for p in names):
+            n += _attempts(st)
+            continue
+        if any(not (p == "today" or p.startswith(("site.", "input."))) for p in names):
+            n += _attempts(st)              # anything else the runner might render: counted, to be safe
+            continue
+        try:
+            render_url(tpl, ctx, bool(st.get("encode")))
+        except PlanError:
+            continue
+        n += _attempts(st)
+    return max(1, n)
+
+
 # ------------------------------------------------------------------ inputs and schemas
 
 def check_inputs(plan: dict, input: dict | None, auth: dict | None) -> tuple[dict, dict]:
@@ -584,6 +790,15 @@ def check_inputs(plan: dict, input: dict | None, auth: dict | None) -> tuple[dic
             if isinstance(v, bool) or not isinstance(v, (int, float)) or (t == "integer" and not isinstance(v, int)):
                 errors.append(f"{name}: not a valid {t}")
                 continue
+            lo, hi = spec.get("minimum"), spec.get("maximum")
+            if (lo is not None and v < lo) or (hi is not None and v > hi):
+                if lo is not None and hi is not None:
+                    errors.append(f"{name}: must be from {lo} to {hi}")
+                elif lo is not None:
+                    errors.append(f"{name}: must be at least {lo}")
+                else:
+                    errors.append(f"{name}: must be at most {hi}")
+                continue
         elif not isinstance(v, bool):
             errors.append(f"{name}: not a valid boolean")
             continue
@@ -591,6 +806,13 @@ def check_inputs(plan: dict, input: dict | None, auth: dict | None) -> tuple[dic
             errors.append(f"{name}: must be one of {spec['enum']}")
             continue
         out[name] = v
+    for group in plan.get("inputs_one_of") or []:
+        given = [n for n in group if input.get(n) not in (None, "")
+                 and not (isinstance(input.get(n), str) and not input[n].strip())]
+        if not given:
+            errors.append(f"one of {', '.join(group)} is required")
+        elif len(given) > 1:
+            errors.append(f"only one of {', '.join(group)} may be given")
     a = plan.get("auth") or {}
     auth_out = {}
     for f in a.get("fields") or []:
@@ -604,7 +826,7 @@ def check_inputs(plan: dict, input: dict | None, auth: dict | None) -> tuple[dic
     return out, auth_out
 
 
-_JSON_TYPE = {"str": "string", "int": "integer", "float": "number", "bool": "boolean"}
+_JSON_TYPE = {"str": "string", "int": "integer", "float": "number", "bool": "boolean", "dict": "object"}
 
 
 def schemas(plan: dict) -> tuple[dict, dict]:
@@ -613,7 +835,7 @@ def schemas(plan: dict) -> tuple[dict, dict]:
     for name, spec in (plan.get("inputs") or {}).items():
         t = spec.get("type", "string")
         p: dict = {"type": [t, "number"] if t == "string" and spec.get("coerce") else t}
-        for k in ("pattern", "enum", "description", "default", "format"):
+        for k in ("pattern", "enum", "description", "default", "format", "minimum", "maximum"):
             if k in spec:
                 p[k] = spec[k]
         if spec.get("required"):
@@ -664,6 +886,23 @@ def build_output(spec: dict, ctx: dict) -> dict:
             if not (s.get("omit_if_missing") and _output_value(name, dict(s, required=False), ctx) is None)}
 
 
+def lenient_output(spec: dict, ctx: dict) -> dict:
+    """The output built from what a stopped run gathered: `required` not enforced, a value that cannot be built
+    left null (P3.4, partial output)."""
+    out: dict = {}
+    for name, s in (spec or {}).items():
+        if not isinstance(s, dict):
+            continue
+        try:
+            v = lenient_output(s["object"], ctx) if "object" in s else _output_value(name, dict(s, required=False), ctx)
+        except Exception:  # noqa: BLE001 — a value that cannot be built is null
+            v = None
+        if v is None and s.get("omit_if_missing"):
+            continue
+        out[name] = v
+    return out
+
+
 def _output_value(name: str, spec: dict, ctx: dict):
     if "object" in spec:
         return build_output(spec["object"], ctx)
@@ -697,6 +936,10 @@ def _output_value(name: str, spec: dict, ctx: dict):
     if t == "list":
         if not isinstance(v, list):
             raise PlanError(f"{name}: expected a list, got {type(v).__name__}")
+        return v
+    if t == "dict":
+        if not isinstance(v, dict):
+            raise PlanError(f"{name}: expected an object, got {type(v).__name__}")
         return v
     try:
         if t == "int":
@@ -820,6 +1063,47 @@ class ActionStats:
                 "committed": self.committed, "failed_step": self.failed_step, "ms": self.ms}
 
 
+@dataclass
+class CollectEnv:
+    """What a collector gets (P3.4); every callable runs on the browser thread."""
+    page: object
+    base_url: str
+    page_url: str                          # the URL of the run's last goto
+    today: date
+    limits: dict[str, int]
+    selectors: dict
+    pace: Callable[[str], None]            # "action" | "short"; PlanError("…ran out of time"); stops on cancel
+    jitter_ms: Callable[[int], int]        # base × U(0.6, 1.6) × pace_scale
+    randint: Callable[[int, int], int]
+    wheel: Callable[[int], None]           # one eased scroll gesture of about px pixels; latch between steps; a scroll
+    wait_ms: Callable[[int], None]         # a short wait that pumps page events; latch checked after it
+    checkpoint: Callable[[], None]         # latch, then the full safety check of the page as it is (LocalStop)
+    latch: Callable[[], None]              # latch only (cheap; for polls)
+    count: Callable[[str], None]           # "expands" | "menus"
+    time_left: Callable[[], float]         # seconds before the run's own deadline
+    note: Callable[[str, dict], None]      # a progress note (redacted and sent by the agent)
+    publish: Callable[[dict], None]        # the result so far: vars[into] when the run stops early
+
+
+def shape_text(v, f: dict):
+    """An extract field's `whitespace` and `max_chars` applied to a string value (others unchanged)."""
+    if not isinstance(v, str):
+        return v
+    ws = f.get("whitespace")
+    if ws == "collapse":
+        v = " ".join(v.split())
+    elif ws == "lines":
+        lines: list[str] = []
+        for line in v.splitlines():
+            line = " ".join(line.split())
+            if line and (not lines or lines[-1] != line):
+                lines.append(line)
+        v = "\n".join(lines)
+    if f.get("max_chars"):
+        v = v[: int(f["max_chars"])]
+    return v
+
+
 class ActionRunner:
     """Executes one validated action plan in a browser. `run(browser, allowed)` (the cloud: a new context) or
     `run_in_context(context, allowed)` (a local runner: one tab of the person's persistent profile) must be called
@@ -828,17 +1112,25 @@ class ActionRunner:
     Local-run options: `site` = {"base_url"} for {site.base_url}; `login="report"` makes a failed session check
     raise LocalStop("runner_needs_login") instead of running login steps; `on_goto(step id, url)` runs before each
     goto and may raise LocalStop; `after_goto(step id, url, page.url)` runs after each goto and once more when the
-    plan ends (step id None), before the output is built."""
+    plan ends (step id None), before the output is built.
+
+    Phase 3 (P3.4): `budget_page_loads` (None: no budget) stops a local run with LocalStop("page_budget") at a goto
+    beyond it; `pace_scale` (clamped to [0.01, 1.0]) multiplies every pace and jitter; `rng` makes the waits
+    repeatable. `usage` = {"page_loads", "scrolls", "expands", "menus"} is set however the run ends."""
 
     final_url: str | None
     calls: list[dict]
+    _local = False                  # class defaults: _PageCondition skips __init__
+    _guard = None
+    cancelled = False
 
     def __init__(self, plan: dict, input: dict | None = None, auth: dict | None = None, *, ai=None, state=None,
                  progress: Callable[[str, dict], None] | None = None, on_commit: Callable[[], None] | None = None,
                  solver: Callable | None = None, download: Callable[[str], str] | None = None,
                  timeout_ms: int | None = None, deadline_s: float | None = None, site: dict | None = None,
                  login: str = "run", on_goto: Callable[[str, str], None] | None = None,
-                 after_goto: Callable[[str, str, str], None] | None = None):
+                 after_goto: Callable[[str, str, str], None] | None = None,
+                 budget_page_loads: int | None = None, pace_scale: float = 1.0, rng: random.Random | None = None):
         validate(plan)
         if login not in LOGIN_MODES:
             raise PlanError(f"login must be one of {', '.join(LOGIN_MODES)}")
@@ -867,11 +1159,28 @@ class ActionRunner:
         self._tmp: list[str] = []
         self._block = [glob_re(p) for p in plan.get("block") or []]
         self._session_step = next((st for st in plan["steps"] if st["type"] == "session"), None)
+        if budget_page_loads is not None and (isinstance(budget_page_loads, bool) or not isinstance(budget_page_loads, int)
+                                              or budget_page_loads < 0):
+            raise PlanError("budget_page_loads must be a non-negative integer or None")
+        self.budget_page_loads = budget_page_loads
+        from scraper0.core.pace import Pacer, clamp_scale
+        self.pace_scale = clamp_scale(pace_scale)
+        self._rng = rng if rng is not None else random.Random()
+        pace = plan.get("pace")
+        self._pacer = Pacer(pace["min_ms"], pace["max_ms"], self._rng, self.pace_scale) if isinstance(pace, dict) else None
+        self._aux = Pacer(PACE_MIN_MS, PACE_MIN_MS, self._rng, self.pace_scale)     # jitter and scroll gestures
+        self._new_usage()
+
+    def _new_usage(self) -> None:
+        self.usage = {k: 0 for k in USAGE_KEYS}
+        self.ctx["usage"] = self.usage
 
     # -------------------------------------------------------------- entry
     def run(self, browser, allowed: Callable[[str], bool]) -> dict:
         t0 = time.monotonic()
         self._allowed = allowed
+        self._local, self._guard = False, None
+        self._new_usage()
         storage = self._load_session()
         kw = {"viewport": {"width": 1280, "height": 1600}, "locale": "en-IN", "timezone_id": "Asia/Kolkata"}
         context = browser.new_context(storage_state=storage, **kw) if storage else browser.new_context(**kw)
@@ -918,11 +1227,19 @@ class ActionRunner:
         self._had_state = True                  # the profile is the session
         self.stats.session = {"reused": False, "logged_in": False} if self._session_step else {}
         self.final_url, self.calls = None, []
+        self._local = True
+        self._new_usage()
+        self._guard = None
+        if isinstance(self.plan.get("safety"), dict) and self.site is not None:
+            from scraper0.core import safety
+            self._guard = safety.Guard(self.plan["safety"], self.site["base_url"])
         page = None
         popups: list = []
         try:
             page = context.new_page()
             self.context, self.page = context, page
+            if self._guard is not None:
+                self._guard.attach(context, page)
 
             def guard(route):
                 url = route.request.url
@@ -935,17 +1252,34 @@ class ActionRunner:
             if self.plan.get("capture") and self.site is not None:
                 page.on("response", self._capture_handler())
             self._steps(self.plan["steps"])
+            if self._guard is not None:          # a latch after the last check (an optional step that failed)
+                self._guard.check_latch(page)
             if self.after_goto is not None:
                 self.after_goto(None, self._last_goto or "", page.url)
             out = build_output(self.plan["output"], self.ctx)
             self.ctx["output"] = out
             return out
-        except LocalStop:
+        except LocalStop as e:
+            stop = self._latched_stop(e.step) if e.code == "cancelled" else None
+            if stop is not None:                # a latched safety page outranks a cancel: the cool-down is set
+                self._attach_partial(stop)
+                raise stop from None
+            self._attach_partial(e)
             raise
         except PlanError as e:
+            # any terminal failure (a step's error, the deadline, a cancel) after a safety page latched is that
+            # safety stop: the server sets the site's cool-down from its code
+            stop = self._latched_stop(self.stats.failed_step)
+            if stop is None and self.cancelled:  # a cancel noticed by a wait or a lookup: a stop, with what was read
+                stop = LocalStop("cancelled", CANCEL_MESSAGE, step=self.stats.failed_step)
+            if stop is not None:
+                self._attach_partial(stop)
+                raise stop from None
             raise PlanError(self._scrub(str(e))) from None
         finally:
             self.stats.ms = int((time.monotonic() - t0) * 1000)
+            if self._guard is not None:
+                self._guard.detach()
             if page is not None:
                 try:
                     self.final_url = page.url
@@ -958,6 +1292,23 @@ class ActionRunner:
                     p.close()
                 except Exception:  # noqa: BLE001
                     pass
+
+    def _latched_stop(self, step: str | None) -> "LocalStop | None":
+        """Local runs: the LocalStop of a safety page that already latched (else None), located at `step`."""
+        if not self._local or self._guard is None or self._guard.latched is None:
+            return None
+        stop = self._guard.stop(*self._guard.latched, page=self.page)
+        stop.step = step
+        return stop
+
+    def _attach_partial(self, e: LocalStop) -> None:
+        """A stop after a page loaded carries the output built leniently from what was gathered."""
+        if e.code not in PARTIAL_CODES or e.partial is not None or self.usage.get("page_loads", 0) <= 0:
+            return
+        try:
+            e.partial = lenient_output(self.plan["output"], self.ctx)
+        except Exception:  # noqa: BLE001 — no partial rather than a different failure
+            e.partial = None
 
     def _capture_handler(self) -> Callable:
         """page.on("response") for `capture`: keeps responses to same-site requests matching an entry's glob and
@@ -1008,6 +1359,12 @@ class ActionRunner:
 
     def _one(self, st: dict, sid: str) -> None:
         failed_before = self.stats.failed_step
+        try:
+            self._poll()                         # local: a cancel or a latched safety page stops before the step
+        except LocalStop as stop:
+            if stop.step is None and stop.code != "cancelled":
+                stop.step = sid
+            raise
         if self.cancelled or (self._deadline and time.monotonic() > self._deadline):
             raise PlanError("the run was stopped: it ran out of time")
         if "when" in st and not self._cond(st["when"], wait=False):
@@ -1034,14 +1391,21 @@ class ActionRunner:
                 self._exec(st, sid)
                 self.stats.outcomes[sid] = "ok"
                 return
-            except LocalStop:                    # a runner stop: never retried, skipped, re-worded or wrapped
+            except LocalStop as stop:            # a runner stop: never retried, skipped, re-worded or wrapped
                 self.stats.outcomes[sid] = "failed"
                 self.stats.failed_step = self.stats.failed_step or sid
+                if stop.step is None:
+                    stop.step = sid
                 raise
             except PlanError as e:
                 err = e
             except Exception as e:  # noqa: BLE001 — Playwright errors: keep the first line, never the call log
                 err = PlanError(self._scrub(str(e).strip().splitlines()[0][:300] if str(e).strip() else type(e).__name__))
+            stop = self._latched_stop(sid)       # a safety page latched before the failure: never retried or skipped
+            if stop is not None:
+                self.stats.outcomes[sid] = "failed"
+                self.stats.failed_step = self.stats.failed_step or sid
+                raise stop from None
             if n + 1 < attempts:
                 self.stats.failed_step = failed_before
                 self.stats.retries[sid] = self.stats.retries.get(sid, 0) + 1
@@ -1077,6 +1441,10 @@ class ActionRunner:
             self._captcha(st, sid)
         elif t == "extract":
             self._extract(st, sid)
+        elif t == "pace":
+            self._pace_step(st)
+        elif t == "collect":
+            self._collect(st, sid)
         elif t == "expect":
             cond = {k: v for k, v in st.items() if k not in ("id", "type", "message", "when", "in", "note")}
             if not self._cond(cond, scope=st.get("in")):
@@ -1174,7 +1542,9 @@ class ActionRunner:
                     self.stats.targets[sid] = k
                 return loc
             if time.monotonic() >= deadline or self.cancelled:
+                self._poll()
                 raise PlanError(f"no element matched {json.dumps(spec)[:160]}")
+            self._poll()
             self.page.wait_for_timeout(POLL_MS)
 
     # -------------------------------------------------------------- conditions
@@ -1198,6 +1568,7 @@ class ActionRunner:
                 return False
             if time.monotonic() >= deadline or self.cancelled:
                 return False
+            self._poll()
             self.page.wait_for_timeout(POLL_MS)
 
     def _check(self, c: dict, scope: list | None) -> bool:
@@ -1218,16 +1589,42 @@ class ActionRunner:
     def _browser(self, st: dict, sid: str) -> None:
         do, scope, t = st["do"], st.get("in"), self._t(st)
         state = st.get("state", "attached" if do == "upload" else "visible")
+        if self._local and do in PACED_DO:
+            self._pace("action")
         if do == "goto":
             url = render_url(st["url"], self.ctx, bool(st.get("encode")))
             if self.on_goto is not None:
                 self.on_goto(sid, url)
             if urlsplit(url).scheme not in ("http", "https") or not self._allowed(url):
                 raise PlanError("the plan tried to open a URL that is not public http(s)")
+            if self._local:
+                if self._guard is not None:      # latch and session cookie (before the first: the cookie only)
+                    self._guard.before_goto(self.page, self.context, first=self.usage["page_loads"] == 0)
+                budget = self.budget_page_loads
+                if budget is not None and self.usage["page_loads"] >= budget:
+                    raise LocalStop("page_budget", f"this job may open {budget} page(s) of the site and the plan "
+                                    "tried to open one more: the runner stopped and opened nothing more", step=sid,
+                                    evidence=self._evidence())
+                self._pace("action")
+            self.usage["page_loads"] += 1        # counted when attempted: a failed load still reached the site
             self._last_goto = url
-            self.page.goto(url, timeout=t, wait_until=st.get("wait_until", "load"))
+            try:
+                response = self.page.goto(url, timeout=t, wait_until=st.get("wait_until", "load"))
+            except Exception:
+                if self._local and self._guard is not None:
+                    self._check_failed_goto()
+                raise
+            status = None
+            try:
+                status = int(response.status) if response is not None else None
+            except Exception:  # noqa: BLE001
+                status = None
             if self.after_goto is not None:
                 self.after_goto(sid, url, self.page.url)
+            if self._local and self._guard is not None:
+                self._guard.check(self.page, self.context, status)
+        elif do == "scroll":
+            self._scroll(st)
         elif do == "click":
             loc = self._find(st["target"], scope, sid, state, t)
             self._into_view(loc)
@@ -1271,6 +1668,156 @@ class ActionRunner:
                 pass
         if st.get("settle_ms"):
             self.page.wait_for_timeout(min(int(st["settle_ms"]), MAX_WAIT_MS))
+        if self._local and do in CHECKED_DO:
+            self._after_action()
+
+    # -------------------------------------------------------------- pace, safety, scroll, collect (P3.4, P3.5)
+    def _poll(self) -> None:
+        """Local runs: a cancel stops (LocalStop "cancelled"), then a latched safety page stops."""
+        if not self._local:
+            return
+        if self.cancelled:
+            raise LocalStop("cancelled", CANCEL_MESSAGE)
+        if self._guard is not None:
+            self._guard.check_latch(self.page)
+
+    def _check_failed_goto(self) -> None:
+        """A goto that raised (a timeout on a page that committed but never finished loading): the latch, then
+        the classifier on the page as it is; a LocalStop on a safety verdict, else nothing (the error stands)."""
+        try:
+            self._guard.check(self.page, self.context)
+        except LocalStop:
+            raise
+        except Exception:  # noqa: BLE001 — the page is mid-navigation: the goto's own error is reported
+            pass
+
+    def _after_action(self) -> None:
+        """After a scroll, click or key press: the latch, then the classifier on the page as it is."""
+        self._poll()
+        if self._guard is not None:
+            self._guard.check(self.page, self.context)
+
+    def _time_left(self) -> float:
+        return float("inf") if not self._deadline else self._deadline - time.monotonic()
+
+    def _wait_ms(self, ms: int, deadline: bool = True) -> None:
+        """Wait `ms` in slices of at most 250 ms that pump page events; between them the cancel flag, the safety
+        latch and (with `deadline`) the run's deadline are checked."""
+        end = time.monotonic() + max(0, int(ms)) / 1000
+        while True:
+            self._poll()
+            now = time.monotonic()
+            if deadline and self._deadline and now > self._deadline:
+                raise PlanError("the run was stopped: it ran out of time")
+            left = (end - now) * 1000
+            if left <= 0:
+                return
+            self.page.wait_for_timeout(max(1, min(WAIT_SLICE_MS, int(left) or 1)))
+
+    def _pace(self, kind: str = "action") -> None:
+        """The plan's pace before a page action of a local run ("short": a quarter of it). No plan pace: only
+        the checks."""
+        if kind not in ("action", "short"):
+            raise PlanError(f"pace is \"action\" or \"short\", not {kind!r}")
+        if not self._local:
+            return
+        if self._pacer is None:
+            self._poll()
+            return
+        self._wait_ms(self._pacer.delay_ms() if kind == "action" else self._pacer.short_ms())
+
+    def _pace_step(self, st: dict) -> None:
+        from scraper0.core.pace import Pacer
+        lo, hi = _pace_bounds(self.plan, st)
+        if self._local:
+            self._wait_ms(Pacer(lo, hi, self._rng, self.pace_scale).delay_ms())
+        else:                                    # the cloud: a plain random wait
+            self.page.wait_for_timeout(int(self._rng.uniform(lo, hi)))
+
+    def _hover(self, css: str | None) -> None:
+        if not css:
+            return
+        try:
+            loc = self.page.locator(css).first
+            if loc.count() and loc.is_visible():
+                loc.hover(timeout=2000)
+        except Exception:  # noqa: BLE001 — not on screen: scroll where the mouse is
+            pass
+
+    def _wheel(self, px: int) -> None:
+        """One eased scroll gesture of about `px` pixels; the latch checked between its steps; one scroll."""
+        steps = self._aux.scroll_steps(int(px))
+        for delta, wait in steps:
+            self.page.mouse.wheel(0, delta)
+            if self._local:
+                self._wait_ms(wait)
+            else:
+                self.page.wait_for_timeout(wait)
+        self.usage["scrolls"] += 1
+
+    def _scroll(self, st: dict) -> None:
+        lo, hi = st["px"]
+        for _ in range(int(st.get("times", 1))):
+            px = self._rng.randint(lo, hi)
+            if not self._local:                  # the cloud: a plain scroll
+                self.page.mouse.wheel(0, px)
+                self.usage["scrolls"] += 1
+                continue
+            self._pace("action")
+            self._hover(st.get("hover"))
+            self._wheel(px)
+            self._after_action()
+
+    def _limits(self, step: dict) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for k, v in (step.get("limits") or {}).items():
+            if isinstance(v, bool):
+                raise PlanError(f"limit {k}: not an integer")
+            if isinstance(v, int):
+                out[k] = v
+                continue
+            try:
+                out[k] = int(str(self._r(v)).strip())
+            except (ValueError, TypeError):
+                raise PlanError(f"limit {k}: {v!r} did not render to an integer") from None
+        return out
+
+    def _collect(self, st: dict, sid: str) -> None:
+        if not self._local:
+            raise PlanError("this plan has a collect step: it runs on local runners only")
+        from scraper0.core import collectors
+        into = st.get("into") or sid
+        if self.site is None:
+            raise PlanError("a collect step needs the site's base_url")
+
+        def count(kind: str) -> None:
+            if kind not in ("expands", "menus"):
+                raise PlanError(f"count is \"expands\" or \"menus\", not {kind!r}")
+            self.usage[kind] += 1
+
+        def publish(result: dict) -> None:
+            self.ctx["vars"][into] = copy.deepcopy(result)
+
+        def wait_ms(ms: int) -> None:
+            self._wait_ms(ms)
+
+        def checkpoint() -> None:
+            self._after_action()
+
+        def note(message: str, data: dict | None = None) -> None:
+            self.progress(str(message), dict(data or {}, step=sid))
+
+        env = CollectEnv(
+            page=self.page, base_url=self.site["base_url"], page_url=self._last_goto or self.page.url,
+            today=date.fromisoformat(self.ctx["today"]), limits=self._limits(st),
+            selectors=copy.deepcopy(st.get("selectors") or {}),
+            pace=self._pace, jitter_ms=self._aux.jitter_ms, randint=self._rng.randint, wheel=self._wheel,
+            wait_ms=wait_ms, checkpoint=checkpoint, latch=self._poll, count=count, time_left=self._time_left,
+            note=note, publish=publish)
+        result = collectors.run(st, env)
+        if not isinstance(result, dict):
+            raise PlanError(f"the collector {st.get('collector')} returned no result")
+        self.ctx["vars"][into] = result
 
     @staticmethod
     def _into_view(loc) -> None:
@@ -1537,11 +2084,16 @@ class ActionRunner:
                     v = lookup_path(json.loads(text), f["json"]) if f["json"] else json.loads(text)
                 except ValueError:
                     v = None
+            elif "page" in f:
+                v = self.page.title() if f["page"] == "title" else self.page.url
             else:
                 text = text if text is not None else self._text(root)
                 v = text.strip()
             if f.get("url"):
                 v = self._as_url(v)
+            v = shape_text(v, f)
+            if isinstance(v, str) and (f.get("whitespace") or f.get("max_chars")):
+                v = v.strip()
             if v in (None, "") and f.get("required"):
                 e = _worded(f.get("message") or f"could not read {name} from the page")
                 e._seen = self._around(root)
@@ -1606,6 +2158,9 @@ class ActionRunner:
                     v = v.strip()
                 if f.get("url"):
                     v = self._as_url(v)
+                v = shape_text(v, f)
+                if isinstance(v, str) and (f.get("whitespace") or f.get("max_chars")):
+                    v = v.strip()
                 if v in (None, "") and f.get("required"):
                     rec = None
                     break
@@ -1667,7 +2222,9 @@ def describe(plan: dict) -> list[str]:
     out = []
     for st in plan.get("steps") or []:
         t = st["type"]
-        if t == "browser":
+        if t == "browser" and st.get("do") == "scroll":
+            line = f"{st['id']}: scroll {st['px'][0]}-{st['px'][1]} px × {st.get('times', 1)}"
+        elif t == "browser":
             line = f"{st['id']}: {st['do']}" + (f" {st['url']}" if st.get("url") else "")
             if st.get("target") is not None:
                 line += f" {json.dumps(st['target'])[:70]}"
@@ -1678,6 +2235,11 @@ def describe(plan: dict) -> list[str]:
             line = f"{st['id']}: captcha (read by the AI)"
         elif t == "any_of":
             line = f"{st['id']}: any_of ({len(st['alternatives'])} alternatives)"
+        elif t == "pace":
+            line = f"{st['id']}: pace" + (f" {st.get('min_ms', '')}-{st.get('max_ms', '')} ms"
+                                          if "min_ms" in st or "max_ms" in st else " (the plan's)")
+        elif t == "collect":
+            line = f"{st['id']}: collect {st.get('collector')} into {st.get('into') or st['id']}"
         else:
             line = f"{st['id']}: {t}"
         if st.get("commit"):

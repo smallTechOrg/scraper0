@@ -11,7 +11,8 @@ database is a fresh SQLite file in a temporary directory, never data/scraper0.db
   uv run scraper0 serve                                          on a free port (never 5001 or 3000)
   uv run scraper0 agent pair CODE --server URL --home TMP
   uv run scraper0 agent login SITE --headless --browser chromium --allow-host 127.0.0.1:N --home TMP
-  uv run scraper0 agent run --headless --browser chromium --long-poll --allow-host 127.0.0.1:N --home TMP
+  uv run scraper0 agent run --headless --browser chromium --long-poll --pace-scale 0.01 --allow-host 127.0.0.1:N
+      --home TMP                                               (the Phase 3 plans pace 3-9 s; 0.01 of that here)
 then, over HTTP with the API key, `/v2` reads with `run_as`: read_profile, read_company at once (429), read_company
 after the wait, search_people, and read_profile after the fixture forgot every session (503 runner_needs_login).
 
@@ -202,9 +203,10 @@ class PlanSmoke(Smoke):
         session = (runner().get("sessions") or {}).get(site_id) or {}
         self.check(session.get("state") == "ok", f"the runner's session for {site_id} is {session}, not ok")
 
-        self.at("scraper0 agent run --headless --long-poll (in the background)")
+        self.at("scraper0 agent run --headless --long-poll --pace-scale 0.01 (in the background)")
         agent = self.spawn("agent", self.agent_log, "scraper0", "agent", "run", "--headless", "--browser", "chromium",
-                           "--long-poll", "--allow-host", fixture_host, "--home", str(self.home))
+                           "--long-poll", "--pace-scale", "0.01", "--allow-host", fixture_host,
+                           "--home", str(self.home))
 
         def online():
             if agent.poll() is not None:
@@ -302,6 +304,8 @@ class PlanSmoke(Smoke):
         self.check("Bill Gates" not in server_out, "the server log contains page content")
         for word in ("agent_started", "agent_claimed", "agent_job_done"):
             self.check(word in agent_out, f"the agent did not print {word!r}:\n{tail(agent_out)}")
+        self.check(f"--pace-scale 0.01 applies only to {fixture_host}" in agent_out,
+                   f"the agent did not say which sites --pace-scale applies to:\n{tail(agent_out)}")
         self.check(agent.poll() is None, f"the agent exited ({agent.returncode}) during the journey")
 
     def report_failure(self, e: BaseException) -> None:

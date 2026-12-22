@@ -55,12 +55,19 @@ X-API-Key: s0k_…            Content-Type: application/json
   failed within the 20 s claim window.
 - **Finished** (`status` `succeeded`): `data.result.data` is the action's output, `data.result.usage` is
   `{"page_loads", "scrolls", "expands", "menus"}`.
-- **Failed** (`status` `failed`): `data.error_code` is the code below, `data.error` the message, and
-  `data.result` holds `{"error": {"code", "message", "step", "evidence"}, "partial": {"output"} | null,
-  "usage", "safety": {"kind", "url", "cooldown_until"} | null}`.
-- A synchronous call that finishes within its `timeout_s` answers 200 `{"data": {"output", "usage", "job_id",
-  "run_as", …}}`, and a failure answers with the HTTP status of the table below and the same `job_id`,
-  `safety`, `partial` and `usage` in the error body.
+- **Failed** (`status` `failed` or `cancelled`): `data.error_code` is the **runner's code** (the table
+  [Polled job codes](#polled-job-codes) below; e.g. `page_budget`, `site_captcha`, `plan_failed`), not the `/v2`
+  code (a polled job never says `action_failed` or `runner_rate_limited`). `data.error` is the runner's message,
+  without the "(… paused until HH:MM India time)" text the `/v2` 503 adds. `data.result` holds `{"error": {"code",
+  "message", "step", "evidence"}, "partial"?: {"output"}, "usage"?, "safety"?: {"kind", "url",
+  "cooldown_until"}}`. `partial`, `usage` and `safety` are **omitted** when there is none, and a failure the server
+  itself records (`runner_offline`, `runner_busy`, `runner_lost`) has `data.result` null: read every one of them
+  as "absent or null", with `.get`. A polled job's `safety` has **no `retry_after_s`**: compute the pause as
+  `cooldown_until - now` (`cooldown_until` is null for `session_missing`, which sets no pause).
+- A synchronous call that finishes within its `timeout_s` answers 200 `{"data": {"output", "usage"?, "job_id",
+  "run_as", …}}`, and a failure answers with the HTTP status and code of the [`/v2` table](#errors-and-how-sales0-reacts)
+  below, with `job_id`, `safety` (adding `retry_after_s`), `partial` and `usage` in the error body, each an
+  explicit null when absent, and the pause's end appended to the 503 message.
 - **Cancel:** `POST /v1/jobs/{job_id}/cancel`. The runner stops at its next check (seconds) and the job ends
   `cancelled`.
 - **One call in flight per `run_as`.** A runner runs one job at a time; a second job for the same person waits at
@@ -73,6 +80,17 @@ X-API-Key: s0k_…            Content-Type: application/json
 | `search_posts` | `keywords` (required, ≤ 200 characters: the pass's query, e.g. a quoted or hashtag variant), `date_posted` (`past-24h` \| `past-week` \| `past-month`, default `past-week`), `sort` (`date_posted` \| `relevance`, default `date_posted`; sales0's `latest` is `date_posted`), `max_posts` (1–80, default 20), `max_scrolls` (0–20, default 20), `max_expands` (0–40, default 40), `max_permalinks` (0–15, default 15; 0 opens no menu) |
 | `recent_activity` | exactly one of `profile` (a profile URL or handle) or `company` (a company URL or slug); `max_posts` (1–15, default 15), `max_scrolls` (0–20, default 20), `max_expands` (0–40, default 40). Never opens a menu. |
 | `company_page_text` | `company` (a company URL or slug) |
+
+- **Profile and company values.** sales0 may pass its stored `profile_slug` as is: `in/<handle>` for `profile`,
+  `company/<slug>` for `company`. Also accepted: the bare handle or slug, `/in/<handle>` or `/company/<slug>` with
+  any trailing path, and a LinkedIn URL (with or without scheme, `www.` or a short subdomain like `m.`, any trailing
+  path or query). Decoded Unicode (`josé-garcía`) is fine as typed; percent-escapes are fine too. Refused with 422
+  `invalid_input` (`<field>: invalid value`): `in/…` sent as `company` or `company/…` as `profile`, a bare `x/y`
+  (`acme/about`, `school/acme`), a handle under 3 or a company slug under 2 characters, dots only or `..`, other
+  hosts (`linkedin.com.evil.org` included), spaces, backslashes, zero-width characters and encoded `.`, `/`, `\`.
+  Exact rules: [local-runner.md](local-runner.md) P3.1 "Profile and company inputs". For a Unicode value the
+  echoed URL fields (`search_url`/`activity_url`, `company_url`) carry the Unicode form, not percent-encoded;
+  compare slugs, not those strings.
 
 Example, one discovery pass:
 
@@ -138,12 +156,34 @@ sighting wins) exactly as `_scan_keyword` does, and sums `scrolls`, `expanded`, 
 | 503 `runner_lost` | the machine stopped answering mid-call | the keyword failed (like `BrowserClosed`): no cool-down, retry later |
 | 503 `runner_outdated` | the person's scraper0 checkout is too old for this action | ask them to update the checkout and restart `scraper0 agent run` |
 | 404 `runner_not_found` | `run_as` has no paired runner in this workspace | configuration error |
-| 422 `action_failed`, `reason` `site_http_error` · `job_timeout` · `plan_failed` · `off_site_redirect` · `url_blocked` · `result_too_large` · `cancelled` | this call failed; the account is fine | a keyword `ScrapeError`; sales0's consecutive-error breaker keeps counting (scraper0 also pauses the account for 15 min after 5 `site_http_error`/`job_timeout` failures in a row) |
+| 422 `action_failed`, `reason` `site_http_error` · `job_timeout` · `plan_failed` · `off_site_redirect` · `url_blocked` · `result_too_large` · `invalid_result` · `cancelled` | this call failed; the account is fine | a keyword `ScrapeError`; sales0's consecutive-error breaker keeps counting (scraper0 also pauses the account for 15 min after 5 `site_http_error`/`job_timeout` failures in a row) |
 | 422 `invalid_input` | a bad input | a bug in the adapter |
 | 404 `action_not_available` | the action has no locked version | ask a scraper0 admin to lock it |
 
 A failure caused by a safety stop, a page budget or a cancel carries `partial`: the posts the runner had read
 before it stopped (possibly `truncated`, never expanded later). Keep them; they are as valid as a finished pass's.
+
+### Polled job codes
+
+The table above is what `/v2` answers. A job followed with `GET /v1/jobs/{job_id}` (the `timeout_s: 0` path)
+ends with the runner's own code in `data.error_code` instead; `/v2` maps the same codes onto the table above
+(`page_budget` → 429 `limit: "page_loads"`; the 503 codes unchanged; everything else → 422 `action_failed` with
+`reason` = the code). Read `data.result` with `.get` (every key may be absent, and `data.result` itself may be
+null).
+
+| `status` / `data.error_code` | Meaning | sales0 reaction |
+|---|---|---|
+| `succeeded` | the output | build the result above |
+| `failed` / `page_budget` | the call reached its page budget mid-run | page budget stop: end the run with `stop_reason` `page_budget`, keep `result.partial.output.posts` |
+| `failed` / `site_rate_limited` · `site_captcha` · `site_checkpoint` | a LinkedIn safety page; the runner stopped at once | `AccountSafetyStop(result.safety.kind, result.safety.url)`, keep `partial`; cool-down until `result.safety.cooldown_until` (no `retry_after_s` here: compute it) |
+| `failed` / `runner_needs_login` | signed out mid-run | `AccountSafetyStop("logout")`, as the 503 row above; cool-down until `cooldown_until` (5 min, or until `agent login` succeeds) |
+| `failed` / `runner_session_missing` | no LinkedIn session cookie; nothing opened | `SessionMissing`, as the 503 row above; `cooldown_until` is null (no cool-down) |
+| `failed` / `runner_offline` · `runner_busy` (at the 20 s claim deadline) · `runner_lost` · `runner_outdated` | as the 503 rows above | as the 503 rows above (`data.result` is null for the first three) |
+| `failed` / `site_http_error` · `job_timeout` · `plan_failed` · `off_site_redirect` · `url_blocked` · `result_too_large` · `invalid_result` · any other code | this call failed; the account is fine | a keyword `ScrapeError` (keep `partial` when present, e.g. after `site_http_error`); the breaker keeps counting |
+| `cancelled` (`error_code` `cancelled`, or none when cancelled before the runner started) | sales0 cancelled it | cancelled: keep `partial` when present, no error count |
+
+`data.error` keeps the runner's words: it never has the "(… paused until HH:MM India time)" suffix of a `/v2` 503
+message. Show the pause from `cooldown_until` (or `GET /v1/runners` `pacing`).
 
 ## Page loads and limits: who enforces what
 
@@ -164,7 +204,9 @@ before it stopped (possibly `truncated`, never expanded later). Keep them; they 
 - The contract of each action (`GET /v2/sites/linkedin-com/actions/{action}/contract`) names its locked `version`
   and its input and output schemas. A new locked version that changes an output field is announced in scraper0's
   `NOTES.md`; additive fields may appear at any time, so parse leniently.
-- Error codes and `limit` values listed here are stable; an unknown code is a `ScrapeError`.
+- Error codes (of both tables) and `limit` values listed here are stable; any code not listed in the table that
+  applies (the `/v2` table for a synchronous answer, [Polled job codes](#polled-job-codes) for a polled job) is a
+  `ScrapeError`. `page_budget` is a listed polled-job code, never a `ScrapeError`.
 
 ## Phase 4: the sales0 PR (built in the sales0 repo, not here)
 
@@ -176,5 +218,6 @@ before it stopped (possibly `truncated`, never expanded later). Keep them; they 
   `capture_links` returns the links already captured, short links resolved; `page_loads`; `close`), plus
   `read_company_page` and `scan_profile` equivalents over `company_page_text` and `recent_activity`.
 - The discovery, watch and research jobs choose the backend per account; the laptop worker path is unchanged.
-- Tests against a fake scraper0 (`httpx.MockTransport`) for every row of the reaction table, and one live keyword
+- Tests against a fake scraper0 (`httpx.MockTransport`) for every row of both reaction tables (the `/v2` answers and the polled job codes, with `usage`, `partial` and
+  `safety` both absent and null), and one live keyword
   on a real account through scraper0.

@@ -1,6 +1,10 @@
 """An in-memory runner protocol v1 server (spec/local-runner.md "Runner protocol v1") behind httpx.MockTransport,
 for testing the agent without scraper0's server. It keeps every request it saw (`calls`, and `raw`: every request
-line, header and body exactly as the agent sent it) so a test can assert what went over the wire."""
+line, header and body exactly as the agent sent it) so a test can assert what went over the wire.
+
+Phase 3 (P3.8): a job added with `plan_level` 2 is failed at claim as `runner_outdated` when the claim declares a
+lower `plan_level` (missing = 1), and the claim goes on to the next job; `complete` and `fail` keep `usage`, `fail`
+keeps `partial`, and a `fail` body over 10 MB is refused (413 payload_too_large) before it is read."""
 from __future__ import annotations
 
 import json
@@ -11,6 +15,7 @@ import httpx
 BASE_URL = "https://scraper0.test"
 TOKEN = "s0r_faketoken0123456789abcdefghij"
 CODE = "K7M2Q-9XPTD"
+MAX_FAIL_BODY = 10_000_000
 SETTINGS = {"poll_interval_s": 3, "heartbeat_interval_s": 10, "online_window_s": 45, "protocol": 1}
 TENANT = {"id": "t1", "slug": "smalltech", "name": "smallTech"}
 ACCOUNT = {"email": "asha@smalltech.in", "name": "Asha"}
@@ -81,10 +86,12 @@ class FakeRunnerServer:
         self.code, self.token = None, TOKEN
         return self
 
-    def add_job(self, job: dict | None = None) -> dict:
+    def add_job(self, job: dict | None = None, plan_level: int = 1) -> dict:
+        """Queue a RunnerJob; `plan_level` is the server's `local.plan_level` of it (never sent to the runner)."""
         job = job or render_job()
         self.queue.append(job)
-        self.jobs[job["id"]] = {"status": "queued", "cancel": False, "result": None, "error": None, "progress": []}
+        self.jobs[job["id"]] = {"status": "queued", "cancel": False, "result": None, "error": None, "progress": [],
+                                "plan_level": int(plan_level), "usage": None, "partial": None}
         return job
 
     def http(self) -> httpx.Client:
@@ -109,6 +116,13 @@ class FakeRunnerServer:
         self.raw.append(f"{method} {request.url.raw_path.decode('latin-1')}\n".encode()
                         + b"".join(k + b": " + v + b"\n" for k, v in request.headers.raw) + b"\n"
                         + (request.content or b""))
+        if (method == "POST" and request.url.path.endswith("/fail") and request.url.path.startswith("/v1/runner/jobs/")
+                and len(request.content or b"") > MAX_FAIL_BODY):
+            if request.headers.get("authorization") != f"Bearer {self.token}":
+                return _err(401, "invalid_runner_token", "unknown runner token")
+            self.calls.append({"method": method, "path": path, "auth": request.headers.get("authorization"),
+                               "body": None, "too_large": len(request.content)})
+            return _err(413, "payload_too_large", "the request body is over 10 MB")
         body = json.loads(request.content) if request.content else {}
         self.calls.append({"method": method, "path": path, "auth": request.headers.get("authorization"), "body": body})
         if self.network_down > 0:
@@ -145,7 +159,19 @@ class FakeRunnerServer:
             return httpx.Response(204)
         if (method, path) == ("POST", "/v1/runner/claim"):
             running = any(j["status"] == "running" for j in self.jobs.values())
-            job = self.queue.pop(0) if self.queue and not running else None
+            level = body.get("plan_level", 1)
+            level = level if isinstance(level, int) and not isinstance(level, bool) else 1
+            job = None
+            while self.queue and not running:
+                job = self.queue.pop(0)
+                if self.jobs[job["id"]].get("plan_level", 1) > level:      # P3.8: never handed to an older agent
+                    self.jobs[job["id"]].update(status="failed", error={
+                        "code": "runner_outdated",
+                        "message": f"this runner's scraper0 is too old for {job.get('action')}: update the checkout "
+                                   "on that machine and restart `scraper0 agent run`"})
+                    job = None
+                    continue
+                break
             if job is not None:
                 self.jobs[job["id"]]["status"] = "running"
             # ASCII JSON, as a server may send it: a "\ud800" in a URL reaches the agent as a lone surrogate
@@ -176,10 +202,12 @@ class FakeRunnerServer:
                 return httpx.Response(200, json={"data": {"cancel": job["cancel"]}})
             if parts[4] == "complete":
                 job["status"], job["result"] = "succeeded", body.get("result")
+                job["usage"] = body.get("usage")
                 return httpx.Response(200, json={"data": {"status": "succeeded"}})
             if parts[4] == "fail":
                 error = body.get("error") or {}
                 job["error"] = error
+                job["usage"], job["partial"] = body.get("usage"), body.get("partial")
                 job["status"] = "cancelled" if error.get("code") == "cancelled" and job["cancel"] else "failed"
                 return httpx.Response(200, json={"data": {"status": job["status"]}})
         return _err(404, "not_found", "no such route")

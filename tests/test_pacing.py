@@ -46,18 +46,22 @@ def row(user_id="u_asha", site_id="linkedin-com") -> RunnerPacing | None:
 # ------------------------------------------------------------------ limits and settings
 
 def test_builtin_and_effective_limits(people):
-    assert pacing.builtin("linkedin-com") == Limits(20, 80)
-    assert pacing.builtin("example-com") == pacing.DEFAULT == Limits(0, 1000)
+    # Phase 3 (P3.6, A58): 20 s, 2000 calls and 2000 page loads a day on LinkedIn; elsewhere 0 s, 1000, 10,000
+    assert pacing.builtin("linkedin-com") == Limits(20, 2000, 2000)
+    assert pacing.builtin("example-com") == pacing.DEFAULT == Limits(0, 1000, 10_000)
+    assert Limits(20, 80).daily_page_loads == 10_000                   # the third field defaults
     assert pacing.MAX_INTERVAL_S == 3600
     with session_scope() as s:
         li, ex = s.get(Site, "linkedin-com"), s.get(Site, "example-com")
-        assert pacing.effective(li) == Limits(20, 80)                  # NULL columns: the built-in values
-        li.pace_min_interval_s, li.pace_daily_cap = 60, 10
-        assert pacing.effective(li) == Limits(60, 10)                  # stricter values hold
-        li.pace_min_interval_s, li.pace_daily_cap = 5, 500             # a looser stored value never wins
-        assert pacing.effective(li) == Limits(20, 80)
+        assert pacing.effective(li) == Limits(20, 2000, 2000)          # NULL columns: the built-in values
+        li.pace_min_interval_s, li.pace_daily_cap, li.pace_daily_page_loads = 60, 10, 12
+        assert pacing.effective(li) == Limits(60, 10, 12)              # stricter values hold
+        li.pace_min_interval_s, li.pace_daily_cap, li.pace_daily_page_loads = 5, 5000, 9000   # never looser
+        assert pacing.effective(li) == Limits(20, 2000, 2000)
+        li.pace_daily_page_loads = 0                                   # below range: at least 1
+        assert pacing.effective(li).daily_page_loads == 1
         ex.pace_min_interval_s = 3
-        assert pacing.effective(ex) == Limits(3, 1000)
+        assert pacing.effective(ex) == Limits(3, 1000, 10_000)
 
 
 def test_check_setting_accepts_only_stricter_values():
@@ -65,8 +69,13 @@ def test_check_setting_accepts_only_stricter_values():
         "pace_min_interval_s": 30, "pace_daily_cap": 40}
     assert pacing.check_setting("linkedin-com", {"min_interval_s": 20}) == {"pace_min_interval_s": 20}
     assert pacing.check_setting("linkedin-com", {"daily_cap": 1}) == {"pace_daily_cap": 1}
-    assert pacing.check_setting("linkedin-com", {"min_interval_s": 3600, "daily_cap": 80}) == {
-        "pace_min_interval_s": 3600, "pace_daily_cap": 80}
+    assert pacing.check_setting("linkedin-com", {"min_interval_s": 3600, "daily_cap": 2000}) == {
+        "pace_min_interval_s": 3600, "pace_daily_cap": 2000}
+    assert pacing.check_setting("linkedin-com", {"daily_cap": 80}) == {"pace_daily_cap": 80}   # Phase 2's value
+    assert pacing.check_setting("linkedin-com", {"daily_page_loads": 2000}) == {"pace_daily_page_loads": 2000}
+    assert pacing.check_setting("linkedin-com", {"daily_page_loads": 1}) == {"pace_daily_page_loads": 1}
+    assert pacing.check_setting("linkedin-com", {"daily_page_loads": None}) == {"pace_daily_page_loads": None}
+    assert pacing.check_setting("example-com", {"daily_page_loads": 10_000}) == {"pace_daily_page_loads": 10_000}
     # null returns a field to the built-in value
     assert pacing.check_setting("linkedin-com", {"min_interval_s": None, "daily_cap": None}) == {
         "pace_min_interval_s": None, "pace_daily_cap": None}
@@ -75,9 +84,14 @@ def test_check_setting_accepts_only_stricter_values():
     assert pacing.check_setting("example-com", {}) == {}
 
     bad = [("linkedin-com", {"min_interval_s": 19}, "20"),          # looser than the built-in interval
-           ("linkedin-com", {"daily_cap": 81}, "80"),               # looser than the built-in cap
+           ("linkedin-com", {"daily_cap": 2001}, "2000"),           # looser than the built-in cap
            ("linkedin-com", {"min_interval_s": 3601}, "3600"),      # out of range
-           ("linkedin-com", {"daily_cap": 0}, "1 to 80"),
+           ("linkedin-com", {"daily_cap": 0}, "1 to 2000"),
+           ("linkedin-com", {"daily_page_loads": 2001}, "1 to 2000"),   # looser than the built-in page loads
+           ("linkedin-com", {"daily_page_loads": 0}, "page loads a day"),
+           ("example-com", {"daily_page_loads": 10_001}, "10000"),
+           ("example-com", {"daily_page_loads": True}, "integer"),
+           ("example-com", {"daily_page_loads": 3.0}, "integer"),
            ("example-com", {"min_interval_s": -1}, "0 to 3600"),
            ("example-com", {"daily_cap": 1001}, "1000"),
            ("example-com", {"min_interval_s": True}, "integer"),    # booleans are not integers here
@@ -85,6 +99,7 @@ def test_check_setting_accepts_only_stricter_values():
            ("example-com", {"min_interval_s": 5.0}, "integer"),
            ("example-com", {"daily_cap": "10"}, "integer"),
            ("example-com", {"max": 3}, "unknown keys: max"),
+           ("example-com", {"page_loads": 3}, "daily_page_loads"),     # the allowed keys are named
            ("example-com", [], "object"),
            ("example-com", None, "object")]
     for site_id, value, words in bad:

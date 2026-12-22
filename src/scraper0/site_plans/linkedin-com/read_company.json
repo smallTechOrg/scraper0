@@ -4,13 +4,80 @@
   "mode": "lookup",
   "name": "LinkedIn: read a company page",
   "timeout_ms": 30000,
+  "pace": {
+    "min_ms": 3000,
+    "max_ms": 9000
+  },
+  "safety": {
+    "session_cookie": "li_at",
+    "same_site": "domain",
+    "rate_limit_statuses": [
+      429,
+      999
+    ],
+    "throttle_403_paths": [
+      "/voyager/api/"
+    ],
+    "url_rules": [
+      {
+        "kind": "captcha",
+        "segment_contains": "captcha"
+      },
+      {
+        "kind": "logout",
+        "first_segment": [
+          "login",
+          "login-submit",
+          "uas",
+          "authwall",
+          "signup",
+          "signin",
+          "reg"
+        ]
+      },
+      {
+        "kind": "logout",
+        "path_prefix": [
+          "/checkpoint/lg/",
+          "/checkpoint/rm/sign-in-another-account",
+          "/m/login"
+        ]
+      },
+      {
+        "kind": "checkpoint",
+        "first_segment": [
+          "checkpoint"
+        ]
+      }
+    ],
+    "markers": {
+      "captcha": [
+        "iframe[src*='captcha' i]",
+        "iframe[src*='recaptcha']",
+        "iframe[src*='arkoselabs']",
+        "iframe[src*='funcaptcha']",
+        "iframe[title*='captcha' i]",
+        "#captcha-internal",
+        "form[action*='captcha']"
+      ],
+      "logout": [
+        "input#username",
+        "input[name='session_key']",
+        "form[action*='login']",
+        ".authwall",
+        "[data-test-id*='authwall']",
+        "#authwall"
+      ]
+    },
+    "http_error": "continue"
+  },
   "inputs": {
     "company": {
       "type": "string",
       "required": true,
       "max_length": 300,
       "normalize": {
-        "pattern": "(?i)^(?:https?://(?:[a-z]{2,3}\\.)?(?:www\\.)?linkedin\\.com/company/)?(?P<value>(?:[A-Za-z0-9\\-_]|%(?!2e|2f|5c)[0-9a-f]{2}){2,100})(?:[/?#].*)?$"
+        "pattern": "(?i)^(?:(?:(?:https?://)?(?:[a-z]{1,3}\\.)?(?:www\\.)?linkedin\\.com/|/)?company/|(?!company/)(?=(?:[\\w\\-.~\\u0300-\\u036f]|%(?!2e|2f|5c)[0-9a-f]{2}){2,100}/?(?:[?#].*)?$))(?!\\.+(?:[/?#]|$))(?P<value>(?:[\\w\\-.~\\u0300-\\u036f]|%(?!2e|2f|5c)[0-9a-f]{2}){2,100})(?:[/?#].*)?$"
       },
       "example": "microsoft",
       "description": "a LinkedIn company URL (https://www.linkedin.com/company/<slug>/) or the slug alone"
@@ -60,21 +127,6 @@
         "timeout_ms": 15000,
         "unless": {
           "any": [
-            {
-              "url_contains": "/authwall"
-            },
-            {
-              "url_contains": "/login"
-            },
-            {
-              "url_contains": "/uas/login"
-            },
-            {
-              "url_contains": "/checkpoint/"
-            },
-            {
-              "url_contains": "/signup"
-            },
             {
               "visible": [
                 {

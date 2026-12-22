@@ -18,6 +18,21 @@ _RENDER_CALL_TEXT = ("method", "content_type")
 
 MAX_MESSAGE = 500
 MAX_CODE = 64
+PLAN_LEVEL = 2            # the plan language this agent runs (P3.8, A65): pace, safety, collect, page budget
+USAGE_KEYS = ("page_loads", "scrolls", "expands", "menus")
+
+
+def _usage(value) -> dict | None:
+    """The `usage` of a report: the four counters as non-negative ints (anything else: the key is left out)."""
+    if not isinstance(value, dict):
+        return None
+    return {k: v for k, v in value.items()
+            if k in USAGE_KEYS and isinstance(v, int) and not isinstance(v, bool) and v >= 0}
+
+
+def _output(v):
+    """An output through GENERIC.output (P3.9): as GENERIC.value, with `outer_html` and `*_html` strings as HTML."""
+    return GENERIC.output(v)
 
 
 class AgentError(Exception):
@@ -97,7 +112,9 @@ def scrub_result(result):
             out[k] = _strings(v) if isinstance(v, dict) else GENERIC.value(v)   # numbers and the plan's step ids
         elif k == "dropped_responses" and isinstance(v, int):
             out[k] = v
-        else:                                                          # "output" and anything else
+        elif k == "output":
+            out[k] = _output(v)
+        else:                                                          # anything else
             out[k] = GENERIC.value(v)
     return out
 
@@ -157,7 +174,8 @@ class AgentClient:
     def claim(self, wait_s: float = 0) -> dict | None:
         wait_s = max(0.0, min(float(wait_s), 25.0))
         data = self._call("POST", "/v1/runner/claim", {"wait_s": wait_s, "agent_version": __version__,
-                                                       "protocol": PROTOCOL}, timeout=wait_s + 30.0)
+                                                       "protocol": PROTOCOL, "plan_level": PLAN_LEVEL},
+                          timeout=wait_s + 30.0)
         job = data.get("job")
         return job if isinstance(job, dict) else None
 
@@ -169,17 +187,27 @@ class AgentClient:
             body["data"] = GENERIC.value(data)
         return bool(self._call("POST", f"/v1/runner/jobs/{job_id}/progress", body, job=True).get("cancel"))
 
-    def complete(self, job_id: str, result: dict, duration_ms: int) -> None:
-        self._call("POST", f"/v1/runner/jobs/{job_id}/complete",
-                   {"result": scrub_result(result), "duration_ms": int(duration_ms)},
-                   job=True, timeout=120.0)
+    def complete(self, job_id: str, result: dict, duration_ms: int, usage: dict | None = None) -> None:
+        body: dict = {"result": scrub_result(result), "duration_ms": int(duration_ms)}
+        usage = _usage(usage)
+        if usage is not None:
+            body["usage"] = usage
+        self._call("POST", f"/v1/runner/jobs/{job_id}/complete", body, job=True, timeout=120.0)
 
     def fail(self, job_id: str, code: str, message: str, step: str | None = None, evidence: dict | None = None,
-             duration_ms: int = 0) -> None:
+             duration_ms: int = 0, usage: dict | None = None, partial: dict | None = None) -> None:
+        """`partial` is {"output": {…}} (the output a stopped run had gathered, P3.8), sent through GENERIC.output."""
         error = {"code": str(code)[:MAX_CODE], "message": (GENERIC.text(str(message or "")) or "")[:MAX_MESSAGE],
                  "step": GENERIC.text(str(step))[:200] if step is not None else None,
                  "evidence": GENERIC.value(evidence) if evidence is not None else None}
-        self._call("POST", f"/v1/runner/jobs/{job_id}/fail", {"error": error, "duration_ms": int(duration_ms)}, job=True)
+        body: dict = {"error": error, "duration_ms": int(duration_ms)}
+        usage = _usage(usage)
+        if usage is not None:
+            body["usage"] = usage
+        if isinstance(partial, dict) and isinstance(partial.get("output"), dict):
+            body["partial"] = {"output": _output(partial["output"])}
+        self._call("POST", f"/v1/runner/jobs/{job_id}/fail", body, job=True,
+                   timeout=120.0 if "partial" in body else None)
 
     def unpair(self) -> None:
         self._call("DELETE", "/v1/runner/me")

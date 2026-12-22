@@ -66,3 +66,59 @@ def test_downgrade_0006_and_upgrade_again_keep_sites_actions_and_versions(tmp_pa
         con.close()
     alembic(db, "upgrade", "head")
     assert counts(db) == seeded
+
+
+def columns(db: Path, table: str) -> list[str]:
+    con = sqlite3.connect(db)
+    try:
+        return [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
+    finally:
+        con.close()
+
+
+def test_0007_downgrade_to_0006_and_upgrade_again_keep_rows(tmp_path):
+    """0007_page_budget (P3.10): five columns added, dropped by downgrade 0006 and added again, with the rows of
+    sites, its children and runner_pacing kept through both batch rebuilds."""
+    db = tmp_path / "scratch.db"
+    alembic(db, "upgrade", "head")
+    assert {"pace_daily_page_loads"} <= set(columns(db, "sites"))
+    assert {"day_page_loads", "cooldown_until", "cooldown_kind", "error_streak"} <= set(columns(db, "runner_pacing"))
+    con = sqlite3.connect(db)
+    insert(con, "sites", {"site_id": "keep-example-com", "base_url": "https://keep.example.com", "name": "keep",
+                          "pace_daily_page_loads": 12})
+    insert(con, "site_actions", {"id": 9001, "site_id": "keep-example-com", "name": "events", "kind": "read"})
+    insert(con, "action_versions", {"id": 9001, "action_id": 9001, "version": 1})
+    insert(con, "users", {"id": "u_keep", "email": "keep@example.org", "name": "Keep"})
+    insert(con, "runner_pacing", {"user_id": "u_keep", "site_id": "keep-example-com", "day": "2026-12-23",
+                                  "day_count": 3, "day_page_loads": 7, "cooldown_kind": "captcha",
+                                  "cooldown_until": "2026-12-23 06:00:00", "error_streak": 2})
+    con.commit()
+    con.close()
+    seeded = counts(db)
+
+    alembic(db, "downgrade", "0006")
+    assert counts(db) == seeded
+    assert "pace_daily_page_loads" not in columns(db, "sites")
+    assert not {"day_page_loads", "cooldown_until", "cooldown_kind", "error_streak"} & set(columns(db, "runner_pacing"))
+    con = sqlite3.connect(db)
+    try:
+        assert con.execute("SELECT day, day_count FROM runner_pacing WHERE user_id = 'u_keep'").fetchone() == (
+            "2026-12-23", 3)
+        assert con.execute("SELECT name FROM site_actions WHERE id = 9001").fetchone() == ("events",)
+        assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        con.close()
+
+    alembic(db, "upgrade", "head")
+    assert counts(db) == seeded
+    con = sqlite3.connect(db)
+    try:
+        # the row is kept; the new columns start at their defaults (NULL, 0)
+        assert con.execute("SELECT day_count, day_page_loads, cooldown_until, cooldown_kind, error_streak "
+                           "FROM runner_pacing WHERE user_id = 'u_keep'").fetchone() == (3, 0, None, None, 0)
+        assert con.execute("SELECT pace_daily_page_loads FROM sites WHERE site_id = 'keep-example-com'"
+                           ).fetchone() == (None,)
+        assert con.execute("SELECT version FROM action_versions WHERE action_id = 9001").fetchone() == (1,)
+        assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        con.close()

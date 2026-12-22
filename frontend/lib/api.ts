@@ -391,6 +391,8 @@ export interface SitePacingValues {
   min_interval_s: number;
   /** Local jobs per person per day (Asia/Kolkata) on this site. */
   daily_cap: number;
+  /** Page loads (top-level navigations) per person per day on this site. Phase 3; absent on older servers. */
+  daily_page_loads?: number;
 }
 
 export interface SitePacing extends SitePacingValues {
@@ -401,7 +403,7 @@ export interface SitePacing extends SitePacingValues {
 /** PATCH /v2/sites/{site_id}: `null` returns a pacing field to its built-in value. */
 export interface SitePatch {
   run_on?: RunOn;
-  pacing?: { min_interval_s?: number | null; daily_cap?: number | null };
+  pacing?: { min_interval_s?: number | null; daily_cap?: number | null; daily_page_loads?: number | null };
 }
 
 export interface Action {
@@ -540,8 +542,26 @@ export type LookupResult =
       job_id?: string;
       run_as?: string;
       calls?: CapturedWire[];
+      /** A local plan's usage counters (Phase 3). */
+      usage?: RunUsage;
     }
   | { job_id: string };
+
+/** What a local plan run used (spec/local-runner.md P3.6): page loads are top-level navigations. */
+export interface RunUsage {
+  page_loads?: number;
+  scrolls?: number;
+  expands?: number;
+  menus?: number;
+}
+
+/** A safety stop of a local run (P3.5): what the runner saw and until when this person's reads are paused. */
+export interface RunSafety {
+  kind: "session_missing" | "logout" | "checkpoint" | "captcha" | "rate_limited" | (string & {});
+  url?: string | null;
+  cooldown_until?: ISODate | null;
+  retry_after_s?: number | null;
+}
 
 // ---------------------------------------------------------------------------
 // Local runners (spec/local-runner.md)
@@ -574,6 +594,14 @@ export interface Runner {
   last_seen_at: ISODate | null;
   /** Per-site sign-in state of the runner's Chrome profile, keyed by site id ({} until a site is checked). */
   sessions: Record<string, RunnerSession>;
+  /** Per-site page loads today and any active cool-down of this runner's person (Phase 3; A73). */
+  pacing?: Record<string, RunnerPacing>;
+}
+
+export interface RunnerPacing {
+  page_loads_today: number;
+  page_loads_cap: number;
+  cooldown: { kind: string; until: ISODate } | null;
 }
 
 export interface RunnerSession {
@@ -630,17 +658,32 @@ export class ApiError extends Error {
   readonly code: string;
   /**
    * Other scalar fields of the error body as strings, e.g. `reason` (a runner error code), `job_id`,
-   * `retry_after_s` and `limit` (runner_rate_limited).
+   * `retry_after_s`, `limit` and `cooldown_kind` (runner_rate_limited).
    */
   readonly details: Record<string, string>;
+  /** Object fields of a local-run error body (Phase 3): the safety stop, the partial output and usage. */
+  readonly extra: ApiErrorExtra;
 
-  constructor(status: number, code: string, message: string, details: Record<string, string> = {}) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details: Record<string, string> = {},
+    extra: ApiErrorExtra = {},
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.details = details;
+    this.extra = extra;
   }
+}
+
+export interface ApiErrorExtra {
+  safety?: RunSafety;
+  partial?: { output?: unknown } | null;
+  usage?: RunUsage;
 }
 
 export function errorMessage(err: unknown): string {
@@ -682,14 +725,58 @@ const V2_MESSAGES: Record<string, (serverMessage: string, details: Record<string
   runner_needs_login: (m) =>
     m ||
     "The site is signed out in the runner's Chrome profile. Sign in in the runner's window, or stop the runner and run uv run scraper0 agent login <site_id>.",
-  runner_rate_limited: (_m, d) => {
+  runner_rate_limited: (m, d) => {
     const n = d.retry_after_s;
-    const wait = n ? `try again in ${n} s` : "try again later";
+    const wait = n ? `try again in ${waitText(Number(n))}` : "try again later";
+    if (d.limit === "cooldown") {
+      const why = d.cooldown_kind ? ` after a ${COOLDOWN_KINDS[d.cooldown_kind] ?? d.cooldown_kind}` : "";
+      return `This person's reads of this site are paused${why}, so the account is not flagged: ${wait}.`;
+    }
+    // The server's message names the numbers ("… allows 2000 page loads per person a day: 1999 are used …").
+    if (d.limit === "page_loads") return `${m || "Today's page loads on this site are used up."} Try again tomorrow (India time).`;
     return d.limit === "daily"
       ? `This runner has reached today's limit of reads on this site: ${wait}.`
       : `This runner is paced on this site so the account is not overused: ${wait}.`;
   },
+  // Safety stops (P3.5): the server's message says what the runner saw and until when reads are paused.
+  site_rate_limited: (m) =>
+    m || "LinkedIn answered with a rate limit, so the runner stopped at once. This person's reads are paused for a while.",
+  site_captcha: (m) =>
+    m || "The site showed a captcha: open the runner's window and solve it. This person's reads are paused for a while.",
+  site_checkpoint: (m, d) =>
+    m ||
+    `LinkedIn showed a security check: open the runner's window and resolve it; reads are paused${
+      d.cooldown_until ? ` until ${clockTime(d.cooldown_until)}` : " for a while"
+    }.`,
+  runner_session_missing: (m) =>
+    m ||
+    "The runner's Chrome profile has no sign-in for this site, so nothing was opened. Stop the runner and run uv run scraper0 agent login <site_id>.",
+  runner_outdated: (m) =>
+    m || "This runner's scraper0 is too old for this action: update the checkout on that machine and restart uv run scraper0 agent run.",
 };
+
+/** The cool-down kinds of P3.6, in words. */
+export const COOLDOWN_KINDS: Record<string, string> = {
+  rate_limited: "rate limit",
+  captcha: "captcha",
+  checkpoint: "security check",
+  logout: "sign-out",
+  error_streak: "run of errors",
+};
+
+/** "14:05" in the viewer's time zone (the server's messages use India time). */
+export function clockTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function waitText(s: number): string {
+  if (!Number.isFinite(s) || s <= 0) return "a moment";
+  if (s < 120) return `${Math.ceil(s)} s`;
+  if (s < 7200) return `${Math.ceil(s / 60)} min`;
+  return `${Math.round(s / 3600)} h`;
+}
 
 /** True when a v2 error with this code already carries friendly wording (so callers don't repeat the reason). */
 export function hasFriendlyV2Message(code: string): boolean {
@@ -718,6 +805,13 @@ export const RUNNER_REASONS: Record<string, string> = {
   runner_busy: "The runner is busy with another job.",
   runner_lost: "The runner stopped responding while it ran the job.",
   runner_needs_login: "The site is signed out in the runner's Chrome profile.",
+  runner_session_missing: "The runner's Chrome profile has no sign-in for this site, so nothing was opened.",
+  runner_outdated: "The runner's scraper0 is too old for this action. Update it and restart the runner.",
+  site_rate_limited: "The site answered with a rate limit, so the runner stopped at once and reads are paused.",
+  site_captcha: "The site showed a captcha, so the runner stopped at once and reads are paused.",
+  site_checkpoint: "The site showed a security check, so the runner stopped at once and reads are paused.",
+  site_http_error: "The site answered with an HTTP error, so the runner stopped.",
+  page_budget: "The run reached its page-load budget and stopped.",
   url_blocked: "The runner refused the address: it is not a public one (its network guard).",
   off_site_redirect: "The page redirected to another site, so nothing was returned.",
   render_failed: "The page could not be loaded in the runner's Chrome.",
@@ -740,7 +834,9 @@ function friendlyV2(err: unknown): never {
   if (err instanceof ApiError) {
     const fn = V2_MESSAGES[err.code];
     const generic = STATUS_TEXT[err.status] === err.message;
-    if (fn) throw new ApiError(err.status, err.code, fn(generic ? "" : err.message, err.details), err.details);
+    if (fn) {
+      throw new ApiError(err.status, err.code, fn(generic ? "" : err.message, err.details), err.details, err.extra);
+    }
   }
   throw err;
 }
@@ -749,6 +845,7 @@ async function toApiError(res: Response): Promise<ApiError> {
   let code = `http_${res.status}`;
   let message = STATUS_TEXT[res.status] ?? `Request failed (${res.status}).`;
   const details: Record<string, string> = {};
+  const extra: ApiErrorExtra = {};
   try {
     const body: unknown = await res.json();
     const e = (body as { error?: { code?: unknown; message?: unknown } } | null)?.error;
@@ -759,17 +856,26 @@ async function toApiError(res: Response): Promise<ApiError> {
         if (k === "code" || k === "message") continue;
         if (typeof v === "string") details[k] = v;
         else if (typeof v === "number" && Number.isFinite(v)) details[k] = String(v);
+        else if (k === "safety" && v && typeof v === "object") extra.safety = v as RunSafety;
+        else if (k === "partial" && (v === null || typeof v === "object")) extra.partial = v as ApiErrorExtra["partial"];
+        else if (k === "usage" && v && typeof v === "object") extra.usage = v as RunUsage;
+      }
+      // The safety block's cool-down and wait, flattened so messages and hints can use them.
+      const sf = extra.safety;
+      if (sf && typeof sf.cooldown_until === "string" && !details.cooldown_until) details.cooldown_until = sf.cooldown_until;
+      if (sf && typeof sf.retry_after_s === "number" && !details.retry_after_s) {
+        details.retry_after_s = String(Math.ceil(sf.retry_after_s));
       }
     }
   } catch {
     // non-JSON body (e.g. proxy error page) — keep defaults
   }
   if (res.status === 502 && code === "http_502") message = "The API is unreachable right now.";
-  if (res.status === 429 && !details.retry_after_s) {
+  if ((res.status === 429 || res.status === 503) && !details.retry_after_s) {
     const after = Number(res.headers.get("Retry-After"));
     if (Number.isFinite(after) && after > 0) details.retry_after_s = String(Math.ceil(after));
   }
-  return new ApiError(res.status, code, message, details);
+  return new ApiError(res.status, code, message, details, extra);
 }
 
 // ---------------------------------------------------------------------------

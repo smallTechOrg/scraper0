@@ -49,10 +49,28 @@ _ANY_URL = re.compile(r".*", re.S)
 
 
 class RenderError(Exception):
-    """A render that failed, with the runner error code the job is failed with (spec/local-runner.md)."""
-    def __init__(self, code: str, message: str = "", evidence: dict | None = None, step: str | None = None):
+    """A render that failed, with the runner error code the job is failed with (spec/local-runner.md).
+    `partial`: the plan's output so far when a run was stopped early (P3.4, A66); `usage`: the run's counters."""
+    def __init__(self, code: str, message: str = "", evidence: dict | None = None, step: str | None = None,
+                 partial: dict | None = None, usage: dict | None = None):
         super().__init__(message or code)
         self.code, self.message, self.evidence, self.step = code, message or code, evidence, step
+        self.partial, self.usage = partial, usage
+
+
+MIN_PACE_SCALE, MAX_PACE_SCALE = 0.01, 1.0
+NO_PARTIAL_CODES = ("url_blocked", "off_site_redirect")   # a stop on a page that is not the site's: nothing of it
+
+
+def clamp_pace_scale(value) -> float:
+    """--pace-scale into [0.01, 1.0]; anything that is not a finite number is 1.0 (full pace)."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if v != v or v in (float("inf"), float("-inf")):
+        return 1.0
+    return max(MIN_PACE_SCALE, min(MAX_PACE_SCALE, v))
 
 
 def parse_allow_host(value: str) -> str:
@@ -61,6 +79,28 @@ def parse_allow_host(value: str) -> str:
     if not sep or not host or not port.isdigit() or not 0 < int(port) < 65536 or "/" in host or "@" in host:
         raise ValueError(f"--allow-host takes HOST:PORT (for example 127.0.0.1:8765), not {value!r}")
     return f"{host}:{int(port)}"
+
+
+def is_local_host(host_port: str) -> bool:
+    """Whether an --allow-host `HOST:PORT` names this machine or its private network by its literal form:
+    `localhost` (or a name under `.localhost`), or a loopback, private or link-local IP literal. Only such a host may
+    run at a --pace-scale below 1 (A63): a public name (www.linkedin.com:443) or a public IP never does, whatever the
+    flags say. No name is resolved."""
+    import ipaddress
+    host = (host_port or "").strip().lower().rpartition(":")[0]
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
 def guard_allows(url: str, allow_hosts=(), allow=None) -> bool:
@@ -196,6 +236,22 @@ def _running_step(state: dict) -> str | None:
         except Exception:  # noqa: BLE001 — read from another thread while the run goes on
             pass
     return state.get("step")
+
+
+def _usage_copy(runner) -> dict | None:
+    """The runner's `usage` counters (P3.4), copied; None when it has none."""
+    try:
+        usage = getattr(runner, "usage", None)
+        return dict(usage) if isinstance(usage, dict) else None
+    except Exception:  # noqa: BLE001 — read from another thread while the run goes on
+        return None
+
+
+def _partial_of(e: BaseException, code: str) -> dict | None:
+    """LocalStop.partial (P3.4): the output a run built from what it had gathered when it stopped. Never for a stop
+    on an address that is not the site's (url_blocked, off_site_redirect)."""
+    partial = getattr(e, "partial", None)
+    return partial if isinstance(partial, dict) and code not in NO_PARTIAL_CODES else None
 
 
 def _host_port(url: str) -> str:
@@ -366,6 +422,33 @@ class _Worker:
         self.blocked_nav: list[str] = []
 
 
+def _stoppable(runner_cls, should_stop: Callable[[], object]):
+    """`runner_cls` whose `cancelled` is also true as soon as `should_stop()` is (P3.7). The engine reads
+    `cancelled` at every wait slice, checkpoint and step, so a stop the heartbeat thread learns of reaches the run
+    without the run having to emit a note. `should_stop` is called on the browser thread; one that raises is
+    read as false."""
+    class Stoppable(runner_cls):
+        _cancel_flag = False
+
+        @property
+        def cancelled(self) -> bool:
+            if self._cancel_flag:
+                return True
+            try:
+                if should_stop():
+                    self._cancel_flag = True
+            except Exception:  # noqa: BLE001 — a broken stop source never fails a run
+                pass
+            return self._cancel_flag
+
+        @cancelled.setter
+        def cancelled(self, value) -> None:
+            self._cancel_flag = bool(value)
+
+    Stoppable.__name__ = Stoppable.__qualname__ = f"Stoppable{runner_cls.__name__}"
+    return Stoppable
+
+
 class _GuardedContext:
     """What render_in_context gets as its context: every tab it opens has the guards in place before it navigates
     anywhere."""
@@ -395,13 +478,15 @@ class _GuardedContext:
 
 class LocalBrowser:
     def __init__(self, profile_dir, browser: str = "auto", headless: bool = False, allow_hosts: tuple[str, ...] = (),
-                 allow=None):
+                 allow=None, pace_scale: float = 1.0):
         if browser not in ("auto", "chrome", "chromium"):
             raise ValueError("browser must be auto, chrome or chromium")
         self.profile_dir = Path(profile_dir)
         self.browser, self.headless = browser, headless
         self.allow_hosts = frozenset(parse_allow_host(h) for h in allow_hosts)
         self._allow = allow or is_public_url
+        self.pace_scale = clamp_pace_scale(pace_scale)    # only for --allow-host sites (A63): see pace_scale_for
+        self.scaled_hosts = frozenset(h for h in self.allow_hosts if is_local_host(h))   # never a public host
         self.channel: str | None = None           # what is running: "chrome" | "chromium"
         self.restarts = 0                         # how many times a wedged browser was killed
         self._lock = threading.Lock()
@@ -429,23 +514,58 @@ class LocalBrowser:
         return self._call(lambda w: self._render(w, url, block_resources), timeout_s, "job_timeout",
                           f"the render did not finish within {timeout_s:g}s", {"url": url})
 
+    def pace_scale_for(self, base_url: str) -> float:
+        """The pace scale of a job on `base_url`: `pace_scale` when the site's exact HOST:PORT is one of
+        `allow_hosts` (the agent's own --allow-host: tests and demos) AND that host is localhost or a loopback or
+        private IP literal (`is_local_host`), else 1.0, so a real site such as LinkedIn is always paced in full
+        (A63), even when it is given as an --allow-host."""
+        if self.pace_scale >= 1.0 or not self.scaled_hosts:
+            return 1.0
+        try:
+            p = urlsplit(base_url or "")
+            if not p.hostname:
+                return 1.0
+            port = p.port or _DEFAULT_PORTS.get(p.scheme.lower(), 0)
+        except ValueError:
+            return 1.0
+        hostname = p.hostname.lower()
+        if ":" in hostname:                        # an IPv6 literal: --allow-host writes it as [addr]:port
+            hostname = f"[{hostname}]"
+        return self.pace_scale if f"{hostname}:{port}" in self.scaled_hosts else 1.0
+
     def run_plan(self, plan: dict, input: dict, base_url: str, timeout_s: float = 90,
-                 progress: Callable[[str, dict], object] | None = None):
+                 progress: Callable[[str, dict], object] | None = None, budget: int | None = None,
+                 should_stop: Callable[[], object] | None = None):
         """Run a checked lookup plan in ONE new tab of the profile's window, with the Phase 1 guards, zero AI and
         login="report" → `agent.plans.PlanRun`. Raises RenderError with the runner code: the plan's own LocalStop
         (runner_needs_login, url_blocked, off_site_redirect) with its step; job_timeout when the plan ran out of time
         (or, past timeout_s + 15 s, when it wedged the browser, which is then killed as for renders); plan_failed
         with the failed step for any other plan error. `progress(message, data)` is called on the browser thread for
-        each step note; when it returns true the run stops at its next step (cancelled)."""
+        each step note; when it returns true the run stops at its next step (cancelled).
+
+        `should_stop()` (P3.7) is the stop source that needs no note: the engine reads it at every check it makes
+        (each wait slice of at most 250 ms, each checkpoint, each step), so a cancel or an expired job that the
+        agent's heartbeat learns of stops the run within a beat even while a collector emits no note; the run then
+        ends as `cancelled`, with its partial output and usage.
+
+        Phase 3 (P3.4, P3.8): `budget` is the job's page budget (`budget_page_loads`: a goto past it stops the run
+        as `page_budget`); the plan's pace runs at `pace_scale_for(base_url)`. The safety stops of the plan's
+        `safety` block (site_rate_limited, site_captcha, site_checkpoint, runner_needs_login,
+        runner_session_missing, site_http_error) come through as their codes. Every RenderError of a run carries
+        `usage` (when the run started) and `partial` (the output gathered before a stop, when there is one); a
+        PlanRun carries `usage`."""
         state: dict = {"runner": None, "step": None, "url": None, "plan": plan}
         try:
-            return self._call(lambda w: self._run_plan(w, plan, input, base_url, float(timeout_s), progress, state),
+            return self._call(lambda w: self._run_plan(w, plan, input, base_url, float(timeout_s), progress, state,
+                                                       budget, should_stop),
                               float(timeout_s) + PLAN_GRACE_S, "job_timeout",
                               f"the plan did not finish within {timeout_s:g}s", {"url": base_url})
         except RenderError as e:
             if e.code == "job_timeout" and e.step is None:
                 e.step = _running_step(state)
                 e.evidence = {"url": state.get("url") or base_url}
+            if e.usage is None and state.get("runner") is not None:     # a wedged run: what it had counted
+                e.usage = _usage_copy(state["runner"])
             raise
 
     def cookie_secrets(self, url: str) -> list[str]:
@@ -786,8 +906,9 @@ class LocalBrowser:
                             "another site; nothing of it was returned", step=sid,
                             evidence={"url": printable(url), "final_url": printable(page_url)})
 
-    def _run_plan(self, w: _Worker, plan: dict, input: dict, base_url: str, timeout_s: float, progress, state: dict):
-        from scraper0.agent.plans import PlanRun
+    def _run_plan(self, w: _Worker, plan: dict, input: dict, base_url: str, timeout_s: float, progress, state: dict,
+                  budget: int | None = None, should_stop: Callable[[], object] | None = None):
+        from scraper0.agent.plans import PlanRun, has_collect
         from scraper0.core.action_plans import ActionRunner, LocalStop, has_session
         from scraper0.core.plans import PlanError
         self._host_ok = {}                # every job resolves names again
@@ -826,9 +947,11 @@ class LocalBrowser:
         before, routed = [], None
         try:
             before = list(ctx.pages)
-            runner = ActionRunner(plan, input, None, ai=None, state=None, progress=on_progress,
+            runner_cls = _stoppable(ActionRunner, should_stop) if should_stop is not None else ActionRunner
+            runner = runner_cls(plan, input, None, ai=None, state=None, progress=on_progress,
                                   site={"base_url": base_url}, login="report", on_goto=on_goto, after_goto=after_goto,
-                                  deadline_s=timeout_s)
+                                  deadline_s=timeout_s, budget_page_loads=budget,
+                                  pace_scale=self.pace_scale_for(base_url))
             state["runner"] = runner
             handler = self._on_route
             ctx.route("**/*", handler)
@@ -837,29 +960,39 @@ class LocalBrowser:
             final = getattr(runner, "final_url", None) or ""
             self._landing(w, base_url, state.get("url") or base_url, final, None)
         except LocalStop as e:
-            raise RenderError(e.code, e.message, e.evidence, step=e.step) from None
+            if e.code == "cancelled":
+                raise RenderError("cancelled", "the job was cancelled while the plan was running",
+                                  partial=_partial_of(e, "cancelled"), usage=_usage_copy(runner)) from None
+            raise RenderError(e.code, e.message, e.evidence, step=e.step, partial=_partial_of(e, e.code),
+                              usage=_usage_copy(runner)) from None
         except PlanError as e:
             where = {"url": printable(getattr(runner, "final_url", None) or state.get("url") or base_url)}
+            usage, partial = _usage_copy(runner), _partial_of(e, "")
             if w.abandoned:
                 raise RenderError("job_timeout", f"the plan did not finish within {timeout_s:g}s", where,
-                                  step=_running_step(state)) from None
+                                  step=_running_step(state), usage=usage) from None
             if runner is not None and runner.cancelled:
-                raise RenderError("cancelled", "the job was cancelled while the plan was running") from None
+                raise RenderError("cancelled", "the job was cancelled while the plan was running", partial=partial,
+                                  usage=usage) from None
             if "ran out of time" in str(e):
                 raise RenderError("job_timeout", f"the plan did not finish within {timeout_s:g}s", where,
-                                  step=_running_step(state)) from None
+                                  step=_running_step(state), partial=partial, usage=usage) from None
             if w.blocked_nav:             # a goto the guard refused (or a redirect of it): not a page that failed
                 raise RenderError("url_blocked", "the page redirected to an address that is not public",
-                                  {"url": printable(state.get("url") or base_url)}, step=_running_step(state)) from None
+                                  {"url": printable(state.get("url") or base_url)}, step=_running_step(state),
+                                  usage=usage) from None
             step = (runner.stats.failed_step if runner is not None else None) or _running_step(state)
             raise RenderError("plan_failed", clip(e, 500, self._site_secrets(ctx, base_url)) or "the plan failed", where,
-                              step=step) from None
-        except RenderError:
+                              step=step, usage=usage) from None
+        except RenderError as e:
+            if e.usage is None:
+                e.usage = _usage_copy(runner)
             raise
         except Exception as e:  # noqa: BLE001 — the tab or the window was closed, or Playwright failed
             if w.abandoned:
                 raise RenderError("job_timeout", f"the plan did not finish within {timeout_s:g}s",
-                                  {"url": printable(state.get("url") or base_url)}, step=_running_step(state)) from None
+                                  {"url": printable(state.get("url") or base_url)}, step=_running_step(state),
+                                  usage=_usage_copy(runner)) from None
             alive = self._alive(w, ctx)
             secrets = self._site_secrets(ctx if alive else None, base_url)
             if not alive:
@@ -867,7 +1000,7 @@ class LocalBrowser:
             raise RenderError("plan_failed", f"the plan could not run on {site_desc}: {type(e).__name__}: "
                               f"{clip(str(e).strip(), 200, secrets)}",
                               {"url": printable(state.get("url") or base_url)},
-                              step=_running_step(state)) from None
+                              step=_running_step(state), usage=_usage_copy(runner)) from None
         finally:
             if w.ctx is ctx and not w.abandoned:
                 self._remember_cookies(ctx, base_url)
@@ -875,7 +1008,8 @@ class LocalBrowser:
         stats = runner.stats.as_dict()
         calls = [c for c in (getattr(runner, "calls", None) or []) if isinstance(c, dict)]
         return PlanRun(output=output if isinstance(output, dict) else {},
-                       session="ok" if has_session(plan) else None, final_url=final, calls=calls, stats=stats)
+                       session="ok" if has_session(plan) else None, final_url=final, calls=calls, stats=stats,
+                       usage=_usage_copy(runner) or {}, collect=has_collect(plan))
 
     def _sign_in_open(self, w: _Worker, check_url: str, sign_in_url: str, cond: dict, site: dict) -> bool:
         from scraper0.core.action_plans import check_condition

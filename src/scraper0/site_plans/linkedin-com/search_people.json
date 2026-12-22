@@ -4,6 +4,73 @@
   "mode": "lookup",
   "name": "LinkedIn: search people (first page)",
   "timeout_ms": 30000,
+  "pace": {
+    "min_ms": 3000,
+    "max_ms": 9000
+  },
+  "safety": {
+    "session_cookie": "li_at",
+    "same_site": "domain",
+    "rate_limit_statuses": [
+      429,
+      999
+    ],
+    "throttle_403_paths": [
+      "/voyager/api/"
+    ],
+    "url_rules": [
+      {
+        "kind": "captcha",
+        "segment_contains": "captcha"
+      },
+      {
+        "kind": "logout",
+        "first_segment": [
+          "login",
+          "login-submit",
+          "uas",
+          "authwall",
+          "signup",
+          "signin",
+          "reg"
+        ]
+      },
+      {
+        "kind": "logout",
+        "path_prefix": [
+          "/checkpoint/lg/",
+          "/checkpoint/rm/sign-in-another-account",
+          "/m/login"
+        ]
+      },
+      {
+        "kind": "checkpoint",
+        "first_segment": [
+          "checkpoint"
+        ]
+      }
+    ],
+    "markers": {
+      "captcha": [
+        "iframe[src*='captcha' i]",
+        "iframe[src*='recaptcha']",
+        "iframe[src*='arkoselabs']",
+        "iframe[src*='funcaptcha']",
+        "iframe[title*='captcha' i]",
+        "#captcha-internal",
+        "form[action*='captcha']"
+      ],
+      "logout": [
+        "input#username",
+        "input[name='session_key']",
+        "form[action*='login']",
+        ".authwall",
+        "[data-test-id*='authwall']",
+        "#authwall"
+      ]
+    },
+    "http_error": "continue"
+  },
   "inputs": {
     "keywords": {
       "type": "string",
@@ -61,21 +128,6 @@
         "timeout_ms": 15000,
         "unless": {
           "any": [
-            {
-              "url_contains": "/authwall"
-            },
-            {
-              "url_contains": "/login"
-            },
-            {
-              "url_contains": "/uas/login"
-            },
-            {
-              "url_contains": "/checkpoint/"
-            },
-            {
-              "url_contains": "/signup"
-            },
             {
               "visible": [
                 {
@@ -158,7 +210,8 @@
           ]
         },
         "current": {
-          "regex": "(?:Current|Past):\\s*([\\s\\S]+?)(?:\\n(?:View|Connect|Follow|Message)\\b|$)"
+          "regex": "(?:Current|Past):\\s*([\\s\\S]+?)(?:\\n(?:View|Connect|Follow|Message)\\b|$)",
+          "whitespace": "collapse"
         }
       }
     }

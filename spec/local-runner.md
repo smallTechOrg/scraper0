@@ -1290,8 +1290,10 @@ Common to all three:
 - A `session` step right after the first `goto`, with `"key": "linkedin"`,
   `"sign_in": {"url": "{site.base_url}/login", "check_url": "{site.base_url}/feed/"}`, no `login` steps, and
   `logged_in` = visible any of `img.global-nav__me-photo`, `button.global-nav__primary-link-me-menu-trigger`,
-  `#global-nav`, `header.global-nav` (timeout 15 s), **unless** any of: the URL contains `/authwall`, `/login`,
-  `/uas/login`, `/checkpoint/` or `/signup`, or `input#session_key` or `form.login__form` is visible. `logged_in`
+  `#global-nav`, `header.global-nav` (timeout 15 s), **unless** `input#session_key` or `form.login__form` is
+  visible. (Phase 2 also had `url_contains` entries `/authwall`, `/login`, `/uas/login`, `/checkpoint/` and
+  `/signup` here; Phase 3 removed them because they matched inside slugs, e.g. `/company/loginradius/`, and the
+  P3.5 `safety` block classifies those pages by path segment instead: see P3.1 "Session check".) `logged_in`
   keeps the semantics of [recipes.md](recipes.md): a visible target wins, and `unless` only answers "no" early
   while no target is visible. A security check page (`/checkpoint/`) therefore reports `runner_needs_login` only
   when it shows none of the global-nav selectors; one that still shows the nav is not detected and the plan fails
@@ -1302,8 +1304,8 @@ Common to all three:
 
 | Plan (action, entity) | Input | URL | Output (all strings or null unless stated) |
 |---|---|---|---|
-| `read_profile` (`profile`) | `profile` (required): a profile URL or the handle alone. `normalize` pattern `(?i)^(?:https?://(?:[a-z]{2,3}\.)?(?:www\.)?linkedin\.com/in/)?(?P<value>(?:[A-Za-z0-9\-_]\|%(?!2e\|2f\|5c)[0-9a-f]{2}){3,100})/?(?:[?#].*)?$`; example `williamhgates` | `{site.base_url}/in/{input.profile}/` | `profile_url` (template `{site.base_url}/in/{input.profile}/`), `handle`, `name` (required), `headline`, `location`, `followers`, `connections`, `about`, `current_title`, `current_company` |
-| `read_company` (`company`) | `company` (required): a company URL or its slug. `normalize` pattern `(?i)^(?:https?://(?:[a-z]{2,3}\.)?(?:www\.)?linkedin\.com/company/)?(?P<value>(?:[A-Za-z0-9\-_]\|%(?!2e\|2f\|5c)[0-9a-f]{2}){2,100})(?:[/?#].*)?$`; example `microsoft` | `{site.base_url}/company/{input.company}/about/` | `company_url` (template `{site.base_url}/company/{input.company}/`), `slug`, `name` (required), `tagline`, `overview`, `website`, `industry`, `company_size`, `headquarters`, `founded`, `specialties`, `followers` |
+| `read_profile` (`profile`) | `profile` (required, ≤ 300 characters): a profile URL, `in/<handle>` or the handle alone; the accepted forms and the `normalize` pattern are in P3.1 "Profile and company inputs" (Phase 3 widened them); example `williamhgates` | `{site.base_url}/in/{input.profile}/` | `profile_url` (template `{site.base_url}/in/{input.profile}/`), `handle`, `name` (required), `headline`, `location`, `followers`, `connections`, `about`, `current_title`, `current_company` |
+| `read_company` (`company`) | `company` (required, ≤ 300 characters): a company URL, `company/<slug>` or the slug alone; accepted forms and pattern in P3.1 "Profile and company inputs"; example `microsoft` | `{site.base_url}/company/{input.company}/about/` | `company_url` (template `{site.base_url}/company/{input.company}/`), `slug`, `name` (required), `tagline`, `overview`, `website`, `industry`, `company_size`, `headquarters`, `founded`, `specialties`, `followers` |
 | `search_people` (`person`) | `keywords` (required, at most 200 characters; `normalize` pattern `(?s)(?P<value>.+)`, so a blank value is `required`); example `product manager bangalore` | `{site.base_url}/search/results/people/?keywords={input.keywords}&origin=GLOBAL_SEARCH_HEADER` with `"encode": true` | `keywords`, `results` (`type: list`, possibly empty): `[{"name", "profile_url", "headline", "location"}]`, at most 10 |
 
 Steps and anchors (the generator writes the JSON; each target lists the alternatives in this order):
@@ -1342,9 +1344,9 @@ Steps and anchors (the generator writes the JSON; each target lists the alternat
   [`div.entity-result__secondary-subtitle`, `div.t-14.t-normal:not(.t-black)`].
 
 As built:
-- The profile and company `normalize` handle class `(?:[A-Za-z0-9\-_]|%(?!2e|2f|5c)[0-9a-f]{2})` (case-insensitive)
-  allows percent-escapes (non-ASCII handles) but refuses an encoded `.`, `/` or `\`, so a handle cannot climb out
-  of `/in/…/` or `/company/…/`.
+- The profile and company handle class allows percent-escapes (non-ASCII handles) but refuses an encoded `.`, `/`
+  or `\`, so a handle cannot climb out of `/in/…/` or `/company/…/`. Phase 3 widened it (Unicode letters, `.`, `~`,
+  `in/…` and `company/…` forms): P3.1 "Profile and company inputs".
 - **search_people**'s `loaded` is one `wait_for` with three alternatives (the two list selectors, or the text
   `No results found`), and a blank (whitespace-only) `keywords` is refused as missing (`required`).
 - Every `found` check also fails on the text "This page doesn't exist" (straight or curly apostrophe) and on a URL
@@ -1430,6 +1432,38 @@ Steps:
   `page` extract (target alternatives `main`, `body`; fields `text` `{"text": true, "whitespace": "lines",
   "max_chars": 20000, "required": true}`, `title` `{"page": "title", "max_chars": 300}`, `url` `{"page": "url"}`).
   It clicks nothing and opens one page, as sales0's `read_company_page`.
+
+**Profile and company inputs** (all five plans that take one: `read_profile.profile`, `recent_activity.profile`;
+`read_company.company`, `recent_activity.company`, `company_page_text.company`). Each is a string of at most 300
+characters with one `normalize` pattern (case-insensitive), the same text in every plan:
+
+```
+profile: (?i)^(?:(?:(?:https?://)?(?:[a-z]{1,3}\.)?(?:www\.)?linkedin\.com/|/)?in/|(?!in/)(?=(?:SLUG){3,100}/?(?:[?#].*)?$))(?!\.+(?:[/?#]|$))(?P<value>(?:SLUG){3,100})(?:[/?#].*)?$
+company: the same with company/ in place of in/ (both places) and {2,100} in place of {3,100} (both places)
+SLUG   = [\w\-.~\u0300-\u036f]|%(?!2e|2f|5c)[0-9a-f]{2}
+```
+
+- **Slug character:** a Unicode letter, digit or `_` (`\w`), a combining mark U+0300–U+036F, `-`, `.`, `~`, or a
+  `%XX` escape other than `%2e`, `%2f`, `%5c` (either case). Length 3–100 for a profile handle, 2–100 for a company
+  slug. A slug of dots only (`.`, `..`, …) is refused. The value is kept as typed (no case folding, no decoding),
+  and it is a fixed point of the pattern (P2.2).
+- **Accepted profile forms:** the bare handle, optionally followed by `/`, then `?…` or `#…`; `in/<handle>` or
+  `/in/<handle>` with any trailing path, query or fragment; a LinkedIn URL: optional `http://`/`https://`, an
+  optional 1–3 letter subdomain (`m.`, `in.`, …), optional `www.`, `linkedin.com/in/<handle>`, then any trailing
+  path (`/recent-activity/all/`, `?trk=…`). Company forms are the same with `company/`.
+- **Refused**, 422 `invalid_input` with `<field>: invalid value`: a bare `x/y` (including `acme/about` and
+  `school/acme`); `in/…` given as a company and `company/…` given as a profile; a slug shorter than the minimum;
+  dot traversal (`..`, `in/../feed`); any other host, including `linkedin.com.evil.org` and
+  `evil.org/in/<handle>`; spaces, backslashes, zero-width characters, and encoded traversal (`%2e`, `%2f`, `%5c`).
+- Decoded Unicode (`josé-garcía`) is accepted as is: Chromium percent-encodes the path on the wire. Output URL
+  fields built from the goto string (`profile_url`, `company_url`, `search_url`/`activity_url`) then show the
+  Unicode form (accepted limit, [roadmap.md](roadmap.md) "Deferred follow-ups recorded by the Phase 3 spec").
+
+**Session check.** All six LinkedIn plans' `session.logged_in.unless` keeps only the login-form markers
+(`input#session_key`, `form.login__form` visible). The Phase 2 `url_contains` entries (`/authwall`, `/login`,
+`/uas/login`, `/checkpoint/`, `/signup`) are gone: as substrings they matched inside slugs (`/company/loginradius/`
+read as signed out). Sign-in, authwall and checkpoint pages are classified by the P3.5 `safety` URL rules, which
+look at whole path segments (`first_segment`, `path_prefix`), before the session step runs.
 
 ### P3.2 FeedResult, Post and the mapping onto sales0
 
@@ -1557,10 +1591,24 @@ vetted module, ported from sales0, and the plan stays the place where everything
 
 It never navigates, opens a tab, types, or clicks anything but a "see more" toggle, a post's menu trigger, the
 "Copy link to post" item and Escape; never makes a request of its own and never follows a short link (A67). The
-**clipboard hook** replaces `navigator.clipboard` in the page with a recorder (`writeText` stores the string and
-resolves; `write`, `read`, `readText` resolve empty) that never reads, keeps or calls the original object, so the
-person's real clipboard is never read or written. It is installed only when a capture runs. A page script that
-fingerprints `navigator.clipboard` could see it: a known risk, as in sales0.
+**clipboard hook** (`CLIPBOARD_HOOK_JS`, idempotent) is installed in the page only when a permalink capture runs,
+and covers every in-page way a page script writes the clipboard:
+- `navigator.clipboard` becomes a recorder object;
+- `Clipboard.prototype.writeText`, `write`, `readText` and `read` are replaced too, so a clipboard object the page
+  cached before the hook is caught (`writeText(t)` records `String(t)`, `write(items)` records each item's
+  `text/plain`, both resolve; reads resolve empty);
+- `document.execCommand("copy" | "cut")` dispatches a recorder event (never a real one) and records what a `copy`
+  handler set through `clipboardData.setData`, else the current selection, and returns true; other commands go to
+  the original;
+- a capturing `copy`/`cut` listener on `window` (for a copy the browser itself started) records the text set on
+  that event's `clipboardData`, falling back to the selection, and calls `preventDefault()`, so the browser writes
+  nothing.
+
+The originals are kept only so they can be put back (`RESTORE_CLIPBOARD_JS`); none is ever called for a copy, a cut
+or a read. Under these hooks LinkedIn's "Copy link to post" does not write the OS clipboard and nothing reads it.
+Accepted limits: the hooks are in-page JavaScript, so a page script could in principle bypass them (for example
+through a fresh frame's clipboard object) and reach the real clipboard; and a page script that fingerprints
+`navigator.clipboard` could see the hook, as in sales0.
 
 ```python
 # scraper0/core/collectors/feed_posts.py
@@ -1703,10 +1751,14 @@ kind from the code and never trusts a kind the runner sends):
 
 Messages, written by the runner: "linkedin-com showed a security check (checkpoint) at /checkpoint/challenge/: the
 runner stopped at once and opened nothing more. Resolve it in the runner's window." (and "a captcha", "a rate limit
-(HTTP 429)", "a sign-in page"); the server appends the cool-down ("this person's linkedin-com reads are paused
-until 14:05 India time"). The `/v2` 503 body: `{"error": {"code", "message", "job_id", "safety": {"kind", "url",
-"cooldown_until", "retry_after_s"}, "partial": {output} | null, "usage"}}`, with a `Retry-After` header when there
-is a cool-down.
+(HTTP 429)", "a sign-in page"). The stored job keeps the runner's words: a polled job's `error` (`GET /v1/jobs/{id}`)
+has no pause text, and its `result.safety` is `{"kind", "url", "cooldown_until"}` with no `retry_after_s` (compute
+it from `cooldown_until`). Only the `/v2` 503 message has the pause appended, as `"<runner's message> (this
+person's linkedin-com reads are paused until 14:05 India time)"`, and only while the pause is still running. The
+`/v2` 503 body: `{"error": {"code", "message", "job_id", "safety": {"kind", "url",
+"cooldown_until", "retry_after_s"} | null, "partial": {"output"} | null, "usage": {…} | null}}`: the three keys are
+always sent, null when absent (`retry_after_s` is null when no pause is left), with a `Retry-After` header when
+there is a cool-down.
 
 The three Phase 2 plans gain the same `safety` block (`http_error: "continue"`) and `pace`, as their next draft
 versions: a LinkedIn security check page is now `site_checkpoint` whether or not it shows the nav (A55 superseded,
@@ -1716,7 +1768,10 @@ A62), and a logged-out redirect is still `runner_needs_login`.
 
 What counts (A57): `usage.page_loads` is the number of top-level navigations the runner started (plan gotos,
 counted when attempted). Scrolls, "see more" clicks and menu operations are counted in `usage` (`scrolls`,
-`expands`, `menus`), capped per call by the plan, and are not page loads. A render job is one page load.
+`expands`, `menus`), capped per call by the plan, and are not page loads. A render job (the Phase 1 render type) is
+one page load: it reserves 1 and its `local` carries `"budget": {"page_loads": 1, "day"}` like a plan job, so it is
+refunded when never claimed (below) and charged 1 otherwise; a render reports no `usage`, so a claimed render is
+never refunded or charged extra.
 
 ```python
 # scraper0/services/pacing.py (changes)
@@ -1785,15 +1840,19 @@ def state(s, user_id: str, at=None) -> dict      # {site_id: {"page_loads_today"
   /v1/jobs/{id}/events` streams the progress events, whose data the collector notes carry (`page_loads`, `scrolls`,
   `cards`, `posts`). `POST /v1/jobs/{id}/cancel` reaches the runner through its next heartbeat (≤ 10 s); the run
   stops at its next check and the job ends `cancelled` with its partial output.
-- The final job result: success `{"data": output, "plan_run": {…}, "usage", "runner"}`; failure `{"error",
-  "partial": {"output"} | null, "usage", "safety" | null, "runner"}`. A synchronous 200 adds `"usage"` beside
-  `output`.
+- The final job result: success `{"data": output, "plan_run": {…}, "usage"?, "runner"}`; failure `{"error",
+  "partial"?: {"output"}, "usage"?, "safety"?: {"kind", "url", "cooldown_until"}, "runner"}`. A stored result
+  **omits** `usage`, `partial` and `safety` when there is none (a server-side failure such as `runner_offline` or
+  `runner_lost` stores no result at all), while the `/v2` error body sends them as explicit nulls (P3.5): a client
+  reads them as "absent or null", with `.get`. A polled job's `error_code` is the runner's code (P3.5, the table of
+  [sales0-integration.md](sales0-integration.md)), not the `/v2` code. A synchronous 200 adds `"usage"` beside
+  `output` when the runner reported it.
 - The dashboard's test card keeps its 25 s request and job polling (A36), which also covers a ten-minute call.
 
 ### P3.8 Runner protocol additions (protocol stays 1, A65)
 
 ```
-POST /v1/runner/claim  {"wait_s", "agent_version", "protocol": 1, "plan_level": 2}      // plan_level: missing = 1
+POST /v1/runner/claim  {"wait_s", "agent_version", "protocol": 1, "plan_level": 2}      // plan_level: missing or not an integer >= 1 counts as 1
      A queued plan job whose local.plan_level is above the claim's is not handed out: the claim fails it at once
      (runner_outdated, "this runner's scraper0 is too old for {action}: update the checkout on that machine and
      restart `scraper0 agent run`"), refunds its page loads, and goes on to the next job.
@@ -1806,9 +1865,11 @@ POST /v1/runner/jobs/{id}/fail      {"error", "duration_ms", "usage"?, "partial"
 
 - `usage` values are integers ≥ 0 (anything else: the key is ignored); the server stores `usage` in the result.
 - `partial.output` must be an object (else dropped); it is stored after the server's redaction pass (P3.9).
-- `RUNNER_UNAVAILABLE` (503 in `/v2`) gains `runner_session_missing`, `site_rate_limited`, `site_captcha`,
-  `site_checkpoint` and `runner_outdated`. `site_http_error` and the other runner codes stay 422 `action_failed`;
-  `page_budget` answers 429 as in P3.5.
+- The `/v2` 503 set is `runners.UNAVAILABLE_503 = RUNNER_UNAVAILABLE | SAFETY_UNAVAILABLE`: `RUNNER_UNAVAILABLE`
+  stays the Phase 2 set (`runner_offline`, `runner_busy`, `runner_lost`, `runner_needs_login`) and the new
+  `SAFETY_UNAVAILABLE` holds `runner_session_missing`, `site_rate_limited`, `site_captcha`, `site_checkpoint` and
+  `runner_outdated`. `site_http_error` and the other runner codes stay 422 `action_failed`; `page_budget` answers
+  429 as in P3.5.
 
 **Agent** (interfaces the slices build on):
 
@@ -1962,7 +2023,10 @@ captcha steps; a LinkedIn safety page is a stop, never something to solve. `comp
 - `agent login` opens only addresses of the site's own sign-in descriptor, checked on the machine with the
   same-site rule and the SSRF guard; nothing a server sends can widen the guard (A45).
 - From Phase 3 a plan can click on the page (the collector's "see more", menu trigger and "Copy link to post"
-  only, P3.3), never type, never follow a link off the site, never touch the OS clipboard; it stops at the first
+  only, P3.3), never type, never follow a link off the site. During a permalink capture in-page hooks record every
+  page-script clipboard write (`navigator.clipboard`, `Clipboard.prototype`, `execCommand("copy")`, and a capturing
+  `copy` listener that cancels the event), so LinkedIn's "Copy link to post" does not write the OS clipboard; the
+  hooks are in-page, so a page script could in principle bypass them (an accepted limit, P3.3). It stops at the first
   LinkedIn safety page and the server pauses that person's reads (P3.5, P3.6). The page budget, the call interval,
   the in-call pace and the cool-downs hold for every caller of a person's account together.
 

@@ -43,6 +43,19 @@ WIRE = {"output": {"name": "Bill Gates", "headline": "Chair, Gates Foundation an
                   "ai_calls": 0}}
 
 
+class Level2Runner(FakeRunner):
+    """A runner whose agent declares plan_level 2 in its claims (P3.8): the seeded LinkedIn plans are level 2."""
+    def claim(self, wait_s: float = 0):
+        r = self.http.post("/v1/runner/claim", json={"wait_s": wait_s, "agent_version": "0.3.0", "protocol": 1,
+                                                     "plan_level": 2})
+        assert r.status_code == 200, r.text
+        return r.json()["data"]["job"]
+
+
+LI_PACING = {"min_interval_s": 20, "daily_cap": 2000, "daily_page_loads": 2000,
+             "limits": {"min_interval_s": 20, "daily_cap": 2000, "daily_page_loads": 2000}}
+
+
 # ------------------------------------------------------------------ fixtures / helpers
 
 @pytest.fixture(autouse=True)
@@ -56,7 +69,7 @@ def world(app, tenants):  # noqa: F811
     acme = tenants["acme"]
     r = acme.post(f"/v2/sites/{SITE}/actions/read_profile/versions/1/lock", headers=H)
     assert r.status_code == 200, r.text
-    return {**tenants, "app": app, "runner": FakeRunner(app, acme).online()}
+    return {**tenants, "app": app, "runner": Level2Runner(app, acme).online()}
 
 
 def reset_pacing():
@@ -110,19 +123,32 @@ def test_the_seeded_linkedin_drafts_are_local_on_a_local_site(app, tenants):  # 
     acme = tenants["acme"]
     d = acme.get(f"/v2/sites/{SITE}").json()["data"]
     assert (d["base_url"], d["run_on"], d["has_sign_in"]) == (BASE, "local", True)
-    assert d["pacing"] == {"min_interval_s": 20, "daily_cap": 80, "limits": {"min_interval_s": 20, "daily_cap": 80}}
+    assert d["pacing"] == LI_PACING
     got = {a["name"]: (a["implementation"], a["run_on"], a["status"], a["entity"]) for a in d["actions"]}
     assert got == {"read_profile": ("plan", "local", "draft", "profile"),
                    "read_company": ("plan", "local", "draft", "company"),
-                   "search_people": ("plan", "local", "draft", "person")}
+                   "search_people": ("plan", "local", "draft", "person"),
+                   "search_posts": ("plan", "local", "draft", "post"),
+                   "recent_activity": ("plan", "local", "draft", "post"),
+                   "company_page_text": ("plan", "local", "draft", "company_page")}
+    # every seeded LinkedIn plan is shipped JSON, passes local_problem and is level 2 (P3.1, P3.4)
+    from scraper0.core import action_plans
+    with session_scope() as s:
+        for name in got:
+            a = s.scalar(select(SiteAction).where(SiteAction.site_id == SITE, SiteAction.name == name))
+            v = s.scalar(select(ActionVersion).where(ActionVersion.action_id == a.id)
+                         .order_by(ActionVersion.version.desc()).limit(1))
+            plan = v.implementation_snapshot["plan"]
+            assert plan == action_plans.validate(site_plans.load(SITE, name)), name
+            assert action_plans.local_problem(plan) is None and action_plans.plan_level(plan) == 2, name
     listed = {x["site_id"]: x for x in acme.get("/v2/sites").json()["data"]}
     assert listed[SITE]["run_on"] == "local"
     assert all("run_on" in a for x in listed.values() for a in x["actions"])         # every entry, cloud ones too
     assert {a["run_on"] for a in listed["teameverest-ngo"]["actions"]} == {"cloud"}
     other = acme.get("/v2/sites/teameverest-ngo").json()["data"]
     assert (other["run_on"], other["has_sign_in"]) == ("cloud", False)
-    assert other["pacing"] == {"min_interval_s": 0, "daily_cap": 1000,
-                               "limits": {"min_interval_s": 0, "daily_cap": 1000}}
+    assert other["pacing"] == {"min_interval_s": 0, "daily_cap": 1000, "daily_page_loads": 10000,
+                               "limits": {"min_interval_s": 0, "daily_cap": 1000, "daily_page_loads": 10000}}
 
 
 # ------------------------------------------------------------------ PATCH /v2/sites/{site_id}
@@ -138,8 +164,8 @@ def test_patch_site_run_on_and_pacing(app, tenants):  # noqa: F811
 
     r = patch_site(acme, SITE, {"pacing": {"min_interval_s": 60, "daily_cap": 10}})
     assert r.status_code == 200, r.text
-    assert r.json()["data"]["pacing"] == {"min_interval_s": 60, "daily_cap": 10,
-                                          "limits": {"min_interval_s": 20, "daily_cap": 80}}
+    assert r.json()["data"]["pacing"] == {"min_interval_s": 60, "daily_cap": 10, "daily_page_loads": 2000,
+                                          "limits": LI_PACING["limits"]}
     r = patch_site(acme, SITE, {"pacing": {"min_interval_s": None}})          # null: back to the built-in value
     assert r.json()["data"]["pacing"]["min_interval_s"] == 20 and r.json()["data"]["pacing"]["daily_cap"] == 10
     with session_scope() as s:
@@ -147,7 +173,7 @@ def test_patch_site_run_on_and_pacing(app, tenants):  # noqa: F811
         assert (site.run_on, site.pace_min_interval_s, site.pace_daily_cap) == ("local", None, 10)
 
     for bad in ({}, {"name": "x"}, {"run_on": "local", "extra": 1}, {"run_on": "moon"}, {"run_on": 1},
-                {"run_on": None}, {"pacing": {"min_interval_s": 5}}, {"pacing": {"daily_cap": 81}},
+                {"run_on": None}, {"pacing": {"min_interval_s": 5}}, {"pacing": {"daily_cap": 2001}},
                 {"pacing": {"daily_cap": 0}}, {"pacing": {"min_interval_s": 3601}}, {"pacing": {"daily_cap": True}},
                 {"pacing": {"min_interval_s": "60"}}, {"pacing": {"other": 1}}, {"pacing": 5}, [], "local"):
         r = patch_site(acme, SITE, bad)
@@ -290,7 +316,8 @@ def test_a_local_plan_read_returns_the_output_and_calls(world):
     with session_scope() as s:
         j = s.get(Job, d["job_id"])
         assert j.input["data"] == {"profile": "williamhgates"}
-        assert j.input["local"] == {"type": "plan", "options": {"timeout_s": 90}, "base_url": BASE}
+        assert j.input["local"] == {"type": "plan", "options": {"timeout_s": 90}, "base_url": BASE,
+                                    "plan_level": 2, "budget": {"page_loads": 1, "day": j.input["local"]["budget"]["day"]}}
         assert j.status == "succeeded"
     sessions = world["acme"].get("/v1/runners").json()["data"][0]["sessions"]
     assert sessions[SITE]["state"] == "ok"
@@ -353,9 +380,17 @@ def test_a_signed_out_profile_is_503_and_the_badge_shows_it(world):
     runner.join()
     assert r.status_code == 503, r.text
     e = err(r)
-    assert (e["code"], e["message"]) == ("runner_needs_login", message) and e["job_id"]
+    assert e["code"] == "runner_needs_login" and e["job_id"]
+    # the runner's words, then the pause the server set (P3.5): 5 minutes after a sign-in page
+    assert e["message"].startswith(message + " (this person's linkedin-com reads are paused until ")
+    assert e["message"].endswith(" India time)")
+    assert e["safety"]["kind"] == "logout" and e["safety"]["url"] == f"{BASE}/authwall"
+    assert 290 <= e["safety"]["retry_after_s"] <= 300 and e["safety"]["cooldown_until"]
+    assert r.headers["Retry-After"] == str(e["safety"]["retry_after_s"])
+    assert e["partial"] is None and e["usage"] is None
     [listed] = world["acme"].get("/v1/runners").json()["data"]
     assert listed["sessions"][SITE]["state"] == "logged_out" and listed["sessions"][SITE]["checked_at"]
+    assert listed["pacing"][SITE]["cooldown"]["kind"] == "logout"
 
 
 def test_a_plan_failure_is_action_failed_with_its_reason(world):

@@ -185,8 +185,13 @@ PLAN_ACTIONS = [
     ("https://www.linkedin.com", "read_profile", "profile", "read_profile", "local"),
     ("https://www.linkedin.com", "read_company", "company", "read_company", "local"),
     ("https://www.linkedin.com", "search_people", "person", "search_people", "local"),
+    # Phase 3 (spec/local-runner.md P3.1): the reads sales0 needs
+    ("https://www.linkedin.com", "search_posts", "post", "search_posts", "local"),
+    ("https://www.linkedin.com", "recent_activity", "post", "recent_activity", "local"),
+    ("https://www.linkedin.com", "company_page_text", "company_page", "company_page_text", "local"),
 ]
 RUN_ON = ("cloud", "local")
+LONG_CALL_S = 60          # a local plan whose run_timeout_s is over this is called asynchronously (P3.7)
 
 
 def _plan_kind(plan: dict) -> tuple[str, str]:
@@ -373,7 +378,9 @@ def pacing_public(site: Site) -> dict:
     from scraper0.services import pacing
     eff, lim = pacing.effective(site), pacing.builtin(site.site_id)
     return {"min_interval_s": eff.min_interval_s, "daily_cap": eff.daily_cap,
-            "limits": {"min_interval_s": lim.min_interval_s, "daily_cap": lim.daily_cap}}
+            "daily_page_loads": eff.daily_page_loads,
+            "limits": {"min_interval_s": lim.min_interval_s, "daily_cap": lim.daily_cap,
+                       "daily_page_loads": lim.daily_page_loads}}
 
 
 def site_public(s, site: Site) -> dict:
@@ -579,7 +586,9 @@ def _locked_plan(s, a: SiteAction) -> dict | None:
 
 
 _PACING_COLUMNS = {"min_interval_s": "pace_min_interval_s", "daily_cap": "pace_daily_cap",
-                   "pace_min_interval_s": "pace_min_interval_s", "pace_daily_cap": "pace_daily_cap"}
+                   "daily_page_loads": "pace_daily_page_loads",
+                   "pace_min_interval_s": "pace_min_interval_s", "pace_daily_cap": "pace_daily_cap",
+                   "pace_daily_page_loads": "pace_daily_page_loads"}
 
 
 def patch_site(site_id: str, body) -> dict:
@@ -699,6 +708,7 @@ def lock_version(site_id: str, name: str, version: int, locked_by: str) -> None:
 def contract(site_id: str, name: str, base: str) -> dict:
     with session_scope() as s:
         a, v = get_locked(s, site_id, name)
+        poll = ""
         verb = "write" if a.kind == "write" else "read"
         endpoint = f"{base.rstrip('/')}/v2/sites/{site_id}/actions/{name}/{verb}"
         if a.mode == "list":
@@ -715,6 +725,12 @@ def contract(site_id: str, name: str, base: str) -> dict:
             if (a.run_on or "cloud") == "local":              # runs as a person, on their runner
                 body["run_as"] = "<member email>"
             body["timeout_s"] = 300 if a.mode == "write" else 60
+            run_timeout = plan.get("run_timeout_s")
+            if (a.mode == "lookup" and (a.run_on or "cloud") == "local" and isinstance(run_timeout, int)
+                    and not isinstance(run_timeout, bool) and run_timeout > LONG_CALL_S):
+                body["timeout_s"] = 0                         # a long call: submit, then follow the job (P3.7)
+                poll = (f"\n# → 202 {{\"data\": {{\"job_id\": \"job_…\"}}}}: follow the job until it ends\n"
+                        f"curl -sS '{base.rstrip('/')}/v1/jobs/<job_id>' -H \"X-API-Key: $SCRAPER0_API_KEY\"")
             extra = " \\\n  -H 'Idempotency-Key: <your-unique-key>'" if a.mode == "write" else ""
         elif a.implementation == "render":                    # a page of this site, rendered on a local runner
             body = {"input": {"url": f"{s.get(Site, site_id).base_url}/"}, "run_as": "<member email>", "timeout_s": 60}
@@ -727,7 +743,7 @@ def contract(site_id: str, name: str, base: str) -> dict:
             extra = " \\\n  -H 'Idempotency-Key: <your-unique-key>'"
         run_on = a.run_on or "cloud"
         curl = (f"curl -sS -X POST '{endpoint}' \\\n  -H \"X-API-Key: $SCRAPER0_API_KEY\" \\\n"
-                f"  -H 'Content-Type: application/json'{extra} \\\n  -d '{json.dumps(body)}'")
+                f"  -H 'Content-Type: application/json'{extra} \\\n  -d '{json.dumps(body)}'{poll}")
         return {"site_id": site_id, "action": name, "kind": a.kind, "version": v.version, "run_on": run_on,
                 "input_schema": a.input_schema or {}, "output_schema": a.output_schema or {},
                 "endpoint": endpoint, "curl": curl}

@@ -141,7 +141,9 @@ def claim(request: Request, body: dict | None = Body(None)):
     if isinstance(wait_s, bool) or not isinstance(wait_s, (int, float)) or not 0 <= wait_s <= runners.MAX_CLAIM_WAIT_S:
         raise APIError(422, "invalid_input", f"wait_s must be a number from 0 to {runners.MAX_CLAIM_WAIT_S}")
     runner_id = _runner_id(request, body, seen=False)     # claim marks it seen on every check while it waits
-    return {"data": {"job": _call(runners.claim, runner_id, wait_s)}}
+    # plan_level (P3.8): missing (an agent from before Phase 3) or not an integer ≥ 1 counts as 1
+    level = runners.plan_level_of(body.get("plan_level"))
+    return {"data": {"job": _call(runners.claim, runner_id, wait_s, level)}}
 
 
 @router.post("/runner/jobs/{job_id}/progress")
@@ -159,15 +161,24 @@ def progress(job_id: str, request: Request, body: dict | None = Body(None)):
 @router.post("/runner/jobs/{job_id}/complete")
 def complete(job_id: str, authed: tuple[str, dict] = Depends(_authed_result)):
     runner_id, body = authed
-    status = _call(runners.complete, runner_id, job_id, body.get("result"), body.get("duration_ms"))
+    status = _call(runners.complete, runner_id, job_id, body.get("result"), body.get("duration_ms"),
+                   body.get("usage"))
     return {"data": {"status": status}}
 
 
+async def _authed_failure(request: Request) -> tuple[str, dict]:
+    """`fail`: as `complete` (10 MB cap, authenticated before any of the body is read); an empty body is {}."""
+    runner_id = await run_in_threadpool(_runner_id, request)
+    return runner_id, await _read_capped(request, what="the failure report is larger than 10 MB", empty=b"{}")
+
+
 @router.post("/runner/jobs/{job_id}/fail")
-def fail(job_id: str, request: Request, body: dict | None = Body(None)):
-    body = body or {}
-    runner_id = _runner_id(request)
-    return {"data": {"status": _call(runners.fail, runner_id, job_id, body.get("error"), body.get("duration_ms"))}}
+def fail(job_id: str, authed: tuple[str, dict] = Depends(_authed_failure)):
+    """Read like `complete` (P3.8): the token is authenticated before any of the body is read, and the body (it may
+    carry a partial output) is capped at 10 MB."""
+    runner_id, body = authed
+    return {"data": {"status": _call(runners.fail, runner_id, job_id, body.get("error"), body.get("duration_ms"),
+                                     body.get("usage"), body.get("partial"))}}
 
 
 @router.get("/runner/sites/{site_id}/sign-in")
