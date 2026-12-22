@@ -22,10 +22,12 @@ what the project calls the **0token architecture**:
 |---|---|---|
 | 1. Pair a runner and render a page | **No AI capability needed** | Pairing, polling, rendering and returning a page are deterministic transport. |
 | 2. LinkedIn reads and sign-in state | **No AI capability needed** | Plans are written by hand and run as data; logged-in detection is a plan condition; redaction is pattern rules plus the profile's own cookie values; pacing is a counter. |
-| 3. Posting to LinkedIn and X | **No AI capability needed** | A write must do exactly what was locked; evidence capture is a screenshot, not a judgement. |
-| 4. Learn from failures and repair | **Yes: plan repair** (composition below) | A broken selector or a changed flow is the one place where reading a page with judgement saves a person's time. |
+| 3. LinkedIn reads for sales0 | **No AI capability needed** | Post cards are read by a vetted collector with selectors from the plan; safety pages are classified by URL, status, cookie and marker rules; pacing is bounded random numbers; budgets and cool-downs are counters. sales0's own AI triage of the posts stays in sales0. |
+| 4. sales0 adopts the contract (sales0 repo) | **No AI capability needed in scraper0** | An HTTP adapter in sales0; nothing changes on scraper0's run path. |
+| 5. Posting as a LinkedIn company page | **No AI capability needed** | A write must do exactly what was locked; evidence capture is a screenshot, not a judgement; the post text is content0's. |
+| 6. Learn from failures, repair, queue | **Yes: plan repair** (composition below) | A broken selector or a changed flow is the one place where reading a page with judgement saves a person's time. |
 
-Opportunities considered for Phases 1–3 and rejected, one line each (pattern numbers from the agentic-AI catalogue):
+Opportunities considered for Phases 1–5 and rejected, one line each (pattern numbers from the agentic-AI catalogue):
 
 - **AI picks which runner or account to use (Routing, 2):** no. The caller names the account; isolation must be a
   database predicate, not a model's choice.
@@ -47,7 +49,15 @@ Opportunities considered for Phases 1–3 and rejected, one line each (pattern n
   deterministic, run offline on the person's machine and be testable token by token; a model there would also need
   an AI client on the runner ([local-runner.md](local-runner.md) P2.1).
 - **AI extracts LinkedIn fields when a selector misses:** no. A missed field is `null` or `plan_failed` with the
-  step; fixing it is a new draft version (by hand now, by repair in Phase 4), never a model guessing on the run path.
+  step; fixing it is a new draft version (by hand now, by repair in Phase 6), never a model guessing on the run path.
+- **AI decides whether a page is a LinkedIn safety page (Guardrails, 18):** no. A stop must be immediate, offline
+  and testable against fixtures; sales0's rules (status 429/999, path rules, the session cookie, markers) are
+  deterministic and proven on real accounts ([local-runner.md](local-runner.md) P3.5).
+- **AI chooses when to stop scrolling, or which posts deserve a permalink (Planning, 6; Resource-Aware
+  Optimization, 16):** no. Bounded counters (no-growth scrolls, caps, the call's deadline) bound the account's
+  exposure exactly; relevance is sales0's triage, after the read.
+- **AI paces the run to look human:** no. Uniform random waits in fixed bounds are what sales0 runs today; a model
+  adds cost and no safety.
 
 A test in Phase 1 asserts the rule: importing `scraper0.agent` does not import `scraper0.core.llm` or
 `scraper0.services.ai`, and a local job's result has no AI calls. Phase 2 tightens it ([local-runner.md](local-runner.md)
@@ -55,7 +65,11 @@ P2.8, P2.13): the agent's import set also excludes `scraper0.services`, `core.ll
 `core.captcha`, `curl_cffi` and `bs4`; a plan with an AI step cannot be locked as local, is refused by the runner
 (`invalid_plan`) and by `complete` (`stats.ai_calls` must be 0).
 
-## Phase 4 composition: repairing a local plan
+Phase 3 keeps the proof: the new modules (`core/safety.py`, `core/pace.py`, `core/collectors/`) are standard library
+plus the Playwright page they are given, the agent's import-set test still forbids every AI module, and `complete`
+still refuses `ai_calls` ≠ 0.
+
+## Phase 6 composition: repairing a local plan
 
 **Patterns.** Exception Handling and Recovery (12): a failure is the trigger and the input. Prompt Chaining (1):
 diagnose, then patch. Reflection (4): the patch is checked by running it, not by asking the model whether it is

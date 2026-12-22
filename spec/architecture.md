@@ -105,18 +105,28 @@ person's machine. Full contract: [local-runner.md](local-runner.md); phases: [ro
   From Phase 2 the runner strips login tokens and private session data from everything it sends and logs
   (`core/redact.py`, applied on the machine), a local plan returns only its extract output, and render actions are
   refused on signed-in sites ([local-runner.md](local-runner.md) P2.1).
-- **Pacing.** The server limits local jobs per person and site (LinkedIn: one per 20 s, 80 a day), with a
-  `runner_pacing` counter changed by one conditional `UPDATE` (`services/pacing.py`).
+- **Pacing.** The server limits local jobs per person and site, with a `runner_pacing` row changed by one
+  conditional `UPDATE` (`services/pacing.py`). From Phase 3 (LinkedIn): one call per 20 s, 2000 calls and 2000
+  page loads a day (a page load is one navigation; reserved at submit, settled from the runner's reported usage),
+  and a cool-down after a LinkedIn safety page (15 min after a rate limit or captcha, 5 min after a checkpoint or
+  sign-out). Inside a call the runner paces itself (3 to 9 s, randomised, before every page action) and stops at
+  the first safety page ([local-runner.md](local-runner.md) P3.5, P3.6).
+- **Long reads.** A LinkedIn post search pass runs for minutes: callers submit with `timeout_s: 0` and follow the
+  job (`GET /v1/jobs/{id}`, SSE). sales0's contract: [sales0-integration.md](sales0-integration.md).
 - **No AI on the run path.** The agent has no AI client. Repair of a broken local plan uses AI on the server and
   ends in a draft an admin locks.
-- **Fail fast.** `runner_not_found`, `runner_offline`, `runner_busy`, `runner_lost`, `runner_needs_login` and
-  `runner_rate_limited` come back as codes; nothing waits for a machine beyond a 20 s claim window, except scheduled
-  refreshes (Phase 4).
+- **Fail fast.** `runner_not_found`, `runner_offline`, `runner_busy`, `runner_lost`, `runner_needs_login`,
+  `runner_rate_limited` and (Phase 3) `runner_session_missing`, `site_rate_limited`, `site_captcha`,
+  `site_checkpoint`, `runner_outdated` come back as codes; nothing waits for a machine beyond a 20 s claim window,
+  except scheduled refreshes (Phase 6).
 - **Code:** `services/runners.py` (registry, pairing, claim, deadlines, sign-in state), `services/pacing.py`,
   `api/routes_runner.py` (`/v1/runners`, `/v1/runner/*`), `agent/` (the CLI agent), `core/render.py`
   `render_in_context` (one render implementation for cloud and local), `core/action_plans.py`
   `ActionRunner.run_in_context` (one plan runner for cloud and local), `core/redact.py`, `core/urls.py` (the
-  same-site rule and the SSRF predicate, standard library only, shared by the server and the agent).
+  same-site rule and the SSRF predicate, standard library only, shared by the server and the agent); from Phase 3
+  `core/safety.py` (a plan's safety rules: classifier and latches), `core/pace.py` (randomised bounded waits) and
+  `core/collectors/` (vetted page readers a plan's `collect` step invokes, selectors from the plan:
+  `feed_posts` for LinkedIn post cards).
 
 ## Constraints and why
 

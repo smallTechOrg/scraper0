@@ -8,8 +8,8 @@ scraper0 is already built and is described by the other files in `spec/`.
 - **What:** scraper0 can run a browser job on a person's own machine, in a dedicated Chrome profile where that
   person is signed in, for sites that cannot be reached or acted on from GCP.
 - **Who:** people at smallTech tenants who pair a runner (`/app/runners`, `scraper0 agent`); the backends that call
-  scraper0 for them (sales0: LinkedIn lead research; content0: posting to LinkedIn and X); tenant admins who lock
-  actions and watch failures.
+  scraper0 for them (first sales0: LinkedIn post discovery, watch and research, [sales0-integration.md](sales0-integration.md);
+  later content0: posting as a LinkedIn company page); tenant admins who lock actions and watch failures.
 - **Unchanged for callers:** the `/v2/sites/{site}/actions/{action}/read|write` API. A local call adds one body
   field, `run_as`.
 
@@ -30,9 +30,18 @@ scraper0 is already built and is described by the other files in `spec/`.
       `runner_rate_limited` with no job; no token value planted in the test site appears in anything the runner
       sends or logs (tested), and a real LinkedIn job's stored result has no `ajax:`, `li_at`, `JSESSIONID` or
       `csrf` text.
-- [ ] (Phase 3) A post to LinkedIn or X runs only from an admin-locked write version; a failure names the step and
-      carries a screenshot; nothing is ever submitted twice for one idempotency key.
-- [ ] (Phase 4) A failed local action can be repaired into a new draft version, which an admin locks.
+- [ ] (Phase 3) One `search_posts` pass on the fixture returns its posts with author, text, a permalink copied
+      through "Copy link to post" and `usage.page_loads` 1, with the OS clipboard untouched; a fixture rate limit,
+      captcha, checkpoint and sign-out each stop the run at once with their own code, the posts read so far, and a
+      cool-down that refuses the next call with 429 `limit: "cooldown"`; the 2001st page load of a person's day is
+      refused with 429 `limit: "page_loads"`; on the real account one gentle pass, one activity read and one company
+      page read return content, and the stored jobs hold no `ajax:`, `li_at`, `JSESSIONID` or `csrf` text.
+- [ ] (Phase 4, sales0 repo) A sales0 discovery run on an account set to the scraper0 backend produces the same
+      kind of posts as its worker, and reacts to every error row of [sales0-integration.md](sales0-integration.md).
+- [ ] (Phase 5) A post as a LinkedIn company page runs only from an admin-locked write version, only for a page the
+      named person administers; a failure names the step and carries a screenshot; nothing is ever submitted twice
+      for one idempotency key.
+- [ ] (Phase 6) A failed local action can be repaired into a new draft version, which an admin locks.
 
 ## Out of scope
 
@@ -653,38 +662,384 @@ Revoking a removed member's runner (A49) needs a second member and is covered by
 
 ---
 
-### Phase 3: Posting to LinkedIn and X, with evidence
+### Phase 3: LinkedIn reads that sales0 needs
 
-**Goal.** content0 posts to LinkedIn and X as a named person through `…/write`, only from an admin-locked write
-version, with the existing idempotency and outcome rules, and every failure explains itself.
+**Goal.** Everything sales0's worker reads on LinkedIn can be read through `/v2` from the named person's runner:
+one keyword search pass with scrolling, "see more" and post permalinks; a person's or a company's recent posts; a
+company page as text; plus the Phase 2 reads. Paced like sales0 inside each call, stopped at the first LinkedIn
+safety page with a server-enforced cool-down, and fenced by a daily page-load budget per person, with a written
+contract sales0 can adopt ([sales0-integration.md](sales0-integration.md)).
 
-**Capabilities (4).**
-1. **Local writes.** `site_write` jobs on the runner; `write_records` unchanged. The commit rule crosses the wire:
-   the runner reports `submit_started`, waits for the server's 200, then clicks. Silence, a crash or a timeout after
-   that is 409 `outcome_unknown`; before it, 422 `action_failed`. Never retried, never queued.
-2. **Shipped write plans** as drafts: `linkedin-com` `create_post`, `x-com` `create_post` (text, optional link,
-   optional image by URL downloaded on the runner through the SSRF guard), each with a `verify` lookup that finds
-   the new post.
-3. **Error evidence.** A failed step reports its id, the reason, the page text the plan runner already quotes, a
-   screenshot and a DOM excerpt (redacted on the machine by `core/redact.py`, [local-runner.md](local-runner.md)
-   P2.1; capped), stored with the job and shown on the job page.
-4. **Write-lock safeguards.** Locking a local write version shows what it will post as whom, and a dry run that
-   stops before the commit step can be run on the admin's own runner from the dashboard.
+**Entry gate: decided** (the user, at the Phase 2 gate): LinkedIn only, X deferred; sales0 first, keeping its
+worker and gaining scraper0 as a second backend; the runner serves keyword post search, recent-activity watch and
+company page text and keeps `read_profile`, `read_company`, `search_people`; "the runner caps page loads" (2000 a
+day, admins can only tighten); posting comes later and only as a company page.
 
-**Slices (outline).** write transport (server) · agent commit handshake + evidence capture (agent) · evidence
-storage and job page (server + UI) · post plans + fake social site fixtures (data + tests) · lock/dry-run UI.
+**Capabilities (5), plus two leftovers.** Contract: [local-runner.md](local-runner.md) "Phase 3" (P3.1 to P3.14;
+A56 to A74).
+1. **Three new LinkedIn read plans** (`search_posts`, `recent_activity`, `company_page_text`), seeded as drafts,
+   whose outputs map 1:1 onto sales0's `ScrapedPost`, `raw_card` and `KeywordScrapeResult` (P3.1, P3.2).
+2. **The `feed_posts` collector and the engine services behind it:** scroll until no growth, bounded "see more",
+   "Copy link to post" through an in-page clipboard hook (the OS clipboard untouched), randomised bounded pacing,
+   partial output, long calls (P3.3, P3.4).
+3. **Safety stops:** LinkedIn's rate limit, captcha, checkpoint, sign-out and missing session as their own codes,
+   detected before and after every navigation and scroll, stopping at once with the posts read so far, and pausing
+   that person's reads on the server for 5 or 15 minutes (P3.5).
+4. **Page budget:** a page load is a navigation; 2000 a day per person on LinkedIn, reserved at submit, enforced
+   mid-call by the runner, settled from the reported `usage`, plus 20 s between calls and an error-streak fence
+   (P3.6).
+5. **Long calls and the integration contract:** `timeout_s: 0` submits, the job API polls and streams, cancels
+   reach the runner; `sales0-integration.md` (P3.7, P3.8).
 
-**Gate.** The Phase 2 gate, plus browser tests of both plans against the fake site covering success, failure before
-commit, failure after commit, and a replayed idempotency key; plus a human-run real post to a test account on each
-network, deleted afterwards.
+Also: redaction of the new outputs including each card's capped HTML (P3.9), migration `0007_page_budget` (P3.10),
+the dashboard bits (P3.12), and the leftovers: `search_people.current` collapses whitespace, X moved to "Deferred
+(not planned)" (P3.13).
 
-**How the user tests it.** Lock `create_post`; post once from the dashboard's dry run, then for real by curl with an
-`Idempotency-Key`; repeat the same key and see `replayed: true`; break a selector in a draft and see the failure's
-step and screenshot.
+**Slices.** P, K, A, S, L and U start together and build against the interfaces written in
+[local-runner.md](local-runner.md) P3.3, P3.4, P3.6, P3.8 and P3.11. What waits is running some tests: K's browser
+tests need P; A's need P; S's tests that run seeded plans need L's files; L's browser tests need P, K and A (and S
+for the journey through the app). E starts when P, K, A, S and L have landed.
+
+| Slice | Owns (only these files) | Depends on |
+|---|---|---|
+| **P. plan engine: pace, safety, budget, collect step** | `src/scraper0/core/action_plans.py`, `src/scraper0/core/safety.py` (new), `src/scraper0/core/pace.py` (new), `src/scraper0/core/collectors/__init__.py` (new), `src/scraper0/core/redact.py`, `tests/test_plan_engine_p3.py` (new), `tests/test_plan_engine_p3_browser.py` (new, `browser` marker), `tests/test_safety_rules.py` (new), `tests/test_pace.py` (new), `tests/test_redact_output.py` (new) | none |
+| **K. feed_posts collector** | `src/scraper0/core/collectors/feed_posts.py` (new), `tests/test_feed_posts.py` (new), `tests/test_feed_posts_browser.py` (new, `browser` marker) | P's `CollectEnv` and registry contract (P3.3, P3.4) |
+| **A. agent** | `src/scraper0/agent/browser.py`, `src/scraper0/agent/plans.py`, `src/scraper0/agent/loop.py`, `src/scraper0/agent/client.py`, `src/scraper0/agent/cli.py`, `README.md`, `tests/runner_fake.py`, `tests/test_agent.py`, `tests/test_agent_plans.py`, `tests/test_agent_p3.py` (new) | P (`ActionRunner` keywords, `.usage`, `LocalStop.partial`, `Redactor.output`) |
+| **S. server: budget, cool-downs, codes, long calls** | `src/scraper0/db/models.py`, `migrations/versions/0007_page_budget.py` (new), `src/scraper0/services/pacing.py`, `src/scraper0/services/runners.py`, `src/scraper0/services/site_calls.py`, `src/scraper0/services/sites.py`, `src/scraper0/api/routes_runner.py`, `src/scraper0/api/routes_v2.py`, `src/scraper0/api/routes_jobs.py`, `tests/test_pacing.py`, `tests/test_local_plans.py`, `tests/test_migrations_data.py`, `tests/test_page_budget.py` (new), `tests/test_safety_stops.py` (new), `tests/test_long_calls.py` (new) | P (`plan_level`, `nav_upper_bound`, `local_problem`, `cloud_problem`, `Redactor.output`); L's file names for seeding |
+| **L. LinkedIn plans + fixture** | `src/scraper0/site_plans/linkedin-com/search_posts.json` (new), `src/scraper0/site_plans/linkedin-com/recent_activity.json` (new), `src/scraper0/site_plans/linkedin-com/company_page_text.json` (new), `src/scraper0/site_plans/linkedin-com/read_profile.json`, `src/scraper0/site_plans/linkedin-com/read_company.json`, `src/scraper0/site_plans/linkedin-com/search_people.json`, `tests/fake_linkedin.py`, `tests/test_linkedin_plans.py`, `tests/test_local_plans_browser.py`, `tests/test_linkedin_reads_browser.py` (new, `browser` marker) | P (plan language), K (selector keys, limits), A (`LocalBrowser`) and S for its journey tests |
+| **U. dashboard** | `frontend/lib/api.ts`, `frontend/app/app/runners/page.tsx`, `frontend/app/app/sites/[site_id]/page.tsx` | the shapes of P3.5, P3.6 and P3.12 only |
+| **E. end-to-end + smoke** | `tests/test_local_reads_e2e.py` (new), `tests/smoke_local_reads.py` (new), `tests/test_local_plans_e2e.py`, `tests/smoke_local_plans.py` | P, K, A, S, L |
+
+No file appears in two slices. `spec/` and `NOTES.md` belong to the spec-writer. No slice adds a dependency:
+`pyproject.toml`, `uv.lock`, `frontend/package.json`, `tests/conftest.py`, `src/scraper0/cli.py`,
+`src/scraper0/config.py`, `src/scraper0/site_plans/__init__.py` and `src/scraper0/core/__init__.py` are not touched.
+Every other existing test file is not edited and must keep passing. No test contacts LinkedIn: every browser test
+builds its plans on the fixture's base URL and gives `LocalBrowser` `allow=lambda _url: False` with the fixture as
+the only `allow_hosts` entry, so no public address is reachable at all.
+
+**Slice P: what it builds.** P3.4 in `core/action_plans.py` (the language additions, `plan_level`,
+`nav_upper_bound`, `CollectEnv`, the goto order, `usage`, `budget_page_loads`, `pace_scale`, `rng`,
+`LocalStop.partial`, `cloud_problem` for `collect`); P3.5's detection in `core/safety.py` (`validate(spec)`,
+`Guard(spec, base_url)` with `attach(context, page)`, `detach()`, `cookie_present(context)`, `classify_url(url)`,
+`classify(page, status, context) -> (kind | "ok" | "http_error", reason)`, `check(page, context, status=None)`
+raising `LocalStop`, and the code table); `core/pace.py` (`Pacer`); `core/collectors/__init__.py` (`register`,
+`validate`, `run`); `Redactor.output` in `core/redact.py`. Tests: `tests/test_plan_engine_p3.py` (offline): each
+addition validates and each malformed form is a `PlanError` (pace bounds 499/60001/min > max, a pace step without
+bounds, an unknown safety key, a URL rule with two matchers, `minimum` > `maximum`, `inputs_one_of` naming an unknown
+input, `whitespace: "x"`, `max_chars: 0`, `page: "body"`, output `type: "dict"`, an unknown collector, three collect
+steps); `check_inputs` with `minimum`/`maximum` and `inputs_one_of` (both, neither, one); `plan_level` 1 for both
+SmartOne BLR plans and for Phase 2 plans without the additions, 2 for each addition alone; `nav_upper_bound` (1 for
+one goto, 1 for two `when` gotos with one input given, 2 with a `vars.*` goto); `cloud_problem` for a collect plan;
+every Phase 2 plan test still passes. `tests/test_safety_rules.py` (offline): the classifier's order on synthetic
+signals, row by row of sales0's `classify_page` table (429, 999, captcha marker, each URL rule, a query containing
+`login` not matching, cookie missing, login form, authwall, 404 `http_error`, 200 ok); `same_site` `domain` versus
+`origin`; the latches on fake response and navigation events (first wins; an off-site 429 ignored; 403 on
+`/voyager/api/` latched, on `/static/` not). `tests/test_pace.py`: bounds, the quarter `short`, `pace_scale`
+clamping, `scroll_steps` sums, injected `rng` gives repeatable values. `tests/test_redact_output.py`: `outer_html`
+and `*_html` keys go through `html()` (a hidden CSRF input inside a card is redacted), other keys as `value()`, a
+1 MB clean output is unchanged. `tests/test_plan_engine_p3_browser.py` (`browser`, headless Chromium, small pages
+on `http.server`): pace waits are within bounds and before each page action (timed with `pace_scale` 0.01 and a
+recording clock); `usage.page_loads` counts gotos including a failing one; a second goto past `budget_page_loads`
+1 → `LocalStop("page_budget")` with `partial`; the session cookie check (absent before the first goto →
+`runner_session_missing` with zero page loads; removed mid-run → `runner_needs_login`); a 429 on a background fetch
+latches and stops at the next check; a redirect to `/checkpoint/x` → `site_checkpoint`; a captcha iframe →
+`site_captcha`; a 403 document with `http_error: stop` → `site_http_error`, with `continue` the plan's own `expect`
+decides; `scroll` steps scroll the page; `whitespace` and `max_chars` and `page` fields; a registered test collector
+receives a working `CollectEnv` (`publish` then a stop gives `partial`); cancel during a pace stops within 300 ms.
+
+**Slice K: what it builds.** P3.3: the port of sales0's card discovery, extraction, "see more" and permalink
+capture into `core/collectors/feed_posts.py`, every selector from `env.selectors`. Tests: `tests/test_feed_posts.py`
+(offline): `validate` (a missing or extra selector key, a bad regex, a limit neither an int nor a template);
+`parse_cards` on raw dicts covering each strategy, dedupe, cap, `TextMissing` counted in `field_misses["text"]`,
+`truncated`, `card_post_urn` (one URN named, two named, a reshare), the `url` order of P3.2, `posted_relative` and
+`posted_date` against a fixed date, `raw_card` caps (20,000 characters of text and HTML, 25 links, 30 hashtags);
+`canonical_post_url` for a same-site URN link, a `/posts/` slug link, an off-site link and an `lnkd.in` link; the
+module's source contains none of the LinkedIn literals listed in P3.3. `tests/test_feed_posts_browser.py`
+(`browser`; static pages written by the test, SDUI-, URN- and listitem-shaped, a lazy column that adds cards on
+wheel events, "…more" toggles, a menu with "Save" and "Copy link to post" that calls `navigator.clipboard.writeText`
+with a same-site link or a short link; `Clipboard.prototype.writeText` spied before the hook): the scroll loop ends
+with `cap`, `no_growth` and `max_scrolls` on pages built for each; expands click only toggles and at most
+`max_expands`; permalinks: hits for same-site and short links, a card gone skipped, 3 misses in a row end it,
+"Save" never clicked, the original clipboard never called; `deadline` when `time_left` is under 60 s;
+`drift_warning` on a page with list items and no parsable post; a stop raised by `checkpoint` mid-loop leaves the
+last `publish`.
+
+**Slice A: what it builds.** P3.8's agent half: `plan_level` in claims, `budget` and `pace_scale` into
+`run_plan`, `usage` on every report, `partial` on failures, `to_plan_wire` with `Redactor.output` and the 6 MB
+trimming of P3.9, `to_partial_wire`, `--pace-scale` (honoured only for `--allow-host` sites, a warning otherwise),
+the stop hints, `page_loads` in `agent_job_done`; `README.md` gains the new actions, `--pace-scale` and "What a
+LinkedIn read does in your window". `tests/runner_fake.py` gains `plan_level`, `usage`, `partial`, a 10 MB `fail`
+cap, and `runner_outdated`. Tests: `tests/test_agent_p3.py` (offline, fake browser): a claim sends `plan_level: 2`;
+`complete` and `fail` carry `usage`; a `RenderError` with `partial` sends it, redacted (a planted cookie value in a
+post's text and in `raw_card.outer_html` never reaches the fake server's raw bodies); a 7 MB collector output is
+trimmed (largest `outer_html` first, `trimmed: true`) and a 7 MB output of a non-collect plan is
+`result_too_large`; `budget` from the job reaches `run_plan`; `--pace-scale 0.05` is used for an `--allow-host`
+site and ignored (1.0) for another; each stop code prints its hint. `tests/test_agent.py`: the import-set test also
+asserts that importing the agent modules does not load `scraper0.core.collectors.feed_posts` (loaded on a collect
+step only) and still loads none of P2.8's forbidden modules.
+`tests/test_agent_plans.py`: its fake browser accepts `budget`; every Phase 2 test passes.
+
+**Slice S: what it builds.** P3.6 (`services/pacing.py`), P3.7, P3.10 (models and migration), P3.11 and the server
+half of P3.8. Updates `tests/test_pacing.py` (the new built-ins: `Limits(20, 2000, 2000)`, `daily_page_loads`
+checks) and `tests/test_local_plans.py` (the `pacing` shape, claims with `plan_level: 2` for the seeded plans, the
+six seeded LinkedIn drafts). Tests: `tests/test_page_budget.py`: reserve with `n`, the `page_loads` refusal and its
+message, `settle` (refund, overrun charged, no report keeps all, the reserved day only), never-claimed jobs
+refunded, `daily_page_loads` `PATCH` rules (looser, 0, a boolean refused; `null` resets), concurrency (ten threads,
+`daily_page_loads` 3, `n` 1 → exactly three), the Asia/Kolkata rollover. `tests/test_safety_stops.py` (plays the
+runner over HTTP from a thread): each stop code → its `/v2` status, `safety`, `partial`, `usage`, `Retry-After`,
+`sessions` change and cool-down; the next call → 429 `limit: "cooldown"` with `cooldown_kind`; `agent login` `ok`
+clears `logout` and `session_missing` but not `captcha`; a second tenant's call for the same person is refused too;
+the error streak (4 `site_http_error` then a success → no pause; 5 in a row → `error_streak`); a level-2 job claimed
+without `plan_level` → `runner_outdated`, page loads refunded, the next job still claimed. `tests/test_long_calls.py`:
+`timeout_s: 0` answers 202 at once after every check (a paced call still 429, an offline runner still 503, both with
+no job); `GET /v1/jobs/{id}` turns an unclaimed job into `runner_offline` after the claim window with no tick; a
+`run_timeout_s` 900 plan queues `options.timeout_s` 900 and `deadline_s` 945; a `fail` body of 9 MB with `partial`
+lands, one of 11 MB is 413 and the token is checked before any of it is read; the contract curl of `search_posts`
+shows `"timeout_s": 0`. `tests/test_migrations_data.py` gains `downgrade 0006` / `upgrade head` with rows kept.
+
+**Slice L: what it builds.** P3.1's three plans and the safety, pace and leftover changes to the three Phase 2
+plans (their next drafts). `tests/fake_linkedin.py` gains (written from scratch, shaped like sales0's own fixture
+`sales0/linkedin_fixture/` and its selectors, never downloaded):
+- `/search/results/content/?keywords=…&datePosted=…&sortBy=…`: SDUI post cards in a lazy column
+  (`[data-testid="lazy-column"]`): each card a `[role="listitem"][componentkey="expanded<KEY>FeedType_FLAGSHIP_SEARCH"]`
+  holding a `[data-view-name="feed-full-update"]` with an actor block (`/in/<handle>/` link, name in
+  `[aria-hidden="true"]`, headline, "2d •"), a truncated `[data-testid="expandable-text-box"]` with a
+  `[data-testid="expandable-text-button"]` "…more" that reveals the full text, reaction and comment counts, hashtag
+  links, and a control menu `[data-view-name="feed-control-menu"]` whose `button[aria-label="Open control menu for
+  post by <Name>"]` opens a `[role="menu"]` portal with "Save", "Copy link to post" and "Not interested". "Copy link"
+  calls `navigator.clipboard.writeText(…)` with `<base>/feed/update/urn:li:activity:<N>/` for even cards and
+  `https://lnkd.in/p/<code>` for odd ones; like today's LinkedIn, a card's HTML names no URN, so every card is
+  eligible for a permalink. Keywords containing `ai trainer` give 12 posts: 4 at load, 4 more per
+  wheel gesture via a same-site `fetch('/voyager/api/search/posts?start=…')`; anything else shows "No results
+  found". `layout` `"sdui"` (default), `"urn"` (cards with `data-urn`) or `"listitem"` (no `data-view-name`).
+- `/in/williamhgates/recent-activity/all/`: 5 posts (3 by him, 2 he reacted to); `/company/microsoft/posts/`: 4;
+  `/company/microsoft/`: the company home page (about text with "Software Development", and a recent-posts section
+  that renders after the first scroll).
+- Controls, also as `POST /__control/…`: `safety("rate_limit", after=N)` (the Nth voyager call answers 429),
+  `safety("doc_999")`, `safety("captcha")` (pages get `iframe[src*="captcha"]`), `safety("checkpoint")` (gotos and
+  the next voyager call redirect to `/checkpoint/challenge/`), `safety("logout_after", N)` (after N voyager calls the
+  session ends and the page goes to `/login`), `safety("doc_403")`, `drop_cookie()` (the next response deletes
+  `li_at`), `clicks()` (every click the page saw, by element), `clipboard_calls()` (calls of the page's original
+  `Clipboard.prototype.writeText`, spied before any hook), `reset()`.
+
+Tests: `tests/test_linkedin_plans.py` (offline): the six plans validate, pass `local_problem`, fail
+`cloud_problem`, have `plan_level` 2, the P2.10 sign-in descriptor, `pace == {"min_ms": 3000, "max_ms": 9000}`, the
+exact `safety` block of P3.5, `http_error` per P3.1, inputs and bounds of P3.1 (80/20/40/15 and 15/20/40), the
+search URL for `a&b #c`, `date_posted` and `sort` encoded; `static_goto_urls` and `nav_upper_bound` 1 for each;
+`recent_activity` refuses both and neither input; the selectors of both collect steps equal sales0's values (a table
+in the test, copied once); `search_people.current` has `whitespace: "collapse"`; no fixed wait over 2 s; every
+Phase 2 assertion kept. `tests/test_local_plans_browser.py`: updated for the safety block (the challenge page is now
+`site_checkpoint`, not `runner_needs_login`) and `pace_scale` 0.01; everything else as Phase 2.
+`tests/test_linkedin_reads_browser.py` (`browser`, `LocalBrowser` with `pace_scale` 0.01 on a temporary profile,
+`allow` denying everything and the fixture as `allow_hosts`): `search_posts` with `max_posts` 8, `max_permalinks`
+4 → 8 posts with names, profile URLs, full texts after "see more", `link_kind`, 2 URN permalinks and 2
+`raw_card.copied_url` short links, `stop_reason` `cap`, `usage.page_loads` 1, `clicks()` only on toggles, triggers,
+"Copy link to post" (never "Save"), `clipboard_calls()` 0; `max_posts` 80 → 12 posts and `no_growth`; other
+keywords → `no_results`; each layout; `recent_activity` for the profile (5 posts, `activity_url`) and the company (4);
+`company_page_text` (text containing "Software Development", the lazy section's text included, ≤ 20,000
+characters); `search_people.current` on one line; each control → its stop code with `partial` (rate limit after 2
+calls → posts of the first wheel), `drop_cookie` → `runner_session_missing` with `usage.page_loads` 0; none of the
+fixture's token values in any `PlanWire`, partial or failure report; and the full journey through the app
+(`TestClient`, the real agent loop, `LocalBrowser`): the six plans locked on a fixture-based site, `search_posts`
+with `timeout_s: 0` → 202 → the job's result; a captcha → 503 `site_captcha`, then 429 `cooldown`.
+
+**Slice U: what it builds.** P3.12. No dependency is added; the gate is lint, type-check and build (A19).
+
+**Slice E: what it builds.**
+- `tests/test_local_reads_e2e.py` (offline: `TestClient`, the real agent loop, a fake browser returning canned
+  feed runs with a planted cookie value in a post's text and in `raw_card.outer_html`): lock the seeded
+  `search_posts`; `timeout_s: 0` → 202; poll `GET /v1/jobs/{id}` → `succeeded` with posts, `usage.page_loads` 1,
+  the planted value redacted everywhere (`data`, `partial`, events); a canned `site_rate_limited` with partial
+  posts → the job's `error_code`, `result.partial.output.posts`, `result.safety.cooldown_until`; the next submit →
+  429 `cooldown` with `Retry-After`; `GET /v1/runners` shows `pacing.linkedin-com.cooldown`; with the clock moved
+  past it → 202 again; page budget: `daily_page_loads` 2 through `PATCH`, two calls → the third 429 `page_loads`.
+  `tests/test_local_plans_e2e.py`: its fake browser accepts `budget` and returns `usage`; every Phase 2 assertion
+  kept.
+- `tests/smoke_local_reads.py` (a plain script like `tests/smoke_local_plans.py`; a temporary SQLite database and
+  free ports only, never the dev database or port 5001): `scraper0 migrate`, `create-tenant`, `create-api-key`,
+  `create-runner-pairing`; `tests/fake_linkedin.py --autologin` as a child process; a site at the fixture's base
+  URL with the six plans created from the shipped JSON (`run_on: local`), locked, and pacing set to a 3 s interval
+  and 12 page loads a day through the service functions; `scraper0 serve`; `scraper0 agent pair`, `agent login …
+  --headless --browser chromium --allow-host 127.0.0.1:<fixture port>` (exit 0), then `agent run --headless --browser
+  chromium --long-poll --pace-scale 0.02 --allow-host …` in the background, all with a temporary `--home`. Over HTTP
+  with the API key: `search_posts` (`keywords` "ai trainer", `max_posts` 6, `max_permalinks` 2, `timeout_s` 0) →
+  202, polled to `succeeded`: 6 posts with author and text, one `/feed/update/urn:li:activity:` permalink, one
+  `lnkd.in` `copied_url`, `usage.page_loads` 1, fixture `clipboard_calls` 0; after the interval `recent_activity`
+  (`profile` williamhgates) → 5 posts; `company_page_text` (`microsoft`) → text with "Software Development";
+  `control/safety rate_limit after=1` then `search_posts` → 503 `site_rate_limited` with partial posts; the next call
+  → 429 `limit: "cooldown"` and a `Retry-After` header; the cool-down cleared through the service function;
+  `captcha` → 503 `site_captcha`; cleared; `checkpoint` → 503 `site_checkpoint`; cleared; `drop_cookie` → 503
+  `runner_session_missing`; `agent login` again; calls until the 12 page loads are spent → 429 `limit:
+  "page_loads"`. The server log has a `runner_job_done` line per job; `GET /v1/jobs/{id}` of every job contains none
+  of the fixture's token values. Prints `SMOKE OK` and exits 0, or exits 1 naming the step; always stops its child
+  processes. `tests/smoke_local_plans.py`: its agent runs with `--pace-scale 0.01` (the Phase 2 plans now pace) and
+  every Phase 2 assertion is kept.
+
+**Gate (all must pass, run from the repo root).** No AI on any path, so no LLM key is needed. Every command uses a
+scratch database and free ports; none touches the root session's API on port 5001 or its dev database.
+
+```bash
+# 1. migrations on a fresh database, both directions, and no drift
+GATE_DIR="$(mktemp -d)"
+DB="sqlite:///$GATE_DIR/gate.db"
+SCRAPER0_ENV=test SCRAPER0_DATABASE_URL="$DB" uv run alembic upgrade head
+SCRAPER0_ENV=test SCRAPER0_DATABASE_URL="$DB" uv run alembic check
+SCRAPER0_ENV=test SCRAPER0_DATABASE_URL="$DB" uv run alembic downgrade 0006
+SCRAPER0_ENV=test SCRAPER0_DATABASE_URL="$DB" uv run alembic upgrade head
+
+# 2. lint and the offline suite: no new failures (the six known ones, A37, deselected, so this must exit 0;
+#    all six fail the same way on main and are not caused by this work)
+uv run ruff check src tests
+uv run pytest -q \
+  --deselect tests/test_api.py::test_api_keys_and_isolation \
+  --deselect tests/test_api.py::test_refresh_items_and_change_feed \
+  --deselect tests/test_api.py::test_ai_unavailable_is_reported_not_silent \
+  --deselect tests/test_api.py::test_sse_stream_and_cancel \
+  --deselect tests/test_api.py::test_sources_and_tick \
+  --deselect tests/test_api.py::test_sse_accepts_tenant_query_param
+uv run pytest -q tests/test_plan_engine_p3.py tests/test_safety_rules.py tests/test_pace.py \
+  tests/test_redact_output.py tests/test_feed_posts.py tests/test_agent_p3.py tests/test_page_budget.py \
+  tests/test_safety_stops.py tests/test_long_calls.py tests/test_linkedin_plans.py tests/test_local_reads_e2e.py \
+  tests/test_pacing.py tests/test_local_plans.py tests/test_migrations_data.py      # named: must pass
+
+# 3. real Chromium: the new browser tests, then every browser test (Phases 1 and 2 included)
+uv run playwright install chromium
+uv run pytest -q -m browser tests/test_plan_engine_p3_browser.py tests/test_feed_posts_browser.py \
+  tests/test_linkedin_reads_browser.py tests/test_local_plans_browser.py
+uv run pytest -q -m browser
+
+# 4. live servers on scratch databases and free ports, documented commands, content asserted
+uv run python tests/smoke_local_runner.py          # must print SMOKE OK
+uv run python tests/smoke_local_plans.py           # must print SMOKE OK
+uv run python tests/smoke_local_reads.py           # must print SMOKE OK
+
+# 5. frontend
+cd frontend && npm ci && npm run lint && npx tsc --noEmit && npm run build
+```
+
+Postgres, required whenever one can be started (either method of the Phase 1 gate; if neither is possible the
+gate report says so): the Phase 1 Postgres commands (the suite with the six deselects), plus on `scraper0_mig`
+after `upgrade head` and `check`:
+
+```bash
+SCRAPER0_ENV=test SCRAPER0_DATABASE_URL=postgresql+psycopg://scraper0:pw@127.0.0.1:55432/scraper0_mig \
+  uv run alembic downgrade 0006
+SCRAPER0_ENV=test SCRAPER0_DATABASE_URL=postgresql+psycopg://scraper0:pw@127.0.0.1:55432/scraper0_mig \
+  uv run alembic upgrade head
+```
+
+(the suite's Postgres pass runs `tests/test_page_budget.py`'s concurrency test on Postgres). No infrastructure
+changes: no new cloud resource, nothing under `deploy/` or `.github/workflows/`; `0007` runs at start-up as every
+migration does.
+
+**How the user tests it.** The root session runs this on the user's real, signed-in LinkedIn account, **gently**:
+one keyword, small limits, one call at a time. Safety stops are shown only on the fake site, never provoked on
+LinkedIn. The API stays on `http://127.0.0.1:5001` with the dev database (restarted after the build, so migration
+`0007` runs and the new drafts are seeded), the dashboard on `http://localhost:3000`. Do not use Ctrl-C on anything
+but the agent.
+
+1. **Update the runner.** Stop `uv run scraper0 agent run` (Ctrl-C) and start it again from the updated checkout:
+   `uv run scraper0 agent run`. **Local runners** shows it online and `linkedin-com: signed in` with "0 / 2000 page
+   loads today". (If it says signed out: stop it, `uv run scraper0 agent login linkedin-com`, start it again.)
+2. **Lock the drafts.** **Sites** → `linkedin-com`: the new `search_posts`, `recent_activity` and
+   `company_page_text` (version 1) and the next drafts of `read_profile`, `read_company` and `search_people` (they
+   gained pace and the safety rules). Lock each. The site page shows "20 s between reads, 2000 page loads per person
+   per day".
+3. **Copy something to your clipboard** (any text in a note), to check later that the runner never touches it.
+4. **One gentle search pass.** **Local runners** → **Test your runner** → `search_posts`: `keywords` "hiring ai
+   trainer", `date_posted` past-week, `max_posts` 5, `max_scrolls` 2, `max_expands` 5, `max_permalinks` 2. Watch the
+   runner's Chrome window: one search page; two slow scrolls a few seconds apart; a few "…more" clicks; at most two
+   "…" menus opened, "Copy link to post" pressed and each menu closed; nothing else clicked. It takes one to three
+   minutes; the card keeps following the job. Expected: up to 5 posts with author names, headlines and full texts;
+   `stop_reason`; `usage.page_loads` 1; `permalinks_found` up to 2 (an `lnkd.in` link in `raw_card.copied_url` is
+   the expected form today). Paste your clipboard: it still holds your text.
+5. **Your own recent activity.** Wait 20 s, then `recent_activity` with `profile` = your own profile URL,
+   `max_posts` 5, `max_scrolls` 1: your recent posts (and posts you reacted to), no menu opened.
+6. **One company page.** Wait 20 s, then `company_page_text` with `company` = `microsoft` (or your company): the
+   page's text, a title, the URL.
+7. **By curl, asynchronously** (an API key from **API keys**):
+   ```bash
+   curl -sS -X POST "http://127.0.0.1:5001/v2/sites/linkedin-com/actions/search_posts/read" \
+     -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+     -d '{"input": {"keywords": "hiring ai trainer", "max_posts": 3, "max_scrolls": 1, "max_expands": 3,
+          "max_permalinks": 0}, "run_as": "<your sign-in email>", "timeout_s": 0}'
+   ```
+   Expected: 202 with a `job_id` at once. `curl -sS "http://127.0.0.1:5001/v1/jobs/<job_id>" -H "X-API-Key: $KEY"`
+   every few seconds shows `progress` (`scrolls`, `cards`) and then `succeeded` with `result.data.posts` and
+   `result.usage`. Running the same call again at once answers 429 `runner_rate_limited` with a `Retry-After`.
+8. **Nothing secret left the machine.** For each job above,
+   `curl -sS "http://127.0.0.1:5001/v1/jobs/<job_id>" -H "X-API-Key: $KEY" | grep -Ei 'ajax:|li_at|jsessionid|csrf'`
+   prints nothing.
+9. **The budget moved.** **Local runners** shows the page loads today grown by exactly one per call that ran
+   (four from steps 4 to 7; the refused repeat in step 7 counted nothing).
+10. **Safety stops, on the fake site only.** `uv run python tests/smoke_local_reads.py` prints each step: a rate
+    limit, a captcha, a checkpoint and a missing session each stopping the pass with its own code and the posts read
+    so far, the cool-down refusing the next call, and the page budget running out; ends with `SMOKE OK`.
+11. **Watch for** (A52, A62): a LinkedIn security check, a captcha or anything a normal window would not get: stop
+    the agent at once (Ctrl-C); the run itself should already have stopped with `site_checkpoint` or `site_captcha`
+    and **Local runners** shows "paused until …". A pass that returns posts with empty authors or texts, or
+    `drift_warning: true`, is a selector finding: the selectors are in
+    `src/scraper0/site_plans/linkedin-com/search_posts.json` (`selectors`), an edited file becomes the next draft
+    on the next server start, and an admin locks it.
+
+Labelled stubs, not bugs: the **Queue while offline** switch and the **Failures and repair** card ("Coming soon").
 
 ---
 
-### Phase 4: Learn from failures, repair, and judicious queuing
+### Phase 4: sales0 adopts scraper0 as a second LinkedIn backend (sales0 repo)
+
+**Goal.** A sales0 LinkedIn account can be set to the `scraper0` backend; its discovery, watch and company research
+then run through scraper0 on the account owner's runner, with sales0's caps, triage and review flow unchanged. The
+laptop worker keeps working for every other account; it is deprecated once the scraper0 backend has carried real
+runs.
+
+**Built in the sales0 repo, not here.** The PR and its tests are described in
+[sales0-integration.md](sales0-integration.md) "Phase 4". scraper0 changes only if the PR finds a contract gap,
+which then becomes a scraper0 change with its own spec entry.
+
+**Gate (in sales0).** Its suite with a fake scraper0 covering every row of the reaction table; one live keyword on
+a real account through the scraper0 backend, gently, as in Phase 3's human test.
+
+**How the user tests it.** In sales0's Setup, switch one LinkedIn account to scraper0 (`run_as` = the owner's
+scraper0 email), press Run now with one keyword, and see the posts in the review inbox; scraper0's **Local runners**
+shows the page loads it spent.
+
+---
+
+### Phase 5: Posting as a LinkedIn company page for content0, with evidence
+
+**Goal.** content0 posts to a LinkedIn **company page** through `…/write`, acting as the page, from the runner of a
+person who administers that page, only from an admin-locked write version, with the existing idempotency and
+outcome rules; and reads the page's scheduled posts and does other page-admin operations. Personal posts are not
+planned.
+
+**Capabilities (outline; specified when the phase starts).**
+1. **Local writes.** `site_write` jobs on the runner; `write_records` unchanged. The commit rule crosses the wire:
+   the runner reports `submit_started`, waits for the server's 200, then clicks. Silence, a crash or a timeout after
+   that is 409 `outcome_unknown`; before it, 422 `action_failed`. Never retried, never queued.
+2. **The page and the person.** The caller names the page (company slug or numeric id) and `run_as`; the plan
+   first checks in the page-admin view that the person is an admin of that page (else `not_page_admin`, nothing
+   done). A `list_admin_pages` lookup returns the pages the person administers.
+3. **Shipped plans** as drafts on `linkedin-com`: `create_company_post` (text, optional link, optional image by URL
+   downloaded on the runner through the SSRF guard; a `verify` lookup finds the new post),
+   `list_scheduled_posts` (the page's scheduled posts), and the page-admin operations content0 asks for (for
+   example rescheduling or deleting a scheduled post), each with Phase 3's pace and safety rules.
+4. **Error evidence.** A failed step reports its id, the reason, the quoted page text, a screenshot and a DOM
+   excerpt (redacted on the machine, capped), stored with the job and shown on the job page.
+5. **Write-lock safeguards.** Locking a local write version shows what it will post as which page, and a dry run
+   that stops before the commit step can be run on the admin's own runner.
+
+**Gate.** The Phase 3 gate, plus browser tests of the plans against a fake company-admin site (success, not an
+admin, failure before commit, failure after commit, a replayed idempotency key); plus a human-run real post to a
+test company page the user administers, deleted afterwards.
+
+**How the user tests it.** Lock `create_company_post`; dry-run it from the dashboard; post once for real by curl
+with an `Idempotency-Key` and the page's slug; repeat the key and see `replayed: true`; name a page you do not
+administer and see `not_page_admin`; list the page's scheduled posts.
+
+---
+
+### Phase 6: Learn from failures, repair, and judicious queuing
 
 **Goal.** A local action that breaks is diagnosed and repaired through the existing draft → lock flow, and scheduled
 work survives a closed laptop.
@@ -702,7 +1057,7 @@ work survives a closed laptop.
 **Slices (outline).** failure grouping (server + UI) · repair graph (server, AI) · dry-run job type (server + agent)
 · queue policy (server: sources, tick, deadlines).
 
-**Gate.** The Phase 3 gate, plus `uv run pytest -q -m llm tests/test_local_repair.py` against router0 with the key
+**Gate.** The Phase 5 gate, plus `uv run pytest -q -m llm tests/test_local_repair.py` against router0 with the key
 from `.env` (a plan with a deliberately broken target is repaired into a draft whose dry run passes on the fake
 site), plus queue tests (a queued refresh is claimed when the runner returns, and fails at its deadline).
 
@@ -710,8 +1065,19 @@ site), plus queue tests (a queued refresh is claimed when the runner returns, an
 proposed draft and its dry-run preview, lock it, and run again. Schedule a local refresh, stop the agent, start it
 an hour later and see the refresh run.
 
-**Deferred beyond these phases (would need infrastructure or a separate decision):** a bucket for screenshots;
-push transport (websocket or Pub/Sub) if polling latency ever matters; a packaged desktop app; Windows support.
+---
+
+## Deferred (not planned)
+
+- **X (`x-com`), reads and writes** (the user, 2026-12-23: "we don't need X right now, we should focus on
+  LinkedIn"). Nothing in Phases 3 to 6 builds for X; the plan language, pacing, safety rules and runner are
+  site-generic, so X would be new plan files, a fixture and its own safety block, specified when it is decided.
+- **Posting to LinkedIn as a person** (the user: "we don't really need a way to post as person"). Phase 5 posts as
+  a company page only.
+- **sales0's `layout_sample`** (a cleaned copy of the result page when a pass drifts): not returned by
+  `search_posts` in Phase 3 (A70).
+- **Infrastructure or a separate decision:** a bucket for screenshots; push transport (websocket or Pub/Sub) if
+  polling latency ever matters; a packaged desktop app; Windows support.
 
 **Deferred follow-ups found by the Phase 1 audits:**
 - **Redirect guard on the cloud renderer.** `core/render.py` `Renderer` (the pre-existing cloud path) guards
@@ -736,3 +1102,12 @@ push transport (websocket or Pub/Sub) if polling latency ever matters; a package
   lock check of P2.3 keeps a locked version and its action from disagreeing.
 - **Redaction gaps:** double-encoded query values and secret-looking path segments are not covered by
   [P2.1](local-runner.md#p21-what-leaves-the-machine-redaction).
+
+**Deferred follow-ups recorded by the Phase 3 spec:**
+- **Counting scrolls as page loads** (stricter than sales0's unit, A57), only if LinkedIn shows strain at sales0's
+  volume; a change in `services/pacing.py` and `usage`, not in the wire.
+- **The clipboard hook is detectable** by a page script that inspects `navigator.clipboard` (as in sales0); a
+  CDP-level copy interception would hide it, if the human gate or later runs show a reason.
+- **Fail fast on a busy runner** (refuse a submit at once when the person's runner already runs a job, instead of
+  a 20 s claim wait): useful with ten-minute calls, but it changes Phase 2 behaviour; callers keep one call in
+  flight per person meanwhile (A64).

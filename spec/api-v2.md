@@ -194,13 +194,21 @@ POST /v2/sites/example-com/actions/render_page/read
   has a sign-in. Rules: [local-runner.md](local-runner.md) P2.3 and P2.5.
 - **`base_url`** on `POST /v2/sites` is strict (Phase 2): two addresses pasted together, an empty port or a host
   without a real top-level name are 422 `invalid_input` ([local-runner.md](local-runner.md) P2.9).
-- Local writes are Phase 3 ([roadmap.md](roadmap.md)).
+- **LinkedIn reads for sales0** (Phase 3): `search_posts`, `recent_activity` and `company_page_text` are local
+  plan actions like the above; a call may run for minutes (submit with `"timeout_s": 0`, then follow
+  `GET /v1/jobs/{id}`), a success adds `usage` (`page_loads`, `scrolls`, `expands`, `menus`), and a failure may
+  carry `safety` and `partial`. `pacing` gains `daily_page_loads`. Contract: [local-runner.md](local-runner.md)
+  "Phase 3"; for sales0: [sales0-integration.md](sales0-integration.md).
+- Local writes are Phase 5, posting as a LinkedIn company page ([roadmap.md](roadmap.md)).
 
 ## Errors (v2 codes)
 
 `site_not_onboarded`, `action_not_available`, `action_exists`, `invalid_input`, `action_failed`, `outcome_unknown`,
 `forbidden`, `unauthenticated`. Local actions add `runner_not_found` (404), `runner_offline`, `runner_busy`,
-`runner_lost`, `runner_needs_login` (503) and `runner_rate_limited` (429, no job). A local `action_failed` (422)
+`runner_lost`, `runner_needs_login` (503) and `runner_rate_limited` (429, no job; Phase 3 adds `limit` values
+`page_loads` and `cooldown`). Phase 3 adds the 503 codes `runner_session_missing`, `site_rate_limited`,
+`site_captcha`, `site_checkpoint` and `runner_outdated`, and the reason `site_http_error`
+([local-runner.md](local-runner.md) P3.5). A local `action_failed` (422)
 carries a `reason`: a runner code (`url_blocked`, `off_site_redirect`, `render_failed`, `job_timeout`,
 `browser_unavailable`, `result_too_large`, `unsupported_job`, `invalid_result`, `cancelled`, and for plans
 `plan_failed`, `invalid_plan`) with a `job_id`, or one of `invalid_render_options`, `plan_not_local`,

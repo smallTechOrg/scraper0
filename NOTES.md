@@ -223,3 +223,31 @@ slices, gate and human test: `spec/roadmap.md` "Phase 2".
 - **Google sign-in blocked in the runner's Chrome.** Symptom: "Couldn't sign you in — This browser or app may not be secure" on "Continue with Google". Cause: Playwright-driven Chrome. Fix: `agent login` signs in through a plain Chrome on the same profile with Playwright's keychain switches. Lesson: any flow where a person signs in by hand must not run under automation; the build's fake LinkedIn could never show this.
 - **Selectors written from knowledge failed on the real site** (no `h1`, generated classes). Fixed at the gate by inspecting the real pages and anchoring on `data-testid` / `componentkey` / structure. Lesson: for a third-party site, budget a live selector pass at the gate; the synthetic fixture proves the engine, not the selectors.
 - A plan file's fixed waits are capped at 2 s by a test; a 2.5 s settle had to come down to 2 s.
+
+## Local runner: Phase 3 specified, roadmap re-planned (2026-12-23, SMA-187)
+
+Spec only; nothing of Phase 3 is built yet. Contract: `spec/local-runner.md` "Phase 3" (P3.1 to P3.14, A56 to A74);
+slices, gate and human test: `spec/roadmap.md` "Phase 3"; sales0's contract: `spec/sales0-integration.md`.
+
+- **The user's decisions at the Phase 2 gate:** LinkedIn only (X moved to "Deferred (not planned)"); sales0 first,
+  keeping its laptop worker and gaining scraper0 as a second backend (Phase 4, in the sales0 repo); posting later
+  and only as a LinkedIn company page the person administers (Phase 5); learn/repair/queue moves to Phase 6.
+- **New reads:** `search_posts` (one pass: keyword, date filter, sort; scroll, "see more", "Copy link to post"),
+  `recent_activity`, `company_page_text`. Outputs are sales0's `ScrapedPost`/`raw_card`/`KeywordScrapeResult`, field
+  for field; pass planning, triage and merging stay in sales0.
+- **Collector, not steps:** post cards are read by `core/collectors/feed_posts.py`, ported from sales0's live-proven
+  scraper; every selector is in the plan JSON and the module holds no LinkedIn literal (a test scans it). The
+  engine gives it pace, safety checks, deadline and usage counters.
+- **Page load = one navigation** (sales0's unit). LinkedIn: 20 s between calls, 2000 page loads and 2000 calls a
+  day per person, reserved at submit and settled from the runner's `usage`. Scrolls, "see more" and menus are
+  capped per call and reported, not counted.
+- **Safety stops** (sales0's `detection.py` as a plan `safety` block): `site_rate_limited`, `site_captcha`,
+  `site_checkpoint`, `runner_needs_login`, `runner_session_missing`, 503 with the posts read so far; the server
+  pauses that person's site for 15 min (rate limit, captcha) or 5 min (checkpoint, sign-out). sales0's
+  `architecture.md` says 60/15 but its `config.py` defaults are 15/5; the spec follows the code.
+- **Long calls:** `timeout_s: 0` submits; `GET /v1/jobs/{id}` now enforces deadlines when polled. One call in
+  flight per person (a runner runs one job at a time).
+- **Short links:** LinkedIn's "Copy link to post" now copies `lnkd.in/p/…`; the runner never follows it (no
+  off-site request from the person's machine) and returns it in `raw_card.copied_url` for sales0 to resolve.
+- **Old agents** are refused level-2 plans at claim (`runner_outdated`), so no checkout can run a LinkedIn plan
+  while ignoring its pace and safety rules. Migration `0007_page_budget`.
