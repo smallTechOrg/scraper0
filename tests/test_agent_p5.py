@@ -698,7 +698,7 @@ def test_download_image_is_guarded_typed_capped_and_kept_under_home_tmp(images, 
     with pytest.raises(PlanError) as e:
         b.download_image(images.url + "/big.png", max_bytes=1000)
     assert "over" in str(e.value)
-    assert sorted(p.name for p in (tmp_path / "home" / "tmp").iterdir()) == [path.rsplit("/", 1)[1]]
+    assert sorted(p.name for p in (tmp_path / "home" / "tmp").iterdir()) == [os.path.basename(path)]
     b._forget_downloads()                           # the run's end
     assert list((tmp_path / "home" / "tmp").iterdir()) == []
     blocked = LocalBrowser(tmp_path / "home2" / "profile", allow=lambda _u: False)     # no --allow-host
