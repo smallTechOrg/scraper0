@@ -2990,8 +2990,9 @@ P5.4, P5.6, P5.11 and P5.13).
 
 `scraper0 agent app` is the agent as the desktop app's engine (`agent/app.py`; the shell is `desktop/`, see docs/runner-app.md). One JSON object per line:
 
-- **Commands (stdin):** `{"id", "cmd"}` with `cmd` one of `state`, `pair` (`code`), `unpair`, `pause`, `resume`, `sign_in` (`site`), `sign_in_done`, `watch`, `quit`. The end of stdin is `quit`.
-- **Answers (stdout):** `{"type": "reply", "id", "ok", "error"?}`, and `{"type": "state", …}` whenever the state changes: `phase` (`starting`, `unpaired`, `ready`, `working`, `paused`, `signing_in`, `offline`, `chrome_missing`, `update_required`, `revoked`, `error`), `runner`, `job`, `recent`, `sites`, `attention`, `paused`. The runner token is in neither.
+- **Commands (stdin):** `{"id", "cmd"}` with `cmd` one of `state`, `pair` (`code`), `unpair`, `pause`, `resume`, `sign_in` (`site`), `sign_in_done`, `watch`, `hide`, `quit`. The end of stdin is `quit`.
+- **Answers (stdout):** `{"type": "reply", "id", "ok", "error"?}`, and `{"type": "state", …}` whenever the state changes: `phase` (`starting`, `unpaired`, `ready`, `working`, `paused`, `signing_in`, `offline`, `chrome_missing`, `update_required`, `revoked`, `error`), `runner`, `job`, `recent`, `sites`, `attention`, `paused`, `window` (`hidden`, `shown`). The runner token is in neither.
 - **Pairing, unpairing and signing in happen between jobs**, with the runner's Chrome closed: a running job is finished first. **Pause** also finishes the running job, and lasts until `resume`, over restarts.
+- **The runner's Chrome stays minimised** (`LocalBrowser(hidden=True)`) until `watch`, and again after `hide` or a restart; on macOS its app is hidden too, so the keyboard stays with the app in use. Signing in always shows it. `scraper0 agent run` shows its window as before.
 - **Quit** stops the running job, reports it as `plan_failed` ("the runner was stopped on the person's computer…") and closes Chrome.
 - `GET /v1/runner/me` also answers the runner's `sessions` and `pacing`, which the app shows.

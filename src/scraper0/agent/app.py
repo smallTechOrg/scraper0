@@ -121,7 +121,7 @@ class RunnerApp:
         self._refreshed = 0.0
         self.state: dict = {"type": "state", "version": __version__, "phase": "starting", "detail": None,
                             "server_url": server_url, "runner": None, "paused": self._pause_flag().exists(),
-                            "job": None, "recent": self._load_recent(), "sites": {}, "attention": None,
+                            "window": "hidden", "job": None, "recent": self._load_recent(), "sites": {}, "attention": None,
                             "sign_in_error": None}
         self._thread = threading.Thread(target=self._supervise, name="runner-app", daemon=True)
 
@@ -259,6 +259,14 @@ class RunnerApp:
         if browser is None:
             return self.reply(cid, "The runner's Chrome is not open right now.")
         browser.show()
+        self.update(window="shown")
+        self.reply(cid)
+
+    def cmd_hide(self, cid, _msg) -> None:
+        browser = self._browser
+        if browser is not None:
+            browser.hide()
+        self.update(window="hidden")
         self.reply(cid)
 
     def cmd_quit(self, cid, _msg) -> None:
@@ -366,7 +374,7 @@ class RunnerApp:
             if browser is not None:
                 browser.close()
             client.close()
-            self.update(job=None)
+            self.update(job=None, window="hidden")       # the next Chrome opens hidden
 
     def _rejected(self, e: AgentAuthError) -> float:
         if e.code == "agent_upgrade_required":
@@ -446,7 +454,7 @@ class RunnerApp:
 
     def _chrome_browser(self):
         from scraper0.agent.browser import LocalBrowser
-        return LocalBrowser(store.profile_dir(self.home), browser="chrome")
+        return LocalBrowser(store.profile_dir(self.home), browser="chrome", hidden=True)
 
     @staticmethod
     def _installed_chrome() -> bool:

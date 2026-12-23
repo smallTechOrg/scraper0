@@ -133,7 +133,8 @@ function statusCard() {
       : (state.detail || text) && el("p", { class: "soft wrap" }, state.detail || text),
     state.paused && job && el("p", { class: "soft small" }, "Pauses when this job is done."),
     el("div", { class: "row" },
-      canWatch && button("Watch live", () => act("watch")),
+      canWatch && (state.window === "shown" ? button("Hide browser", () => act("hide"))
+        : button("Watch live", () => act("watch"))),
       state.phase !== "signing_in" && (state.paused ? button("Resume", () => act("resume"), { class: "primary" })
         : button("Pause", () => act("pause")))),
     notice && el("p", { class: "error", role: "alert" }, notice));

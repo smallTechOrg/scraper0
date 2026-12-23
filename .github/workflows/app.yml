@@ -6,6 +6,8 @@ on:
   pull_request:
     paths:
       - desktop/**
+      - tests/hidden_chrome.py
+      - tests/test_hidden_window.py
       - src/scraper0/agent/**
       - src/scraper0/core/**
       - pyproject.toml
@@ -38,6 +40,11 @@ jobs:
       - run: uv python install 3.12
       - run: uv sync --frozen
       - run: uv run python desktop/check_version.py "${{ github.ref_type == 'tag' && github.ref_name || '' }}"
+      - name: Read pages in a hidden Chrome window
+        env: { PYTHONPATH: tests, WINDOW_TESTS: "1" }
+        run: >-
+          uv run pytest -q -p hidden_chrome -m browser tests/test_hidden_window.py
+          tests/test_linkedin_reads_browser.py
       - name: Package the runner
         run: >-
           uv run --with pyinstaller==6.16.0 pyinstaller --noconfirm --distpath desktop/engine/dist

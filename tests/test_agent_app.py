@@ -34,6 +34,9 @@ class FakeBrowser:
     def show(self):
         self.shown += 1
 
+    def hide(self):
+        self.shown -= 1
+
     def render(self, url, timeout_s=75, block_resources=True):
         return RenderResult(html="<html></html>", final_url=url, json_responses=[], requests=[])
 
@@ -126,7 +129,9 @@ def test_a_job_shows_while_it_runs_and_stays_in_the_list(h):
     h.server.add_job(plan_job(action="search_posts", input={"keywords": "hiring ai trainer", "handle": "x1"}))
     state = h.until(lambda s: s["job"] and s["job"]["note"] and "2 posts" in s["job"]["note"])
     assert state["phase"] == "working" and state["job"]["title"] == "Searching posts: hiring ai trainer"
-    assert h.do("watch")["ok"] and h.browsers[0].shown == 1
+    assert state["window"] == "hidden"
+    assert h.do("watch")["ok"] and h.browsers[0].shown == 1 and h.state["window"] == "shown"
+    assert h.do("hide")["ok"] and h.browsers[0].shown == 0 and h.state["window"] == "hidden"
     h.hold.set()
     state = h.until(lambda s: s["phase"] == "ready" and s["recent"])
     [row] = state["recent"]
