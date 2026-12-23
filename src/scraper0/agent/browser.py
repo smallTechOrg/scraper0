@@ -469,6 +469,71 @@ class _Worker:
         self.driver_pid: int | None = None
         self.browser_pids: set[int] = set()
         self.blocked_nav: list[str] = []
+        self.tab = None                   # the runner's own tab, reused by every job (see _GuardedContext)
+        self.tab_busy = False
+
+
+_IDLE_HTML = ("<!doctype html><title>scraper0 runner · idle</title><body style=\"font:15px system-ui;margin:3em;"
+              "color:#444\"><h2>scraper0 runner</h2><p>Waiting for the next job. Jobs run in this tab, so the window "
+              "never jumps in front of what you are doing.</p><p>You can minimise this window or move it to another "
+              "desktop: jobs keep running. Closing it ends the current job; the next one opens it again.</p></body>")
+
+
+class _ReusedTab:
+    """The runner tab as a job sees it. Opening a new tab brings Chrome to the front (macOS activates the app), so
+    every job runs in the same tab instead. What a job registers on the tab (listeners, routes) is removed when it
+    "closes" the tab, which then goes back to an idle page (stopping the job's scripts) and waits for the next job.
+    Anything else is the real Page's."""
+    def __init__(self, w: _Worker, page):
+        self._w, self._page = w, page
+        self._listeners: list[tuple[str, object]] = []
+        self._routes: list[tuple[object, object]] = []
+
+    def __getattr__(self, name):
+        return getattr(self._page, name)
+
+    def on(self, event, handler):
+        self._listeners.append((event, handler))
+        return self._page.on(event, handler)
+
+    def once(self, event, handler):
+        self._listeners.append((event, handler))
+        return self._page.once(event, handler)
+
+    def remove_listener(self, event, handler):
+        self._listeners = [(e, h) for e, h in self._listeners if not (e == event and h is handler)]
+        return self._page.remove_listener(event, handler)
+
+    def route(self, url, handler, *args, **kwargs):
+        self._routes.append((url, handler))
+        return self._page.route(url, handler, *args, **kwargs)
+
+    def unroute(self, url, handler=None):
+        self._routes = [(u, h) for u, h in self._routes if not (u == url and (handler is None or h is handler))]
+        return self._page.unroute(url, handler)
+
+    def close(self, *args, **kwargs):
+        w, page = self._w, self._page
+        if w.tab is not page:                 # already given back, or replaced
+            return
+        try:
+            for event, handler in self._listeners:
+                try:
+                    page.remove_listener(event, handler)
+                except Exception:  # noqa: BLE001 — not registered any more
+                    pass
+            for url, handler in self._routes:
+                page.unroute(url, handler)
+            self._listeners, self._routes = [], []
+            page.goto("about:blank", timeout=10_000)
+            page.set_content(_IDLE_HTML, timeout=5_000)
+            w.tab_busy = False
+        except Exception:  # noqa: BLE001 — a tab that cannot be reset is closed for real; the next job opens one
+            w.tab, w.tab_busy = None, False
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _stoppable(runner_cls, should_stop: Callable[[], object]):
@@ -512,16 +577,31 @@ class _GuardedContext:
         return getattr(self._ctx, name)
 
     def new_page(self):
-        self._w.opening = True               # the "page" event must not guard this tab a second time
+        """The runner tab when it is free (a _ReusedTab: no new tab, so the window does not come to the front);
+        a new guarded tab otherwise (the first job after the person closed the tab, or a second tab in one job)."""
+        w = self._w
+        if w.tab is not None and not w.tab_busy:
+            try:
+                closed = w.tab.is_closed()
+            except Exception:  # noqa: BLE001
+                closed = True
+            if not closed:
+                w.tab_busy = True
+                return _ReusedTab(w, w.tab)
+            w.tab = None
+        w.opening = True                     # the "page" event must not guard this tab a second time
         try:
             page = self._ctx.new_page()
         finally:
-            self._w.opening = False
+            w.opening = False
         try:
-            self._owner._guard(self._w, page)
+            self._owner._guard(w, page)
         except Exception:
             page.close()                     # never navigate a tab the guard is not on
             raise
+        if w.tab is None:                    # it becomes the runner tab
+            w.tab, w.tab_busy = page, True
+            return _ReusedTab(w, page)
         return page
 
 
@@ -763,8 +843,13 @@ class LocalBrowser:
         finally:
             self._shutdown(w)
 
+    def _runner_tab(self):
+        w = self._w
+        return w.tab if w is not None else None
+
     def _shutdown(self, w: _Worker):
         ctx, pw, w.ctx, w.pw = w.ctx, w.pw, None, None
+        w.tab, w.tab_busy = None, False
         for closer in ((ctx.close if ctx else None), (pw.stop if pw else None)):
             try:
                 if closer:
@@ -843,16 +928,38 @@ class LocalBrowser:
             w.ctx.on("request", lambda request: self._on_request(w, request))
             w.ctx.on("page", lambda page: self._on_page(w, page))
             w.ctx.on("close", lambda *_: setattr(w, "closed", True))
+            w.tab, w.tab_busy = None, False
+            self._adopt_first_tab(w)
             return w.ctx
         self._shutdown(w)
         raise RenderError("browser_unavailable",
                           "the browser could not start (is Chrome installed, or is the profile open in another "
                           "process? `uv run playwright install chromium` installs the fallback). " + "; ".join(errors))
 
+    def _adopt_first_tab(self, w: _Worker) -> None:
+        """The blank tab Chrome opens with the window becomes the runner tab (guarded, showing the idle page), so
+        not even the first job opens a tab."""
+        try:
+            blank = [p for p in w.ctx.pages if (p.url or "about:blank") == "about:blank"]
+            if not blank:
+                return
+            page = blank[0]
+            self._guard(w, page)
+            page.set_content(_IDLE_HTML, timeout=5_000)
+            w.tab = page
+        except Exception:  # noqa: BLE001 — the first job opens a tab instead
+            w.tab = None
+
     def _alive(self, w: _Worker, ctx) -> bool:
-        """Whether the window can still open a tab (the person may have closed it)."""
+        """Whether the window can still open a tab (the person may have closed it). The runner tab still being
+        open answers it without opening one (which would bring the window to the front)."""
         if w.closed or w.abandoned:
             return False
+        try:
+            if w.tab is not None and not w.tab.is_closed():
+                return True
+        except Exception:  # noqa: BLE001
+            pass
         try:
             ctx.new_page().close()
             return True
@@ -932,7 +1039,7 @@ class LocalBrowser:
         except Exception:  # noqa: BLE001 — the window is gone
             pass
         try:
-            extra = [p for p in ctx.pages if not any(p is b for b in before)]
+            extra = [p for p in ctx.pages if not any(p is b for b in before) and p is not self._runner_tab()]
         except Exception:  # noqa: BLE001
             extra = []
         for page in extra:
