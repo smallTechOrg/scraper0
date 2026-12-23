@@ -155,6 +155,66 @@ Idempotency-Key: hashtaglocal-issue-1234          // optional; default = sha256(
   automatically.
 - **Credentials:** `auth` is never stored in clear (Fernet, as v1 jobs) and never echoed back.
 
+## Monitoring
+
+```
+GET /v2/monitoring?site_id=a,b&days=30      any signed-in caller (viewer+), or an API key
+GET /v2/monitoring?site_id=a&site_id=b&from=2026-12-01&to=2026-12-17
+```
+
+`site_id` takes one or several sites (repeat it or comma-separate; none = every site). The window is `from`..`to` (YYYY-MM-DD,
+IST days, both included, either may be left out, at most 730 days) or, without them, the last `days` (default 30, 0 = all
+history, max 730). The response echoes `site_ids`, `window_days`, `since`, `until`, `from`, `to`.
+
+What scraper0 did on each site, by version, counted from the jobs table at request time (so history from before this
+shipped counts). **Platform-wide**: every tenant's runs, the same numbers for every caller. `{"data": {window_days,
+site_ids, since, until, from, to, generated_at, truncated, sites: [{site_id, name, base_url, events_created_by_implementation:
+{"hard-coded"|"recipe"|"action plan"|"removed": n}, actions: [{action, kind, mode, status, locked_version, versions:
+[{version, implementation, label, status, locked_by, locked_at, refresh: {runs, succeeded, failed, cancelled,
+in_progress, events_created, events_updated, events_unchanged, avg_events_read, last_events_read, avg_seconds,
+first_run, last_run, last_error, last_error_at}, other: {learn|lookup|write: {runs, failed}}, triggers: [{by, via, key,
+key_prefix, tenant, runs}]}]}]}], daily: [{site_id, action, version, date (IST), created, runs, failed}]}}`.
+
+- A refresh run belongs to the version it ran: its job input carries `version` (also for failed runs).
+- `events_created` / `updated` / `unchanged` are the run's `stored` counts in scraper0's shared store, not what a caller
+  imported. Reads that only join a refresh already running record nothing (one refresh = one run).
+- `triggers` come from `input.trigger`, written for runs since this shipped: `by` (read, refresh_now, schedule, learn,
+  repair, lookup, write), `via` (api_key with the key's label and shown prefix, dashboard, scheduler). No person's name
+  or secret is stored. Older jobs have `by: null`.
+- Capped at 20,000 jobs per request (`truncated: true`). The same data is the Zer0 MCP tool `monitoring`.
+
+## Analytics
+
+```
+GET /v2/analytics?action=&site_id=a,b&version=&days=30      any signed-in caller (viewer+), or an API key
+GET /v2/analytics?action=fetch_events&site_id=a&from=2026-12-01&to=2026-12-17
+```
+
+What was done, the exact errors and the attributes that came back missing. Same window rules and the same platform-wide
+numbers as `/v2/monitoring` (every tenant's runs; `days` 0 = all history, max 730; `from`..`to` are IST days). `action` is an
+action name, or `learn` for learning and repair; `version` narrows to one version (use it with one site and one action).
+`{"data": {window_days, since, until, generated_at, truncated, filters, catalog, cards, run_time, daily, errors, attributes,
+attribute_runs}}`:
+
+- `catalog`: every site, its actions (`entity`, `kind`, `mode`, `label`, `locked_version`) and their versions. Independent of
+  the filters: it feeds the dropdowns.
+- `cards`: one per action label, **named from the action's entity and kind** ("Events · read", "Issues · write"), so a new
+  action needs no change. `done` is what the action produced: a list read counts items stored for the first time (`updated`
+  next to it), a lookup counts successful lookups, a write counts submits that went through; `unknown` counts writes whose
+  outcome is unknown (`write_records.status = outcome_unknown`). `runs` and `failed` count the runs.
+- `run_time`: p50 / p95 seconds of the successful runs in the filter (the page shows it for one site).
+- `daily`: per IST day, site, action, version and label: `done`, `failed`, `missing` and `dropped` (attribute → count). The
+  charts group these.
+- `errors`: the exact `jobs.error` text of the failed runs, grouped by site, action, version and message (digits and ids of
+  8+ hex characters collapsed), with the latest text, `count`, `first_at`, `last_at`, `recent` (seen in the last 24 h),
+  `latest_job_id` and `outcome_unknown`. Learning and repair failures carry the label "Learning and repair".
+- `attributes`: per site, action and version, from the refresh results: `checked` items stored, `missing` (stored without an
+  optional attribute) and `dropped` (thrown away for lacking a required one), all from the **latest** reporting run in the
+  window (`runs`, `last_at`), because every run reads the same items again. In `daily`, a day shows its latest run.
+  `attribute_runs` says how many refresh runs reported this (runs from before it was released did not).
+
+A refresh job's result now carries `attributes: {checked, missing: {field: n}, dropped: {field: n}}`, written by
+`site_runs.attribute_report` from the entity's fields.
 ## Local actions (run on a person's machine)
 
 An action with `run_on: "local"` runs its browser work on the local runner of the person the caller names

@@ -9,6 +9,8 @@ const groups: NavGroup[] = [
       { href: "/app", label: "Overview", exact: true },
       { href: "/app/sites", label: "Sites" },
       { href: "/app/jobs", label: "Jobs" },
+      { href: "/app/monitoring", label: "Monitoring" },
+      { href: "/app/analytics", label: "Analytics" },
       { href: "/app/sources", label: "Sources" },
       { href: "/app/items", label: "Items" },
     ],

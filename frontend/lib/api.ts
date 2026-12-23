@@ -376,6 +376,201 @@ export interface ActionSummary {
   run_on?: RunOn;
 }
 
+// ---------------------------------------------------------------------------
+// Monitoring (GET /v2/monitoring): what ran on each site, by version. Platform-wide.
+// ---------------------------------------------------------------------------
+
+export interface MonitoringTrigger {
+  /** What was asked: read, refresh_now, learn, repair, lookup, write, schedule. null = before this was recorded. */
+  by: string | null;
+  /** Through what: api_key, dashboard, scheduler. */
+  via: string | null;
+  key: string | null;
+  key_prefix: string | null;
+  tenant: string;
+  runs: number;
+}
+
+export interface MonitoringVersion {
+  version: number | null;
+  implementation: string | null;
+  /** hard-coded | recipe | action plan | removed */
+  label: string;
+  status: string;
+  locked_by: string | null;
+  locked_at: ISODate | null;
+  refresh: {
+    runs: number;
+    succeeded: number;
+    failed: number;
+    cancelled: number;
+    in_progress: number;
+    events_created: number;
+    events_updated: number;
+    events_unchanged: number;
+    avg_events_read: number | null;
+    last_events_read: number | null;
+    avg_seconds: number | null;
+    first_run: ISODate | null;
+    last_run: ISODate | null;
+    last_error: string | null;
+    last_error_at: ISODate | null;
+  };
+  other: Record<"learn" | "lookup" | "write", { runs: number; failed: number }>;
+  triggers: MonitoringTrigger[];
+}
+
+export interface MonitoringAction {
+  action: string;
+  kind: string | null;
+  mode: string | null;
+  status: string;
+  locked_version: number | null;
+  versions: MonitoringVersion[];
+}
+
+export interface MonitoringSite {
+  site_id: string;
+  name: string;
+  base_url: string | null;
+  events_created_by_implementation: Record<string, number>;
+  actions: MonitoringAction[];
+}
+
+export interface MonitoringDay {
+  site_id: string;
+  action: string;
+  version: number | null;
+  /** IST calendar day, YYYY-MM-DD. */
+  date: string;
+  created: number;
+  runs: number;
+  failed: number;
+}
+
+export interface Monitoring {
+  window_days: number | null;
+  site_ids: string[];
+  since: ISODate | null;
+  until: ISODate | null;
+  /** The custom range, as YYYY-MM-DD IST days; null when the window is "last N days". */
+  from: string | null;
+  to: string | null;
+  generated_at: ISODate;
+  truncated: boolean;
+  sites: MonitoringSite[];
+  daily: MonitoringDay[];
+}
+
+// ---------------------------------------------------------------------------
+// Analytics (GET /v2/analytics): what was done, the exact errors, the attributes missing. Platform-wide.
+// ---------------------------------------------------------------------------
+
+export interface AnalyticsVersion {
+  version: number;
+  /** e.g. "v2 recipe" */
+  label: string;
+  implementation: string;
+  status: string;
+}
+
+export interface AnalyticsAction {
+  action: string;
+  entity: string;
+  /** read | write */
+  kind: string;
+  /** list | lookup | write */
+  mode: string;
+  /** "Events · read": named from the action's entity and kind. */
+  label: string;
+  locked_version: number | null;
+  versions: AnalyticsVersion[];
+}
+
+export interface AnalyticsSite {
+  site_id: string;
+  name: string;
+  actions: AnalyticsAction[];
+}
+
+export interface AnalyticsCard {
+  label: string;
+  entity: string;
+  kind: string;
+  mode: string;
+  done: number;
+  updated: number;
+  /** writes whose outcome is unknown (the submit started and the run did not finish cleanly) */
+  unknown: number;
+  runs: number;
+  failed: number;
+}
+
+export interface AnalyticsDay {
+  /** IST day, YYYY-MM-DD */
+  date: string;
+  site_id: string;
+  action: string;
+  version: number | null;
+  /** The card this belongs to, or "Learning and repair". */
+  label: string;
+  done: number;
+  failed: number;
+  /** attribute -> items stored without it */
+  missing: Record<string, number>;
+  /** attribute -> items dropped for lacking it (required attributes) */
+  dropped: Record<string, number>;
+}
+
+export interface AnalyticsError {
+  /** The exact text of the latest run that failed this way. */
+  message: string;
+  site_id: string;
+  action: string;
+  version: number | null;
+  version_label: string;
+  label: string;
+  count: number;
+  first_at: ISODate;
+  last_at: ISODate;
+  /** seen within the last 24 hours */
+  recent: boolean;
+  latest_job_id: string;
+  outcome_unknown: boolean;
+}
+
+export interface AnalyticsAttributes {
+  site_id: string;
+  action: string;
+  version: number | null;
+  version_label: string;
+  label: string;
+  entity: string;
+  /** reporting refresh runs in the window; the numbers below are from the latest of them */
+  runs: number;
+  last_at: ISODate;
+  checked: number;
+  missing: Record<string, number>;
+  dropped: Record<string, number>;
+}
+
+export interface Analytics {
+  window_days: number | null;
+  since: ISODate | null;
+  until: ISODate | null;
+  generated_at: ISODate;
+  truncated: boolean;
+  filters: { action: string | null; site_ids: string[]; version: number | null };
+  catalog: AnalyticsSite[];
+  cards: AnalyticsCard[];
+  run_time: { p50: number | null; p95: number | null; runs: number };
+  daily: AnalyticsDay[];
+  errors: AnalyticsError[];
+  attributes: AnalyticsAttributes[];
+  /** how many refresh runs reported attributes (older runs did not) */
+  attribute_runs: { reporting: number; refresh_runs: number };
+}
+
 export interface SiteSummary {
   site_id: string;
   base_url: string;
@@ -1547,6 +1742,42 @@ export const api = {
 // v2 responses keep their codes; messages are made friendly (see V2_MESSAGES).
 const v2 = <T>(path: string, opts?: RequestOptions) => data<T>(path, opts).catch(friendlyV2);
 const actionPath = (siteId: string, name: string) => `/v2/sites/${enc(siteId)}/actions/${enc(name)}`;
+
+export const monitoringApi = {
+  /**
+   * Several sites (none = all) and either the last `days` (0 = all history) or a `from`..`to` range of IST days.
+   * Platform-wide: every signed-in person sees the same numbers.
+   */
+  get: (query: { sites: string[]; days: number; from?: string; to?: string }) =>
+    v2<Monitoring>("/v2/monitoring", {
+      query: {
+        site_id: query.sites.length ? query.sites.join(",") : undefined,
+        days: query.days,
+        from: query.from || undefined,
+        to: query.to || undefined,
+      },
+      noTenant: true,
+    }),
+};
+
+export const analyticsApi = {
+  /**
+   * `action` is an action name or "learn". `version` only with one site and one action. Either the last `days`
+   * (0 = all history) or a `from`..`to` range of IST days. Platform-wide: everyone sees the same numbers.
+   */
+  get: (query: { action?: string; sites: string[]; version?: number; days: number; from?: string; to?: string }) =>
+    v2<Analytics>("/v2/analytics", {
+      query: {
+        action: query.action || undefined,
+        site_id: query.sites.length ? query.sites.join(",") : undefined,
+        version: query.version,
+        days: query.days,
+        from: query.from || undefined,
+        to: query.to || undefined,
+      },
+      noTenant: true,
+    }),
+};
 
 export const sitesApi = {
   list: (q?: string) => v2<SiteSummary[]>("/v2/sites", { query: { q } }),

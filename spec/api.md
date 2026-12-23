@@ -227,6 +227,7 @@ SCRAPER0_ZER0_TENANT, role viewer or above); a refused call is an `isError` resu
 | `list_actions` | actions (recipes): status, locked version, health, `needs_login` | `site_id`, `status`, `kind` |
 | `list_jobs` | runs, newest first: status, site/action, item counts, error (never the input) | `status`, `kind`, `site_id`, `from`, `to` (created) |
 | `list_items` | stored items with fields and source link | `site_id`, `action`, `entity`, `q`, `dates` (first_seen / updated / last_seen), `from`, `to` |
+| `monitoring` | per site / action / version: runs, failures, events created / updated / unchanged, totals by implementation (hard-coded / recipe / action plan), what started the runs. Platform-wide (every tenant's runs, same for everyone); no limit arg | `site_id` (one, or several comma-separated), `days` (default 30, 0 = all), `from` / `to` (IST days, included) |
 
 Every list takes `limit` (default 20, max 50) and returns `total` and `truncated`; every row has `url` into the dashboard
 (`SCRAPER0_PUBLIC_URL`, else `SCRAPER0_FRONTEND_URL`). Reach is the dashboard's: Zer0 `admin` sees every tenant's jobs
