@@ -171,7 +171,7 @@ fn stop_engine(app: &AppHandle) {
     }
     if let Some(child) = shared.child.lock().unwrap().as_mut() {
         let _ = child.kill();
-    }
+    };
 }
 
 fn quit(app: &AppHandle) {
