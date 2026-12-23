@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Body, Request, Response
+from fastapi.responses import JSONResponse
 from sqlalchemy import func, or_, select
 
-from scraper0.api.deps import APIError, Principal, require_admin, require_platform_admin, resolve
+from scraper0.api.deps import APIError, Principal, error_response, require_admin, require_platform_admin, resolve
 from scraper0.db.models import Site
 from scraper0.db.session import session_scope
 from scraper0.services import recipe_export, site_calls
@@ -85,6 +86,14 @@ def get_site(site_id: str, request: Request):
         return {"data": sites_svc.site_public(s, _call(sites_svc.get_site, s, site_id))}
 
 
+@router.patch("/sites/{site_id}")
+def patch_site(site_id: str, request: Request, body=Body(None)):
+    """{"run_on"?: "cloud" | "local", "pacing"?: {"min_interval_s"?, "daily_cap"?, "daily_page_loads"?}} (tenant
+    admin, A43; P3.6)."""
+    _admin(request)
+    return {"data": _call(sites_svc.patch_site, site_id, body)}
+
+
 # ------------------------------------------------------------------ actions
 
 @router.post("/sites/{site_id}/actions", status_code=201)
@@ -98,6 +107,13 @@ def get_action(site_id: str, name: str, request: Request):
     _viewer(request)
     with session_scope() as s:
         return {"data": sites_svc.action_public(_call(sites_svc.get_action, s, site_id, name))}
+
+
+@router.patch("/sites/{site_id}/actions/{name}")
+def patch_action(site_id: str, name: str, request: Request, body=Body(None)):
+    """{"run_on": "cloud" | "local"} (tenant admin): where calls of this action run (spec/local-runner.md P2.3)."""
+    _admin(request)
+    return {"data": _call(sites_svc.patch_action, site_id, name, body)}
 
 
 @router.get("/sites/{site_id}/actions/{name}/items")
@@ -156,8 +172,9 @@ def refresh(site_id: str, name: str, request: Request, response: Response):
 
 @router.get("/sites/{site_id}/actions/{name}/versions")
 def versions(site_id: str, name: str, request: Request):
-    _viewer(request)
-    return {"data": _call(sites_svc.list_versions, site_id, name)}
+    p = _viewer(request)
+    tenant_id = p.tenant.id if p.tenant is not None else None     # its own dry runs only (P5.7)
+    return {"data": _call(sites_svc.list_versions, site_id, name, tenant_id)}
 
 
 @router.post("/sites/{site_id}/actions/{name}/versions", status_code=201)
@@ -190,6 +207,34 @@ def contract(site_id: str, name: str, request: Request):
 
 # ------------------------------------------------------------------ calls
 
+def _retry_after(e: SiteError) -> int | None:
+    """The seconds of a 429 or 503 that carries `retry_after_s` (at the top, or in `safety` for a safety stop with
+    a cool-down, P3.5), else None."""
+    if e.status not in (429, 503):
+        return None
+    for holder in (e.extra, e.extra.get("safety")):
+        v = holder.get("retry_after_s") if isinstance(holder, dict) else None
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            return v
+    return None
+
+
+def _local_call(response: Response, fn, *a, **kw):
+    """A call that may run on a local runner → {"data"} with its status; a SiteError with a wait (a pace, a budget,
+    a cool-down, the write cap) also carries it as a Retry-After header."""
+    try:
+        status, data = fn(*a, **kw)
+    except SiteError as e:
+        wait = _retry_after(e)
+        if wait is not None:
+            r: JSONResponse = error_response(e.status, e.code, e.message, e.extra)
+            r.headers["Retry-After"] = str(wait)
+            return r
+        raise APIError(e.status, e.code, e.message, e.extra) from None
+    response.status_code = status
+    return {"data": data}
+
+
 @router.post("/sites/{site_id}/actions/{name}/read")
 def read(site_id: str, name: str, request: Request, response: Response, body: dict | None = Body(None)):
     p = resolve(request)
@@ -197,16 +242,25 @@ def read(site_id: str, name: str, request: Request, response: Response, body: di
     with session_scope() as s:
         mode = _call(sites_svc.get_action, s, site_id, name).mode
     if mode == "lookup":
-        status, data = _call(site_calls.read_lookup, p.tenant_id, site_id, name, body)
-        response.status_code = status
-        return {"data": data}
+        return _local_call(response, site_calls.read_lookup, p.tenant_id, site_id, name, body,
+                           caller_email=p.user.email if p.user else None)
     return {"data": _call(site_calls.read_list, p.tenant_id, site_id, name, body)}
 
 
 @router.post("/sites/{site_id}/actions/{name}/write")
 def write(site_id: str, name: str, request: Request, response: Response, body: dict | None = Body(None)):
     p = resolve(request)
-    status, data = _call(site_calls.write, p.tenant_id, site_id, name, body or {},
-                         request.headers.get("idempotency-key"))
-    response.status_code = status
-    return {"data": data}
+    return _local_call(response, site_calls.write, p.tenant_id, site_id, name, body or {},
+                       request.headers.get("idempotency-key"), caller_email=p.user.email if p.user else None)
+
+
+@router.post("/sites/{site_id}/actions/{name}/versions/{n}/dry-run")
+def dry_run(site_id: str, name: str, n: int, request: Request, response: Response, body=Body(None)):
+    """Run version n of a local write action up to, never into, its commit step (spec/local-runner.md P5.7): a
+    tenant admin on their own runner, or an API key of the tenant with run_as."""
+    p = resolve(request)
+    require_admin(p, allow_service=True)
+    if body is not None and not isinstance(body, dict):
+        raise APIError(422, "invalid_input", "the body must be a JSON object")
+    return _local_call(response, site_calls.dry_run, p.tenant_id, site_id, name, n, body or {},
+                       p.user.email if p.user and p.via == "session" else None, True)

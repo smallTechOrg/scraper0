@@ -44,6 +44,12 @@ def purge_old_events() -> int:
 
 
 def tick() -> dict:
+    from scraper0.services import runners
+    try:   # local jobs whose caller went away: unclaimed past the deadline, or claimed with no heartbeat
+        swept = runners.sweep()
+    except Exception as e:
+        swept = {"unclaimed_failed": 0, "lost_failed": 0}
+        log.warning("runner_sweep_failed", error=str(e))
     stale = runner.fail_stale_jobs()
     try:
         purged = purge_old_events()
@@ -62,9 +68,9 @@ def tick() -> dict:
                 started.append(job_id)
         except Exception as e:
             log.warning("source_run_failed", source_id=sid, error=str(e))
-    if due or stale:
-        log.info("tick", due=len(due), started=len(started), stale_failed=stale)
-    return {"due": len(due), "started": started, "stale_failed": stale, "events_purged": purged}
+    if due or stale or any(swept.values()):
+        log.info("tick", due=len(due), started=len(started), stale_failed=stale, **swept)
+    return {"due": len(due), "started": started, "stale_failed": stale, "events_purged": purged, "runners": swept}
 
 
 _stop = threading.Event()

@@ -2,9 +2,9 @@
 
 import Link from "next/link";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useCallback, useState } from "react";
+import { Suspense, useCallback, useEffect, useState, type FormEvent } from "react";
 import { useSession } from "@/components/session";
-import { ActionStatusBadge, KindBadge } from "@/components/sites";
+import { ActionStatusBadge, KindBadge, RunOnBadge } from "@/components/sites";
 import {
   Alert,
   Badge,
@@ -13,14 +13,17 @@ import {
   CardHeader,
   EmptyState,
   ErrorState,
+  Field,
+  Input,
   LoadingState,
   PageHeader,
+  Select,
   Table,
   Td,
   Th,
   cx,
 } from "@/components/ui";
-import { ApiError, sitesApi, type Action, type Site } from "@/lib/api";
+import { ApiError, errorMessage, sitesApi, type Action, type RunOn, type Site, type SitePacing } from "@/lib/api";
 import { formatDate, timeAgo } from "@/lib/format";
 import { useAsync } from "@/lib/hooks";
 import { ActionPanel, type RunMode } from "./action-panel";
@@ -63,6 +66,7 @@ function ActionsTable({
                 >
                   {a.name}
                 </button>
+                <RunOnBadge runOn={a.run_on} className="ml-1.5 align-middle" />
                 {a.entity && <p className="text-xs text-subtle">{a.entity}</p>}
               </Td>
               <Td>
@@ -87,6 +91,269 @@ function ActionsTable({
         })}
       </tbody>
     </Table>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Local runs: the default run_on of new actions, and local-runner pacing (spec/local-runner.md P2.3, P2.5, P3.6)
+// ---------------------------------------------------------------------------
+
+/** "" → null (back to the built-in value); a value equal to the built-in limit is sent as null too. */
+function pacingValue(raw: string, limit: number): { value: number | null; error?: string } {
+  const v = raw.trim();
+  if (!v) return { value: null };
+  if (!/^\d+$/.test(v)) return { value: null, error: "Enter a whole number." };
+  const n = Number(v);
+  return { value: n === limit ? null : n };
+}
+
+function RunOnSettings({ site, canAdmin, onSaved }: { site: Site; canAdmin: boolean; onSaved: (s: Site) => void }) {
+  const current: RunOn = site.run_on ?? "cloud";
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function change(value: RunOn) {
+    if (value === current) return;
+    setSaving(true);
+    setError(null);
+    try {
+      onSaved(await sitesApi.patchSite(site.site_id, { run_on: value }));
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (!canAdmin) {
+    return (
+      <div>
+        <p className="text-sm font-medium">Runs on</p>
+        <p className="mt-0.5 text-sm text-muted">
+          New actions on this site run on {current === "local" ? "a person's local runner" : "the cloud"} by default.
+        </p>
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-1.5">
+      <Field
+        label="Runs on"
+        hint="The default for actions added to this site from now on. Existing actions keep their own setting."
+      >
+        {(id, hint) => (
+          <Select
+            id={id}
+            aria-describedby={hint}
+            className="sm:max-w-56"
+            value={current}
+            disabled={saving}
+            onChange={(e) => void change(e.target.value as RunOn)}
+          >
+            <option value="cloud">cloud</option>
+            <option value="local">local</option>
+          </Select>
+        )}
+      </Field>
+      {error && <Alert>{error}</Alert>}
+    </div>
+  );
+}
+
+function PacingSettings({
+  site,
+  pacing,
+  canAdmin,
+  onSaved,
+}: {
+  site: Site;
+  pacing: SitePacing;
+  canAdmin: boolean;
+  onSaved: (s: Site) => void;
+}) {
+  const [interval, setIntervalValue] = useState(String(pacing.min_interval_s));
+  const [cap, setCap] = useState(String(pacing.daily_cap));
+  const [loads, setLoads] = useState(pacing.daily_page_loads == null ? "" : String(pacing.daily_page_loads));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<{ interval?: string; cap?: string; loads?: string }>({});
+  const [saved, setSaved] = useState(false);
+
+  // A saved (or reloaded) site resets the form to its effective values.
+  useEffect(() => {
+    setIntervalValue(String(pacing.min_interval_s));
+    setCap(String(pacing.daily_cap));
+    setLoads(pacing.daily_page_loads == null ? "" : String(pacing.daily_page_loads));
+  }, [pacing.min_interval_s, pacing.daily_cap, pacing.daily_page_loads]);
+
+  const limits = pacing.limits;
+  // Page loads per day (Phase 3): shown only when the server reports the built-in limit.
+  const loadsLimit = limits.daily_page_loads;
+
+  if (!canAdmin) {
+    return (
+      <div>
+        <p className="text-sm font-medium">Local runner pacing</p>
+        <p className="mt-0.5 text-sm text-muted">
+          At least {pacing.min_interval_s} s between reads and at most {pacing.daily_cap} reads per person per day
+          (built-in: {limits.min_interval_s} s and {limits.daily_cap} per day).
+          {pacing.daily_page_loads != null && loadsLimit != null && (
+            <>
+              {" "}
+              At most {pacing.daily_page_loads} page loads per person per day (built-in: {loadsLimit}).
+            </>
+          )}
+        </p>
+      </div>
+    );
+  }
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    const i = pacingValue(interval, limits.min_interval_s);
+    const c = pacingValue(cap, limits.daily_cap);
+    const l = loadsLimit != null ? pacingValue(loads, loadsLimit) : null;
+    let loadsError = l?.error;
+    if (!loadsError && l && l.value !== null && (l.value < 1 || l.value > (loadsLimit ?? 0))) {
+      loadsError = `Enter a number from 1 to ${loadsLimit}.`;
+    }
+    const errs = { interval: i.error, cap: c.error, loads: loadsError };
+    setFieldErrors(errs);
+    setSaved(false);
+    if (errs.interval || errs.cap || errs.loads) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const body: { min_interval_s: number | null; daily_cap: number | null; daily_page_loads?: number | null } = {
+        min_interval_s: i.value,
+        daily_cap: c.value,
+      };
+      if (l) body.daily_page_loads = l.value;
+      onSaved(await sitesApi.patchSite(site.site_id, { pacing: body }));
+      setSaved(true);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form onSubmit={submit} className="space-y-3" noValidate>
+      <div>
+        <p className="text-sm font-medium">Local runner pacing</p>
+        <p className="mt-0.5 text-sm text-muted">
+          Limits on how often one person&apos;s runner reads this site, so their account is not overused. You can only
+          make the built-in limits stricter; leave a field empty to go back to the built-in value.
+        </p>
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field
+          label="Minimum seconds between reads"
+          hint={`Built-in: ${limits.min_interval_s} s. Up to 3600 s.`}
+          error={fieldErrors.interval}
+        >
+          {(id, hint) => (
+            <Input
+              id={id}
+              type="number"
+              inputMode="numeric"
+              min={limits.min_interval_s}
+              max={3600}
+              step={1}
+              aria-describedby={hint}
+              aria-invalid={!!fieldErrors.interval || undefined}
+              value={interval}
+              onChange={(e) => setIntervalValue(e.target.value)}
+              disabled={saving}
+            />
+          )}
+        </Field>
+        <Field
+          label="Reads per person per day"
+          hint={`Built-in: ${limits.daily_cap}. At least 1. A day is the calendar day in India.`}
+          error={fieldErrors.cap}
+        >
+          {(id, hint) => (
+            <Input
+              id={id}
+              type="number"
+              inputMode="numeric"
+              min={1}
+              max={limits.daily_cap}
+              step={1}
+              aria-describedby={hint}
+              aria-invalid={!!fieldErrors.cap || undefined}
+              value={cap}
+              onChange={(e) => setCap(e.target.value)}
+              disabled={saving}
+            />
+          )}
+        </Field>
+        {loadsLimit != null && (
+          <Field
+            label="Page loads per person per day"
+            hint={`Built-in: ${loadsLimit}. From 1 to ${loadsLimit}. Each page the runner opens counts; scrolls do not.`}
+            error={fieldErrors.loads}
+          >
+            {(id, hint) => (
+              <Input
+                id={id}
+                type="number"
+                inputMode="numeric"
+                min={1}
+                max={loadsLimit}
+                step={1}
+                aria-describedby={hint}
+                aria-invalid={!!fieldErrors.loads || undefined}
+                value={loads}
+                onChange={(e) => setLoads(e.target.value)}
+                disabled={saving}
+              />
+            )}
+          </Field>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-3">
+        <Button type="submit" loading={saving}>
+          Save pacing
+        </Button>
+        {saved && !error && (
+          <span role="status" className="text-xs text-muted">
+            Saved.
+          </span>
+        )}
+      </div>
+      {error && <Alert>{error}</Alert>}
+    </form>
+  );
+}
+
+function LocalRunsCard({ site, canAdmin, onSaved }: { site: Site; canAdmin: boolean; onSaved: (s: Site) => void }) {
+  return (
+    <Card>
+      <CardHeader
+        title={
+          <span className="flex flex-wrap items-center gap-2">
+            Local runs <RunOnBadge runOn={site.run_on} />
+            {site.has_sign_in && <Badge tone="warning">needs sign-in</Badge>}
+          </span>
+        }
+        description={
+          site.has_sign_in
+            ? "This site needs a person's sign-in: its plans read it on that person's local runner, in their own Chrome profile."
+            : "Where this site's browser work runs, and how often a person's local runner may read it."
+        }
+      />
+      <div className="space-y-5 px-4 py-4 sm:px-5">
+        <RunOnSettings site={site} canAdmin={canAdmin} onSaved={onSaved} />
+        {site.pacing ? (
+          <div className="border-t border-border pt-4">
+            <PacingSettings site={site} pacing={site.pacing} canAdmin={canAdmin} onSaved={onSaved} />
+          </div>
+        ) : null}
+      </div>
+    </Card>
   );
 }
 
@@ -266,6 +533,15 @@ function SiteView({ siteId }: { siteId: string }) {
             <ActionsTable actions={s.actions} selected={selected?.name ?? null} onSelect={select} />
           )}
         </Card>
+
+        <LocalRunsCard
+          site={s}
+          canAdmin={canAdmin}
+          onSaved={(updated) => {
+            site.setData((prev) => ({ ...(prev ?? s), ...updated, actions: updated.actions ?? (prev ?? s).actions }));
+            site.reload();
+          }}
+        />
 
         {selected && (
           <section id="action-panel" aria-label={`Action ${selected.name}`} className="scroll-mt-20">

@@ -2,8 +2,6 @@
 retry with backoff + Retry-After, and an in-process response cache."""
 from __future__ import annotations
 
-import ipaddress
-import socket
 import threading
 import time
 from dataclasses import dataclass, field
@@ -14,24 +12,14 @@ from curl_cffi import requests
 
 import structlog
 
+from scraper0.core.urls import is_public_url  # noqa: F401  (moved; still importable from here)
+
 log = structlog.get_logger(__name__)
 
 USER_AGENT_NAME = "HashtagLocalBot"
 _RETRY_STATUS = {429, 500, 502, 503, 504}
 MAX_BYTES = 5_000_000      # refuse to parse anything bigger
 MAX_CACHE = 500            # entries kept in the response cache
-
-
-def is_public_url(url: str) -> bool:
-    """SSRF guard: http(s) only, and every resolved address must be globally routable."""
-    p = urlsplit(url)
-    if p.scheme not in ("http", "https") or not p.hostname:
-        return False
-    try:
-        infos = socket.getaddrinfo(p.hostname, p.port or (443 if p.scheme == "https" else 80))
-    except socket.gaierror:
-        return False
-    return all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
 
 
 @dataclass

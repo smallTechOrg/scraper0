@@ -1,0 +1,399 @@
+{
+  "plan_version": 1,
+  "kind": "action",
+  "mode": "lookup",
+  "name": "LinkedIn: recent posts of a person or a company",
+  "timeout_ms": 30000,
+  "run_timeout_s": 600,
+  "pace": {
+    "min_ms": 3000,
+    "max_ms": 9000
+  },
+  "safety": {
+    "session_cookie": "li_at",
+    "same_site": "domain",
+    "rate_limit_statuses": [
+      429,
+      999
+    ],
+    "throttle_403_paths": [
+      "/voyager/api/"
+    ],
+    "url_rules": [
+      {
+        "kind": "captcha",
+        "segment_contains": "captcha"
+      },
+      {
+        "kind": "logout",
+        "first_segment": [
+          "login",
+          "login-submit",
+          "uas",
+          "authwall",
+          "signup",
+          "signin",
+          "reg"
+        ]
+      },
+      {
+        "kind": "logout",
+        "path_prefix": [
+          "/checkpoint/lg/",
+          "/checkpoint/rm/sign-in-another-account",
+          "/m/login"
+        ]
+      },
+      {
+        "kind": "checkpoint",
+        "first_segment": [
+          "checkpoint"
+        ]
+      }
+    ],
+    "markers": {
+      "captcha": [
+        "iframe[src*='captcha' i]",
+        "iframe[src*='recaptcha']",
+        "iframe[src*='arkoselabs']",
+        "iframe[src*='funcaptcha']",
+        "iframe[title*='captcha' i]",
+        "#captcha-internal",
+        "form[action*='captcha']"
+      ],
+      "logout": [
+        "input#username",
+        "input[name='session_key']",
+        "form[action*='login']",
+        ".authwall",
+        "[data-test-id*='authwall']",
+        "#authwall"
+      ]
+    },
+    "http_error": "stop"
+  },
+  "inputs_one_of": [
+    [
+      "profile",
+      "company"
+    ]
+  ],
+  "inputs": {
+    "profile": {
+      "type": "string",
+      "required": false,
+      "max_length": 300,
+      "normalize": {
+        "pattern": "(?i)^(?:(?:(?:https?://)?(?:[a-z]{1,3}\\.)?(?:www\\.)?linkedin\\.com/|/)?in/|(?!in/)(?=(?:[\\w\\-.~\\u0300-\\u036f]|%(?!2e|2f|5c)[0-9a-f]{2}){3,100}/?(?:[?#].*)?$))(?!\\.+(?:[/?#]|$))(?P<value>(?:[\\w\\-.~\\u0300-\\u036f]|%(?!2e|2f|5c)[0-9a-f]{2}){3,100})(?:[/?#].*)?$"
+      },
+      "example": "williamhgates",
+      "description": "a LinkedIn profile URL (https://www.linkedin.com/in/<handle>/) or the handle alone; give this or company"
+    },
+    "company": {
+      "type": "string",
+      "required": false,
+      "max_length": 300,
+      "normalize": {
+        "pattern": "(?i)^(?:(?:(?:https?://)?(?:[a-z]{1,3}\\.)?(?:www\\.)?linkedin\\.com/|/)?company/|(?!company/)(?=(?:[\\w\\-.~\\u0300-\\u036f]|%(?!2e|2f|5c)[0-9a-f]{2}){2,100}/?(?:[?#].*)?$))(?!\\.+(?:[/?#]|$))(?P<value>(?:[\\w\\-.~\\u0300-\\u036f]|%(?!2e|2f|5c)[0-9a-f]{2}){2,100})(?:[/?#].*)?$"
+      },
+      "example": null,
+      "description": "a LinkedIn company URL (https://www.linkedin.com/company/<slug>/) or the slug alone; give this or profile"
+    },
+    "max_posts": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 15,
+      "default": 15,
+      "example": 15,
+      "description": "posts to return (1 to 15, default 15)"
+    },
+    "max_scrolls": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 20,
+      "default": 20,
+      "example": 20,
+      "description": "scroll gestures (0 to 20, default 20)"
+    },
+    "max_expands": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 40,
+      "default": 40,
+      "example": 40,
+      "description": "\"see more\" clicks (0 to 40, default 40)"
+    }
+  },
+  "steps": [
+    {
+      "id": "open_profile",
+      "type": "browser",
+      "do": "goto",
+      "when": {
+        "input": "profile"
+      },
+      "url": "{site.base_url}/in/{input.profile}/recent-activity/all/",
+      "wait_until": "domcontentloaded",
+      "note": "Opening the person's recent activity"
+    },
+    {
+      "id": "open_company",
+      "type": "browser",
+      "do": "goto",
+      "when": {
+        "input": "company"
+      },
+      "url": "{site.base_url}/company/{input.company}/posts/",
+      "wait_until": "domcontentloaded",
+      "note": "Opening the company's posts"
+    },
+    {
+      "id": "session",
+      "type": "session",
+      "key": "linkedin",
+      "sign_in": {
+        "url": "{site.base_url}/login",
+        "check_url": "{site.base_url}/feed/"
+      },
+      "logged_in": {
+        "visible": [
+          {
+            "css": "[data-testid=\"primary-nav\"]"
+          },
+          {
+            "css": "header a[href*=\"/notifications/\"]"
+          },
+          {
+            "css": "header a[href*=\"/mynetwork\"]"
+          },
+          {
+            "css": "img.global-nav__me-photo"
+          },
+          {
+            "css": "button.global-nav__primary-link-me-menu-trigger"
+          },
+          {
+            "css": "#global-nav"
+          },
+          {
+            "css": "header.global-nav"
+          }
+        ],
+        "timeout_ms": 15000,
+        "unless": {
+          "any": [
+            {
+              "visible": [
+                {
+                  "css": "input#session_key"
+                },
+                {
+                  "css": "form.login__form"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "note": "Checking the LinkedIn sign-in"
+    },
+    {
+      "id": "posts",
+      "type": "collect",
+      "collector": "feed_posts",
+      "into": "feed",
+      "limits": {
+        "max_posts": "{input.max_posts}",
+        "max_scrolls": "{input.max_scrolls}",
+        "max_expands": "{input.max_expands}",
+        "max_permalinks": 0,
+        "no_growth_scrolls": 2,
+        "permalink_misses": 3,
+        "growth_wait_ms": 2500,
+        "content_wait_ms": 15000
+      },
+      "selectors": {
+        "sdui_post": "[data-view-name=\"feed-full-update\"]",
+        "sdui_listitem": "[role=\"listitem\"][componentkey]",
+        "sdui_listitem_key_re": "^expanded(.+?)FeedType_[A-Za-z_]+$",
+        "key_attr": "componentkey",
+        "sdui_actor": "[data-view-name=\"feed-actor\"]",
+        "sdui_text": [
+          "[data-view-name=\"feed-commentary\"]",
+          "[data-testid=\"expandable-text-box\"]"
+        ],
+        "sdui_expand": "[data-testid=\"expandable-text-button\"]",
+        "sdui_text_exclude": [
+          "[data-view-name=\"feed-update-image\"]",
+          "[data-view-name=\"feed-article\"]",
+          "[data-view-name=\"feed-document-container\"]"
+        ],
+        "sdui_control_menu": "[data-view-name=\"feed-control-menu\"]",
+        "sdui_scroll_container": "[data-testid=\"lazy-column\"]",
+        "listitem_card": "[role=\"listitem\"]",
+        "listitem_post_markers": [
+          "[data-testid=\"expandable-text-box\"]",
+          "[data-view-name=\"feed-commentary\"]",
+          "button[aria-label^=\"Open control menu for post by\"]"
+        ],
+        "listitem_text": [
+          "[data-testid=\"expandable-text-box\"]",
+          "[data-view-name=\"feed-commentary\"]"
+        ],
+        "listitem_menu": "button[aria-label^=\"Open control menu for post by\"]",
+        "listitem_menu_label_re": "^Open control menu for post by\\s+(.+?)\\s*$",
+        "listitem_key_prefix_re": "^(?:update-card-focus|expanded)",
+        "urn_attributes": [
+          "data-urn",
+          "data-id"
+        ],
+        "urn_prefixes": [
+          "urn:li:activity:",
+          "urn:li:ugcPost:",
+          "urn:li:share:"
+        ],
+        "post_links": [
+          "a[href*=\"/feed/update/urn:li:activity:\"]",
+          "a[href*=\"/feed/update/urn:li:ugcPost:\"]",
+          "a[href*=\"/feed/update/urn:li:share:\"]",
+          "a[href*=\"/posts/\"]"
+        ],
+        "card_containers": "li, article, [role=\"article\"], [data-view-name*=\"update\" i], [data-view-name*=\"search-entity\" i]",
+        "feed_update_href_re": "/feed/update/(urn:li:(?:activity|ugcPost|share):\\d+)",
+        "posts_slug_href_re": "/posts/[^/?#]*-(activity|ugcPost|share)-(\\d+)",
+        "any_urn_re": "urn:li:(?:activity|ugcPost|share):\\d+",
+        "urn_re": "^urn:li:(?:activity|ugcPost|share):\\d+$",
+        "author_anchor": "a[href*=\"/in/\"], a[href*=\"/company/\"]",
+        "author_name_in_anchor": [
+          "[aria-hidden=\"true\"]",
+          "span[dir]"
+        ],
+        "author_aria_label_strip": [
+          "View ",
+          "’s profile",
+          "'s profile",
+          "’ profile",
+          "' profile",
+          ", graphic"
+        ],
+        "legacy_author_name": ".update-components-actor__title span[aria-hidden=\"true\"]",
+        "legacy_author_profile_link": "a.update-components-actor__meta-link",
+        "legacy_author_headline": ".update-components-actor__description span[aria-hidden=\"true\"]",
+        "legacy_relative_time": ".update-components-actor__sub-description span[aria-hidden=\"true\"]",
+        "headline_skip_re": "^(?:[•·]\\s*)?(?:1st|2nd|3rd\\+?|\\d+(?:st|nd|rd|th)\\+?|\\+?\\s*follow|following|premium|verified)$|degree connection$",
+        "text_selectors": [
+          "[data-test-id*=\"commentary\" i]",
+          "[dir=\"ltr\"]",
+          "span[dir]",
+          ".update-components-text"
+        ],
+        "relative_time_short_re": "^\\s*(\\d+)\\s*(mins|min|mo|m|hrs|hr|h|s|d|wk|w|yrs|yr|y)\\b",
+        "relative_time_long_re": "(\\d+)\\s+(second|minute|hour|day|week|month|year)s?\\s+ago",
+        "see_more_aria": [
+          "[data-testid=\"expandable-text-button\"]",
+          "button[aria-label*=\"see more\" i]",
+          "button[aria-label*=\"show more\" i]",
+          "[role=\"button\"][aria-label*=\"see more\" i]"
+        ],
+        "see_more_text_candidates": "button, [role=\"button\"]",
+        "see_more_text_re": "^(?:(?:…|\\.\\.\\.)\\s*(?:(?:see|show)\\s*)?|(?:see|show)\\s*)more$",
+        "see_more_exclude_re": "actions|options|menu|comment|reaction",
+        "legacy_see_more": "button.feed-shared-inline-show-more-text__see-more-less-toggle",
+        "legacy_no_results": ".search-reusable-search-no-results",
+        "no_results_text_tags": "h1, h2, h3, p",
+        "no_results_prefix": "no results found",
+        "no_results_exact": "no results",
+        "control_menu_trigger_label_re": "control menu|more actions",
+        "copy_link_text": "copy link to post",
+        "doc_menu": "[role=\"menu\"]",
+        "reshare_marker": "[Reshared post]",
+        "short_link_hosts": [
+          "lnkd.in",
+          "www.lnkd.in"
+        ],
+        "source_ref_key_max_len": 197,
+        "permalink_template": "{base}/feed/update/{urn}/",
+        "post_path_markers": [
+          "/feed/update/",
+          "/posts/"
+        ],
+        "profile_path_prefixes": [
+          "/in/",
+          "/company/"
+        ],
+        "search_path_prefixes": [
+          "/search/"
+        ]
+      },
+      "note": "Reading the posts"
+    }
+  ],
+  "output": {
+    "profile": {
+      "from": "input.profile"
+    },
+    "company": {
+      "from": "input.company"
+    },
+    "activity_url": {
+      "from": "vars.feed.search_url"
+    },
+    "search_url": {
+      "from": "vars.feed.search_url"
+    },
+    "posts": {
+      "from": "vars.feed.posts",
+      "type": "list"
+    },
+    "cards_found": {
+      "from": "vars.feed.cards_found",
+      "type": "int"
+    },
+    "no_results": {
+      "from": "vars.feed.no_results",
+      "type": "bool"
+    },
+    "drift_warning": {
+      "from": "vars.feed.drift_warning",
+      "type": "bool"
+    },
+    "strategy": {
+      "from": "vars.feed.strategy"
+    },
+    "scrolls": {
+      "from": "vars.feed.scrolls",
+      "type": "int"
+    },
+    "expanded": {
+      "from": "vars.feed.expanded",
+      "type": "int"
+    },
+    "parse_errors": {
+      "from": "vars.feed.parse_errors",
+      "type": "int"
+    },
+    "field_misses": {
+      "from": "vars.feed.field_misses",
+      "type": "dict"
+    },
+    "permalink_attempts": {
+      "from": "vars.feed.permalink_attempts",
+      "type": "int"
+    },
+    "permalinks_found": {
+      "from": "vars.feed.permalinks_found",
+      "type": "int"
+    },
+    "short_links": {
+      "from": "vars.feed.short_links",
+      "type": "int"
+    },
+    "stop_reason": {
+      "from": "vars.feed.stop_reason"
+    },
+    "page_loads": {
+      "from": "usage.page_loads",
+      "type": "int"
+    }
+  }
+}

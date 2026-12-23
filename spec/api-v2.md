@@ -155,10 +155,78 @@ Idempotency-Key: hashtaglocal-issue-1234          // optional; default = sha256(
   automatically.
 - **Credentials:** `auth` is never stored in clear (Fernet, as v1 jobs) and never echoed back.
 
+## Local actions (run on a person's machine)
+
+An action with `run_on: "local"` runs its browser work on the local runner of the person the caller names
+([local-runner.md](local-runner.md) has the full contract). The endpoints above are unchanged; a local call adds one
+body field:
+
+```
+POST /v2/sites/example-com/actions/render_page/read
+{"input": {"url": "https://example.com/"}, "run_as": "asha@smalltech.in", "timeout_s": 60}
+→ 200 {"data": {"site_id", "action", "version", "output": RenderWire, "job_id", "run_as"}}
+→ 202 {"data": {"job_id"}}
+→ 404 {"error": {"code": "runner_not_found", …}}
+→ 503 {"error": {"code": "runner_offline" | "runner_busy" | "runner_lost", "message", "job_id"?}}
+→ 422 {"error": {"code": "action_failed", "message", "reason": "<runner error code>", "job_id"}}
+```
+
+- **`run_as`** is the sign-in email of a member of the caller's tenant who has paired a runner. It is ignored on
+  `cloud` actions, so existing calls are unchanged. On a local action it is required with an API key (422
+  `invalid_input` when missing or blank) and defaults to the signed-in person in the dashboard. An API key can
+  list the accounts with `GET /v1/runners`.
+- **`input.url`** must be a page of the action's own site: strict `http(s)` syntax, and the host, scheme and port
+  of the site's `base_url` (`https` is accepted for an `http` site, never the reverse). Anything else is 422
+  `invalid_input` and nothing is queued. The exact rule: [local-runner.md](local-runner.md) "The same-site rule".
+- **`auth`** is refused on a local read (422 `invalid_input`): credentials are never forwarded to a runner.
+- **`run_on`** is part of `Action`, of every action entry in `SiteSummary` (cloud actions too), and of `Contract`
+  (`"cloud"` unless stated). A local action's contract `curl` includes `"run_as"`. On create, `"run_on": "local"`
+  without `"implementation": "render"` is 422 `invalid_input`.
+- **Render actions** are the first local action type:
+  `POST /v2/sites/{site_id}/actions {"name": "render_page", "implementation": "render"}` (tenant admin) creates a
+  lookup action with `run_on: "local"` and a draft version 1, which is locked like any version. Its input is
+  `{"url"}`, a page on that site; its output is the rendered page and the xhr/fetch calls it made (`RenderWire`).
+  `Action.implementation` is then `"render"`. Learn, repair, refresh and schedules do not apply (422).
+- **Local plan actions** (Phase 2): a lookup action plan with `run_on: "local"` (LinkedIn's `read_profile`,
+  `read_company`, `search_people`, shipped as drafts on `linkedin-com`) is called like any lookup plus `run_as`; its
+  `output` is the plan's output, and `calls` is added only when the plan declares captured calls. It may answer 503
+  `runner_needs_login` (the person's runner is not signed in to the site) and 429 `runner_rate_limited` (pacing,
+  with `retry_after_s`, `limit` and a `Retry-After` header; no job).
+- **Settings** (Phase 2, tenant admin): `PATCH /v2/sites/{site_id}` `{"run_on"?, "pacing"?: {"min_interval_s",
+  "daily_cap"}}` → `Site`, and `PATCH /v2/sites/{site_id}/actions/{name}` `{"run_on"}` → `Action`. `Site` gains
+  `run_on`, `has_sign_in` and `pacing`; `SiteSummary` gains `run_on`. A render action is refused on a site that
+  has a sign-in. Rules: [local-runner.md](local-runner.md) P2.3 and P2.5.
+- **`base_url`** on `POST /v2/sites` is strict (Phase 2): two addresses pasted together, an empty port or a host
+  without a real top-level name are 422 `invalid_input` ([local-runner.md](local-runner.md) P2.9).
+- **LinkedIn reads for sales0** (Phase 3): `search_posts`, `recent_activity` and `company_page_text` are local
+  plan actions like the above; a call may run for minutes (submit with `"timeout_s": 0`, then follow
+  `GET /v1/jobs/{id}`), a success adds `usage` (`page_loads`, `scrolls`, `expands`, `menus`), and a failure may
+  carry `safety` and `partial`. `pacing` gains `daily_page_loads`. Contract: [local-runner.md](local-runner.md)
+  "Phase 3"; for sales0: [sales0-integration.md](sales0-integration.md).
+- **Local writes** (Phase 5, scheduled posts of a LinkedIn company page): `…/write` on a `local` action adds
+  `run_as`; a call still running at its `timeout_s` (0 included) answers 202 `running` instead of 409, and a replay
+  of the key returns the stored outcome; a failure after the commit click is 409 `outcome_unknown` with a `reason`.
+  `POST …/versions/{n}/dry-run` runs a version up to, never into, its commit step; write failures and dry runs keep
+  evidence at `GET /v1/jobs/{id}/evidence` (and `…/evidence/screenshot`) for 14 days; new codes `not_page_admin`,
+  `identity_mismatch`, `commit_unconfirmed`, `verify_failed` and the 429 `limit: "writes"`. Contract:
+  [local-runner.md](local-runner.md) "Phase 5" (P5.5 to P5.9).
+
 ## Errors (v2 codes)
 
 `site_not_onboarded`, `action_not_available`, `action_exists`, `invalid_input`, `action_failed`, `outcome_unknown`,
-`forbidden`, `unauthenticated`.
+`forbidden`, `unauthenticated`. Local actions add `runner_not_found` (404), `runner_offline`, `runner_busy`,
+`runner_lost`, `runner_needs_login` (503) and `runner_rate_limited` (429, no job; Phase 3 adds `limit` values
+`page_loads` and `cooldown`). Phase 3 adds the 503 codes `runner_session_missing`, `site_rate_limited`,
+`site_captcha`, `site_checkpoint` and `runner_outdated`, and the reason `site_http_error`
+([local-runner.md](local-runner.md) P3.5). A local `action_failed` (422)
+carries a `reason`: a runner code (`url_blocked`, `off_site_redirect`, `render_failed`, `job_timeout`,
+`browser_unavailable`, `result_too_large`, `unsupported_job`, `invalid_result`, `cancelled`, and for plans
+`plan_failed`, `invalid_plan`) with a `job_id`, or one of `invalid_render_options`, `plan_not_local`,
+`signed_in_site` with no job (refused before queueing). The `reason` is the job's `error_code`, unchanged. Two a caller may want to tell
+apart: `url_blocked` (the runner refused the URL, or the page went to an address that is not public) and
+`off_site_redirect` (the page ended on another host or port than the one asked for; the message names both, and
+nothing of the page is returned). The table, and what each failure carries, is in
+[local-runner.md](local-runner.md) "Failure reasons".
 
 ## Behaviour details
 

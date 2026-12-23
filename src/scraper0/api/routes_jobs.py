@@ -1,9 +1,11 @@
 """Jobs (history + live progress), scheduled sources (schedules on site actions), stored items + change feed."""
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Body, Request, Response
 from fastapi.responses import StreamingResponse
@@ -63,6 +65,12 @@ def list_jobs(request: Request, status: str | None = None, kind: str | None = No
 def get_job(job_id: str, request: Request):
     p = resolve(request)
     with session_scope() as s:
+        local = _own_job(s, p.tenant_id, job_id).runner_user_id is not None
+    if local:          # a poller sees runner_offline / runner_busy / runner_lost without waiting for the tick (P3.7)
+        from scraper0.services import runners
+        with session_scope() as s:
+            runners._expire(s, job_id)
+    with session_scope() as s:
         return {"data": runner.job_public(_own_job(s, p.tenant_id, job_id))}
 
 
@@ -70,8 +78,15 @@ def get_job(job_id: str, request: Request):
 def cancel_job(job_id: str, request: Request):
     p = resolve(request)
     with session_scope() as s:
-        _own_job(s, p.tenant_id, job_id)
+        j = _own_job(s, p.tenant_id, job_id)
+        queued_local = j.runner_user_id is not None and j.status == "queued"
     runner.request_cancel(job_id)
+    if queued_local:   # a local job cancelled before any runner claimed it opened nothing: refund its page loads
+        from scraper0.services import runners
+        with session_scope() as s:
+            j = s.get(Job, job_id)
+            if j is not None and j.status == "cancelled" and j.started_at is None:
+                runners._refund(s, job_id)
     with session_scope() as s:
         return {"data": runner.job_public(s.get(Job, job_id))}
 
@@ -92,7 +107,9 @@ def job_events(job_id: str, request: Request):
         yield "retry: 2000\n\n"
         while time.monotonic() - started < SSE_MAX_S:
             with session_scope() as s:
-                evs = s.scalars(select(JobEvent).where(JobEvent.job_id == job_id, JobEvent.id > last)
+                # failure evidence (P5.9) is never streamed: it has its own endpoint
+                evs = s.scalars(select(JobEvent).where(JobEvent.job_id == job_id, JobEvent.id > last,
+                                                       JobEvent.type != "evidence")
                                 .order_by(JobEvent.id).limit(200)).all()
                 rows = [(e.id, e.type, e.data) for e in evs]
                 status = s.scalar(select(Job.status).where(Job.id == job_id))
@@ -109,6 +126,56 @@ def job_events(job_id: str, request: Request):
 
     return StreamingResponse(stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+
+
+# ------------------------------------------------------------------ failure evidence of local writes (P5.9)
+
+EVIDENCE_GONE = "no evidence for this job, or it is older than 14 days"
+
+
+def _evidence(request: Request, job_id: str) -> dict:
+    from scraper0.services import runners
+    p = resolve(request)
+    with session_scope() as s:
+        _own_job(s, p.tenant_id, job_id)
+        ev = s.scalar(select(JobEvent).where(JobEvent.job_id == job_id, JobEvent.type == runners.EVIDENCE_EVENT)
+                      .order_by(JobEvent.id.desc()).limit(1))
+        created = ev.created_at if ev is not None else None
+        data = dict(ev.data or {}) if ev is not None else None
+    if created is not None and created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    if data is None or created < now() - scheduler.EVENT_RETENTION:
+        raise APIError(404, "not_found", EVIDENCE_GONE)
+    return data
+
+
+@router.get("/jobs/{job_id}/evidence")
+def job_evidence(job_id: str, request: Request):
+    """The failure evidence of a local write or a dry run: step, code, message, page, quoted text, DOM excerpt, and
+    where its screenshot is (tenant members and API keys, as GET /v1/jobs/{id})."""
+    d = _evidence(request, job_id)
+    shot = d.get("screenshot") if isinstance(d.get("screenshot"), dict) else None
+    return {"data": {"step": d.get("step"), "code": d.get("code"), "message": d.get("message"), "url": d.get("url"),
+                     "title": d.get("title"), "page_text": d.get("page_text"), "dom_excerpt": d.get("dom_excerpt"),
+                     "dom_truncated": bool(d.get("dom_truncated")),
+                     "screenshot": None if shot is None else {
+                         "mime": shot.get("mime"), "width": shot.get("width"), "height": shot.get("height"),
+                         "bytes": shot.get("bytes"), "url": f"/v1/jobs/{job_id}/evidence/screenshot"},
+                     "screenshot_omitted": d.get("screenshot_omitted"), "captured_at": d.get("captured_at")}}
+
+
+@router.get("/jobs/{job_id}/evidence/screenshot")
+def job_evidence_screenshot(job_id: str, request: Request):
+    d = _evidence(request, job_id)
+    shot = d.get("screenshot") if isinstance(d.get("screenshot"), dict) else None
+    try:
+        raw = base64.b64decode(shot["data_b64"], validate=True) if shot else b""
+    except (binascii.Error, ValueError, TypeError):
+        raw = b""
+    if not raw.startswith(b"\xff\xd8\xff"):
+        raise APIError(404, "not_found", "this job's evidence has no screenshot")
+    return Response(content=raw, media_type="image/jpeg",
+                    headers={"Cache-Control": "private, max-age=300", "X-Content-Type-Options": "nosniff"})
 
 
 # ------------------------------------------------------------------ sources
