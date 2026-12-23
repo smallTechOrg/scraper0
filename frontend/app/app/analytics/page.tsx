@@ -180,15 +180,15 @@ function AnalyticsView() {
         {custom && (
           <>
             <FilterField label="From" htmlFor="from-filter">
-              <Input id="from-filter" type="date" value={from} max={to || istDay()} onChange={(e) => go({ from: e.target.value })} className="h-9 w-40" />
+              <Input id="from-filter" type="date" value={from} max={to || istDay()} onChange={(e) => go({ from: e.target.value })} className="h-9! w-40" />
             </FilterField>
             <FilterField label="To" htmlFor="to-filter">
-              <Input id="to-filter" type="date" value={to} min={from || undefined} max={istDay()} onChange={(e) => go({ to: e.target.value })} className="h-9 w-40" />
+              <Input id="to-filter" type="date" value={to} min={from || undefined} max={istDay()} onChange={(e) => go({ to: e.target.value })} className="h-9! w-40" />
             </FilterField>
           </>
         )}
         <FilterField label="Action" htmlFor="action-filter">
-          <Select id="action-filter" value={action} onChange={(e) => go({ action: e.target.value })} className="h-9 w-64">
+          <Select id="action-filter" value={action} onChange={(e) => go({ action: e.target.value })} className="h-9! w-64">
             <option value="">All actions</option>
             {actionOptions(catalog).map((o) => (
               <option key={o.value} value={o.value}>
@@ -202,7 +202,7 @@ function AnalyticsView() {
         </FilterField>
         {versionAction && versionOptions.length > 0 && (
           <FilterField label="Version" htmlFor="version-filter">
-            <Select id="version-filter" value={versionParam} onChange={(e) => go({ version: e.target.value })} className="h-9 w-56">
+            <Select id="version-filter" value={versionParam} onChange={(e) => go({ version: e.target.value })} className="h-9! w-56">
               <option value="">All versions</option>
               {versionOptions.map((v) => (
                 <option key={v.version} value={v.version}>

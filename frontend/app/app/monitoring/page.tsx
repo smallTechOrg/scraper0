@@ -266,10 +266,10 @@ function MonitoringView() {
         {custom && (
           <>
             <FilterField label="From" htmlFor="from-filter">
-              <Input id="from-filter" type="date" value={from} max={to || undefined} onChange={(e) => go({ from: e.target.value })} className="h-9 w-40" />
+              <Input id="from-filter" type="date" value={from} max={to || undefined} onChange={(e) => go({ from: e.target.value })} className="h-9! w-40" />
             </FilterField>
             <FilterField label="To" htmlFor="to-filter">
-              <Input id="to-filter" type="date" value={to} min={from || undefined} onChange={(e) => go({ to: e.target.value })} className="h-9 w-40" />
+              <Input id="to-filter" type="date" value={to} min={from || undefined} onChange={(e) => go({ to: e.target.value })} className="h-9! w-40" />
             </FilterField>
           </>
         )}
