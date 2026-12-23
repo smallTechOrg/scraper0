@@ -6,6 +6,7 @@ answered through the normal job.
 Offline by default: the browser is a fake returning a `RenderResult`. Under the `browser` marker the same journey
 runs with the real `LocalBrowser` (headless Chromium, a temporary agent home) against the agent's own demo page on
 127.0.0.1. No real website is ever requested."""
+import os
 import json
 import re
 import stat
@@ -498,8 +499,9 @@ def test_the_agent_cli_pairs_reports_status_and_learns_of_a_revoke(world, tmp_pa
     assert "a@acme.org" in out and "acme" in out and "scraper0 agent run" in out
 
     cfg = store.load(home)
-    assert stat.S_IMODE(store.config_path(home).stat().st_mode) == 0o600
-    assert stat.S_IMODE(Path(home).stat().st_mode) == 0o700
+    if os.name == "posix":
+        assert stat.S_IMODE(store.config_path(home).stat().st_mode) == 0o600
+        assert stat.S_IMODE(Path(home).stat().st_mode) == 0o700
     assert cfg["server_url"] == SERVER and cfg["token"].startswith("s0r_") and cfg["token"] not in out
     assert (cfg["tenant"]["slug"], cfg["account"]["email"], cfg["name"]) == ("acme", "a@acme.org", "CLI machine")
     assert runner_view(acme, cfg["runner_id"])["status"] == "offline"
@@ -820,7 +822,8 @@ def test_browser_journey_with_the_agent_commands(world, demo_page, tmp_path, mon
     assert cfg["token"] not in log
     # the profile lives under the temporary home, private, and nothing was written under the env default either
     assert (home / store.PROFILE_NAME).is_dir() and any((home / store.PROFILE_NAME).iterdir())
-    assert stat.S_IMODE((home / store.PROFILE_NAME).stat().st_mode) == 0o700
+    if os.name == "posix":
+        assert stat.S_IMODE((home / store.PROFILE_NAME).stat().st_mode) == 0o700
     assert not (tmp_path / "agent-home-env").exists()
     assert demo_page.data_cookies and len(demo_page.data_cookies) == 1
 
