@@ -3,17 +3,16 @@
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useMemo } from "react";
+import { FilterCard, FilterField, SitePicker, TimeRange } from "@/components/filters";
 import { bucketDays, EventsCreatedChart, IMPLEMENTATION_COLOR } from "@/components/monitoring-chart";
 import {
   Badge,
   Card,
   CardHeader,
-  Checkbox,
   DataView,
   EmptyState,
   Input,
   PageHeader,
-  Select,
   Stat,
   Table,
   Td,
@@ -31,14 +30,6 @@ import {
 import { formatDate, timeAgo } from "@/lib/format";
 import { useAsync } from "@/lib/hooks";
 
-const CUSTOM = "custom";
-const WINDOWS = [
-  { days: 7, label: "Last 7 days" },
-  { days: 30, label: "Last 30 days" },
-  { days: 90, label: "Last 90 days" },
-  { days: 365, label: "Last year" },
-  { days: 0, label: "All history" },
-];
 const LABEL_ORDER = ["hard-coded", "recipe", "action plan", "removed"];
 /** Versions of actions that no longer exist: counted in the totals and tables, left out of the chart. */
 const CHART_HIDDEN = "removed";
@@ -235,46 +226,6 @@ function Overview({ data }: { data: Monitoring }) {
   );
 }
 
-function SitePicker({
-  options,
-  selected,
-  onChange,
-}: {
-  options: Array<{ id: string; name: string }>;
-  selected: string[];
-  onChange: (next: string[]) => void;
-}) {
-  const summary =
-    selected.length === 0
-      ? "All sites"
-      : selected.length === 1
-        ? (options.find((o) => o.id === selected[0])?.name ?? selected[0])
-        : `${selected.length} sites`;
-  return (
-    <details className="group relative">
-      <summary className="flex h-9 w-64 cursor-pointer list-none items-center justify-between rounded-md border border-border-strong bg-surface px-3 text-sm">
-        <span className="truncate">{summary}</span>
-        <span aria-hidden className="text-subtle">
-          ▾
-        </span>
-      </summary>
-      <div className="absolute z-20 mt-1 max-h-80 w-72 space-y-2 overflow-y-auto rounded-md border border-border bg-surface p-3 shadow-lg">
-        <button type="button" className="text-xs text-accent hover:underline" onClick={() => onChange([])}>
-          All sites
-        </button>
-        {options.map((o) => (
-          <Checkbox
-            key={o.id}
-            label={o.name}
-            checked={selected.includes(o.id)}
-            onChange={(on) => onChange(on ? [...selected, o.id] : selected.filter((x) => x !== o.id))}
-          />
-        ))}
-      </div>
-    </details>
-  );
-}
-
 function MonitoringView() {
   const router = useRouter();
   const params = useSearchParams();
@@ -303,10 +254,6 @@ function MonitoringView() {
     router.replace(`/app/monitoring${q.size ? `?${q}` : ""}`);
   }
 
-  function pickWindow(value: string) {
-    if (value === CUSTOM) go({ from: istDay(30), to: istDay() });
-    else go({ days: Number(value), from: "", to: "" });
-  }
 
   return (
     <>
@@ -314,45 +261,26 @@ function MonitoringView() {
         title="Monitoring"
         description="What scraper0 did on each website, by version: runs, failures and how many events each version created (hard-coded vs recipe), and what started the runs. The same for everyone, across every tenant."
       />
-      <div className="mb-4 flex flex-wrap items-end gap-3">
-        <div>
-          <span className="mb-1 block text-xs font-medium text-subtle">Sites</span>
+      <FilterCard>
+        <TimeRange days={days} custom={custom} onPreset={(d) => go({ days: d, from: "", to: "" })} onCustom={() => go({ from: istDay(30), to: istDay() })} />
+        {custom && (
+          <>
+            <FilterField label="From" htmlFor="from-filter">
+              <Input id="from-filter" type="date" value={from} max={to || undefined} onChange={(e) => go({ from: e.target.value })} className="h-9 w-40" />
+            </FilterField>
+            <FilterField label="To" htmlFor="to-filter">
+              <Input id="to-filter" type="date" value={to} min={from || undefined} onChange={(e) => go({ to: e.target.value })} className="h-9 w-40" />
+            </FilterField>
+          </>
+        )}
+        <FilterField label="Sites">
           <SitePicker
             options={(sites.data ?? []).map((s) => ({ id: s.site_id, name: s.name || s.site_id }))}
             selected={selected}
             onChange={(next) => go({ site: next })}
           />
-        </div>
-        <div>
-          <label htmlFor="days-filter" className="mb-1 block text-xs font-medium text-subtle">
-            Window
-          </label>
-          <Select id="days-filter" value={custom ? CUSTOM : String(days)} onChange={(e) => pickWindow(e.target.value)} className="h-9 w-44">
-            {WINDOWS.map((w) => (
-              <option key={w.days} value={w.days}>
-                {w.label}
-              </option>
-            ))}
-            <option value={CUSTOM}>Custom range</option>
-          </Select>
-        </div>
-        {custom && (
-          <>
-            <div>
-              <label htmlFor="from-filter" className="mb-1 block text-xs font-medium text-subtle">
-                From
-              </label>
-              <Input id="from-filter" type="date" value={from} max={to || undefined} onChange={(e) => go({ from: e.target.value })} className="h-9 w-40" />
-            </div>
-            <div>
-              <label htmlFor="to-filter" className="mb-1 block text-xs font-medium text-subtle">
-                To
-              </label>
-              <Input id="to-filter" type="date" value={to} min={from || undefined} onChange={(e) => go({ to: e.target.value })} className="h-9 w-40" />
-            </div>
-          </>
-        )}
-      </div>
+        </FilterField>
+      </FilterCard>
       <DataView
         state={monitoring}
         isEmpty={(d) => d.sites.length === 0}

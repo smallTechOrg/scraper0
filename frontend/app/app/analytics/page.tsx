@@ -4,7 +4,8 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useMemo } from "react";
 import { colorMap, daysBetween, StackedBars, stackByDay } from "@/components/stacked-bars";
-import { Badge, Card, CardHeader, Checkbox, DataView, EmptyState, Input, PageHeader, Select, Stat } from "@/components/ui";
+import { FilterCard, FilterField, SitePicker, TimeRange } from "@/components/filters";
+import { Badge, Card, CardHeader, DataView, EmptyState, Input, PageHeader, Select, Stat } from "@/components/ui";
 import {
   analyticsApi,
   type Analytics,
@@ -17,16 +18,8 @@ import {
 import { formatDate, timeAgo } from "@/lib/format";
 import { useAsync } from "@/lib/hooks";
 
-const CUSTOM = "custom";
 const LEARN = "learn";
 const LEARN_LABEL = "Learning and repair";
-const WINDOWS = [
-  { days: 7, label: "Last 7 days" },
-  { days: 30, label: "Last 30 days" },
-  { days: 90, label: "Last 90 days" },
-  { days: 365, label: "Last year" },
-  { days: 0, label: "All history" },
-];
 
 function istDay(offsetDays = 0): string {
   return new Date(Date.now() - offsetDays * 86400000).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
@@ -48,46 +41,6 @@ function actionOptions(catalog: AnalyticsSite[]): Array<{ value: string; label: 
     .sort((a, b) => a.label.localeCompare(b.label))
     .map((a) => ({ value: a.action, label: `${a.label}  (${a.action})` }))
     .concat([{ value: LEARN, label: LEARN_LABEL }]);
-}
-
-function SitePicker({
-  options,
-  selected,
-  onChange,
-}: {
-  options: Array<{ id: string; name: string }>;
-  selected: string[];
-  onChange: (next: string[]) => void;
-}) {
-  const summary =
-    selected.length === 0
-      ? `All sites (${options.length})`
-      : selected.length === 1
-        ? (options.find((o) => o.id === selected[0])?.name ?? selected[0])
-        : `${selected.length} sites`;
-  return (
-    <details className="relative">
-      <summary className="flex h-9 w-64 cursor-pointer list-none items-center justify-between rounded-md border border-border-strong bg-surface px-3 text-sm">
-        <span className="truncate">{summary}</span>
-        <span aria-hidden className="text-subtle">
-          ▾
-        </span>
-      </summary>
-      <div className="absolute z-20 mt-1 max-h-80 w-72 space-y-2 overflow-y-auto rounded-md border border-border bg-surface p-3 shadow-lg">
-        <button type="button" className="text-xs text-accent hover:underline" onClick={() => onChange([])}>
-          Clear: all sites
-        </button>
-        {options.map((o) => (
-          <Checkbox
-            key={o.id}
-            label={o.name}
-            checked={selected.includes(o.id)}
-            onChange={(on) => onChange(on ? [...selected, o.id] : selected.filter((x) => x !== o.id))}
-          />
-        ))}
-      </div>
-    </details>
-  );
 }
 
 function ErrorRow({ e }: { e: AnalyticsError }) {
@@ -217,45 +170,24 @@ function AnalyticsView() {
         title="Analytics"
         description="What scraper0 got done, which errors it hit and which attributes came back missing. Pick an action and sites (and, for one site and one action, a version). The same for everyone, across every tenant."
       />
-      <div className="mb-4 flex flex-wrap items-end gap-3">
-        <div>
-          <label htmlFor="days-filter" className="mb-1 block text-xs font-medium text-subtle">
-            Window
-          </label>
-          <Select
-            id="days-filter"
-            value={custom ? CUSTOM : String(days)}
-            onChange={(e) => (e.target.value === CUSTOM ? go({ from: istDay(14), to: istDay() }) : go({ days: Number(e.target.value), from: "", to: "" }))}
-            className="h-9 w-44"
-          >
-            {WINDOWS.map((w) => (
-              <option key={w.days} value={w.days}>
-                {w.label}
-              </option>
-            ))}
-            <option value={CUSTOM}>Custom range</option>
-          </Select>
-        </div>
+      <FilterCard>
+        <TimeRange
+          days={days}
+          custom={custom}
+          onPreset={(d) => go({ days: d, from: "", to: "" })}
+          onCustom={() => go({ from: istDay(14), to: istDay() })}
+        />
         {custom && (
           <>
-            <div>
-              <label htmlFor="from-filter" className="mb-1 block text-xs font-medium text-subtle">
-                From
-              </label>
+            <FilterField label="From" htmlFor="from-filter">
               <Input id="from-filter" type="date" value={from} max={to || istDay()} onChange={(e) => go({ from: e.target.value })} className="h-9 w-40" />
-            </div>
-            <div>
-              <label htmlFor="to-filter" className="mb-1 block text-xs font-medium text-subtle">
-                To
-              </label>
+            </FilterField>
+            <FilterField label="To" htmlFor="to-filter">
               <Input id="to-filter" type="date" value={to} min={from || undefined} max={istDay()} onChange={(e) => go({ to: e.target.value })} className="h-9 w-40" />
-            </div>
+            </FilterField>
           </>
         )}
-        <div>
-          <label htmlFor="action-filter" className="mb-1 block text-xs font-medium text-subtle">
-            Action
-          </label>
+        <FilterField label="Action" htmlFor="action-filter">
           <Select id="action-filter" value={action} onChange={(e) => go({ action: e.target.value })} className="h-9 w-64">
             <option value="">All actions</option>
             {actionOptions(catalog).map((o) => (
@@ -264,16 +196,12 @@ function AnalyticsView() {
               </option>
             ))}
           </Select>
-        </div>
-        <div>
-          <span className="mb-1 block text-xs font-medium text-subtle">Sites</span>
+        </FilterField>
+        <FilterField label="Sites">
           <SitePicker options={siteOptions} selected={selectedSites} onChange={(next) => go({ site: next })} />
-        </div>
+        </FilterField>
         {versionAction && versionOptions.length > 0 && (
-          <div>
-            <label htmlFor="version-filter" className="mb-1 block text-xs font-medium text-subtle">
-              Version
-            </label>
+          <FilterField label="Version" htmlFor="version-filter">
             <Select id="version-filter" value={versionParam} onChange={(e) => go({ version: e.target.value })} className="h-9 w-56">
               <option value="">All versions</option>
               {versionOptions.map((v) => (
@@ -283,9 +211,9 @@ function AnalyticsView() {
                 </option>
               ))}
             </Select>
-          </div>
+          </FilterField>
         )}
-      </div>
+      </FilterCard>
       <DataView state={state} isEmpty={() => false}>
         {(data) => (
           <Body
