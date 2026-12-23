@@ -1,6 +1,7 @@
 """End-to-end over HTTP (FastAPI TestClient): auth, tenancy, AI metering, jobs, sources, items."""
 import json
 import re
+from datetime import date, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,6 +9,11 @@ from zer0_fake import sign_in
 
 from scraper0.config import get_settings
 from scraper0.core.llm import LLMResult
+
+
+def _ahead(days: int) -> str:
+    """An event start `days` ahead of today (IST): past events are dropped, so fixtures must stay in the future."""
+    return f"{(date.today() + timedelta(days=days)).isoformat()}T07:00:00+05:30"
 
 H = {"X-Requested-With": "scraper0"}
 ADMIN = "root@example.com"
@@ -74,8 +80,8 @@ def event_page(name, date):
 @pytest.fixture
 def site(monkeypatch):
     pages = {"https://ex.org/events": '<html><body><a href="/events/a">a</a><a href="/events/b">b</a></body></html>',
-             "https://ex.org/events/a": event_page("Lake Cleanup", "2026-12-14T07:00:00+05:30"),
-             "https://ex.org/events/b": event_page("Tree Planting", "2026-12-21T07:00:00+05:30")}
+             "https://ex.org/events/a": event_page("Lake Cleanup", _ahead(7)),
+             "https://ex.org/events/b": event_page("Tree Planting", _ahead(14))}
     monkeypatch.setattr("scraper0.jobs.execute._fetcher", lambda: FakeFetcher(pages))
     return pages
 
@@ -231,7 +237,7 @@ def test_refresh_items_and_change_feed(app, site, fake_llm):
     cursor = feed["next_cursor"]
     assert refresh_ex(ann)["status"] == "succeeded"
     assert ann.get(f"/v1/items/changes?cursor={cursor}").json()["data"] == []        # nothing new
-    site["https://ex.org/events/b"] = event_page("Tree Planting", "2026-12-28T07:00:00+05:30")   # date moved
+    site["https://ex.org/events/b"] = event_page("Tree Planting", _ahead(21))   # date moved
     refresh_ex(ann)
     ch = ann.get(f"/v1/items/changes?cursor={cursor}").json()["data"]
     assert len(ch) == 1 and ch[0]["change"] == "updated" and ch[0]["item"]["data"]["name"] == "Tree Planting"
