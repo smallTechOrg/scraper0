@@ -65,6 +65,11 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.APP_UPDATE_SIGNING_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         run: npx tauri build --bundles ${{ matrix.bundles }} --config src-tauri/release.conf.json
+      - name: Install the app and start it
+        run: uv run python desktop/launch_check.py screen.png
+      - if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with: { name: "screen-${{ matrix.name }}", path: screen.png, if-no-files-found: ignore }
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}

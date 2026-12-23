@@ -197,9 +197,9 @@ class RunnerApp:
                 elif code is None:
                     entry["sign_in"] = "ok"
                 sites[site] = entry
+            self._save_recent(recent)            # before the window shows it: quitting right then loses nothing
             self.update(phase="ready", job=None, recent=recent, sites=sites)
             self._attention()
-        self._save_recent(recent)
 
     def _attention(self) -> None:
         """The one thing the person should do, or None: shown on the icon and at the top of the window."""
