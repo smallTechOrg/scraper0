@@ -23,6 +23,11 @@ from scraper0.agent.client import AgentAuthError, AgentClient, AgentError, JobGo
 from scraper0.core.render import CapturedRequest, RenderResult
 
 
+def assert_running(pid: int) -> None:
+    from scraper0.agent import browser as browser_mod        # not os.kill(pid, 0): on Windows that sends Ctrl-C
+    assert pid in {row[0] for row in browser_mod._processes()}
+
+
 def mode(path) -> int:
     return stat.S_IMODE(os.stat(path).st_mode)
 
@@ -1169,7 +1174,7 @@ def test_the_driver_is_killed_only_while_it_is_still_this_process_s_playwright_c
         assert browser_mod.kill_driver(plain.pid) is False and browser_mod.kill_driver(foreign) is False
         time.sleep(0.2)
         assert plain.poll() is None
-        os.kill(foreign, 0)                                            # both still running
+        assert_running(foreign)                                          # both still running
         assert browser_mod.kill_driver(driver.pid) is True
         assert driver.wait(timeout=10) != 0
         assert browser_mod.kill_driver(driver.pid) is False            # gone (reaped): nothing to kill
@@ -1197,7 +1202,7 @@ def test_a_browser_another_process_started_on_the_profile_is_left_alone(tmp_path
             time.sleep(0.05)
         assert browser_mod.profile_pids(profile) == {pid}
         assert browser_mod.kill_profile_browsers(profile) == set()
-        os.kill(pid, 0)                                                # still running
+        assert_running(pid)                                              # still running
         assert browser_mod.kill_profile_browsers(profile, known={pid}) == {pid}    # unless it was recorded as ours
     finally:
         try:

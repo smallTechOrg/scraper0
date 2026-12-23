@@ -52,6 +52,15 @@ class _RedactingFormatter(logging.Formatter):
         return GENERIC.text(super().format(record)) or ""
 
 
+def _utf8_output() -> None:
+    """Windows gives a redirected stdout the machine's code page, where printing a name or a page title can raise."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):      # not a text file (tests), or closed
+            pass
+
+
 def _quiet_logging() -> None:
     """Library log lines stay out of the agent's output below WARNING; WARNING and above go to stderr, redacted
     (P2.1): structlog's through `_redact_event` (and the rendered line once more), stdlib logging's through
@@ -510,6 +519,7 @@ def main(argv: list[str] | None = None, configure_logging: bool = False) -> int:
     """→ the exit code. `configure_logging` is for the process entry point (it changes global logging)."""
     args = build_parser().parse_args(argv)
     if configure_logging:
+        _utf8_output()
         _quiet_logging()
     try:
         return int(args.fn(args) or 0)
