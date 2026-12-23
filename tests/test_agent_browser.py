@@ -460,3 +460,36 @@ def test_failure_evidence_has_the_title_of_a_page_that_loaded(sites, opened, tmp
         wire.to_wire(browser.render(a.url + "/titled"))
     assert e.value.code == "result_too_large"
     assert e.value.evidence == {"url": a.url + "/titled", "title": "Titled & loaded"}
+
+
+def test_every_job_runs_in_the_one_runner_tab_and_leaves_it_idle(sites, opened, tmp_path):
+    """Opening a tab brings Chrome to the front on macOS, so jobs reuse the window's own tab: no tab is opened for a
+    job, what a job registered on the tab is removed with it, and the tab is left on the idle page."""
+    a, _ = sites
+    browser = opened(tmp_path / "profile", a.host)
+    browser.start()
+    [tab] = browser._ctx.pages
+    opened_tabs = []
+    browser._submit(lambda: browser._ctx.on("page", lambda p: opened_tabs.append(p)), 10, "x", "x")
+    for _ in range(3):
+        assert "local site" in browser.render(a.url + "/", block_resources=False).html
+        assert browser._ctx.pages == [tab]
+    assert opened_tabs == []
+    assert browser._submit(lambda: tab.title(), 10, "x", "x") == "scraper0 runner · idle"
+    hits = len(a.hits)
+    time.sleep(0.3)
+    assert len(a.hits) == hits                                         # nothing of the last job runs on in the tab
+    routes = browser._submit(lambda: len(getattr(tab._impl_obj, "_routes", [])), 10, "x", "x")
+    assert routes == 0                                                 # each job's route went with it
+
+
+def test_a_closed_runner_tab_is_replaced_by_the_next_job(sites, opened, tmp_path):
+    a, _ = sites
+    browser = opened(tmp_path / "profile", a.host)
+    browser.start()
+    [tab] = browser._ctx.pages
+    browser._submit(lambda: browser._ctx.new_page(), 10, "x", "x")     # the person keeps one tab of their own open
+    browser._submit(lambda: tab.close(), 10, "x", "x")                 # …and closes the runner tab
+    assert "local site" in browser.render(a.url + "/", block_resources=False).html
+    assert "local site" in browser.render(a.url + "/", block_resources=False).html
+    assert len(browser._ctx.pages) == 2                                # theirs and one new runner tab, reused
