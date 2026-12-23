@@ -1371,7 +1371,7 @@ const V2_MESSAGES: Record<string, (serverMessage: string, details: Record<string
     m ||
     "The runner's Chrome profile has no sign-in for this site, so nothing was opened. Stop the runner and run uv run scraper0 agent login <site_id>.",
   runner_outdated: (m) =>
-    m || "This runner's scraper0 is too old for this action: update the checkout on that machine and restart uv run scraper0 agent run.",
+    m || "This runner's scraper0 is too old for this action. The runner app updates by itself: leave it open. From a checkout: update it and restart uv run scraper0 agent run.",
 };
 
 /** The cool-down kinds of P3.6, in words. */

@@ -138,8 +138,8 @@ function SessionBadges({ runner }: { runner: Runner }) {
             </span>
             {pacing[siteId] && <PacingLine pacing={pacing[siteId]} />}
             {sess && !ok && runner.mine && (
-              <span className="mt-1 block text-subtle">
-                Sign in: <Cmd>{`uv run scraper0 agent login ${siteId}`}</Cmd>
+              <span className="mt-1 block text-subtle" title={`In a terminal: uv run scraper0 agent login ${siteId}`}>
+                Sign in again from the runner app
               </span>
             )}
           </li>
@@ -346,8 +346,8 @@ function AddRunnerModal({
   } else if (paired) {
     state = (
       <Alert tone="accent">
-        <strong className="font-semibold">Paired.</strong> Now start it with <Cmd>uv run scraper0 agent run</Cmd>; it shows
-        as online within a few seconds.
+        <strong className="font-semibold">Paired.</strong> The runner app shows as online within a few seconds. From a
+        terminal, start it with <Cmd>uv run scraper0 agent run</Cmd>.
       </Alert>
     );
   } else if (expired) {
@@ -379,7 +379,7 @@ function AddRunnerModal({
       description={
         paired
           ? "This machine is paired. Keep the runner running to take jobs."
-          : "Run these two commands on the machine that should do the browsing."
+          : "Do this on the computer that should do the browsing."
       }
       size="lg"
       footer={
@@ -396,29 +396,57 @@ function AddRunnerModal({
             <p className="text-xs text-subtle">Works once, for 10 minutes. It is not shown again after you close this window.</p>
           </div>
         )}
-        {/* Once paired the code is spent, so the pair command (which contains it) goes too. */}
         {!paired && (
-          <div className="space-y-1.5">
-            <p className="text-sm font-medium">1. Pair this machine</p>
-            <CodeBlock label="Pair command" code={pairCommand} />
+          <div className="space-y-2">
+            <p className="text-sm font-medium">Install the runner app and paste the code into it</p>
+            <RunnerDownloads />
+            <p className="text-xs text-subtle">
+              It needs Google Chrome. Windows and macOS warn the first time you open it. On Windows choose More info, then
+              Run anyway. On a Mac choose Open Anyway in System Settings, Privacy &amp; Security.
+            </p>
           </div>
         )}
-        <div className="space-y-1.5">
-          <p className="text-sm font-medium">{paired ? "Start the runner" : "2. Start the runner"}</p>
-          <CodeBlock label="Run command" code="uv run scraper0 agent run" />
-          <p className="text-xs text-subtle">
-            Run {paired ? "it" : "both"} from the root of a checkout of scraper0. A Chrome window opens on a profile used only by
-            the runner.
-          </p>
-          <p className="text-xs text-subtle">
-            Update the checkout first: <Cmd>git pull && uv sync</Cmd>. An older runner cannot run site reads and does not
-            strip login data on the machine.
-          </p>
-        </div>
+        <details className="text-sm">
+          <summary className="cursor-pointer text-muted">Use a terminal instead</summary>
+          <div className="mt-2 space-y-2">
+            {/* Once paired the code is spent, so the pair command (which contains it) goes too. */}
+            {!paired && <CodeBlock label="Pair command" code={pairCommand} />}
+            <CodeBlock label="Run command" code="uv run scraper0 agent run" />
+            <p className="text-xs text-subtle">
+              Run {paired ? "it" : "both"} from the root of an up-to-date checkout of scraper0 (
+              <Cmd>git pull && uv sync</Cmd>).
+            </p>
+          </div>
+        </details>
         {state}
         {error && <Alert>{error}</Alert>}
       </div>
     </Modal>
+  );
+}
+
+// The latest release's files (desktop/release_files.py names them; docs/runner-app.md).
+const DOWNLOADS = "https://github.com/smallTechOrg/scraper0/releases/latest/download";
+const RUNNER_APPS = [
+  { label: "Windows", file: "scraper0-runner-windows.exe" },
+  { label: "Mac (Apple silicon)", file: "scraper0-runner-mac-apple-silicon.dmg" },
+  { label: "Mac (Intel)", file: "scraper0-runner-mac-intel.dmg" },
+];
+
+function RunnerDownloads() {
+  return (
+    <ul className="flex flex-wrap gap-2">
+      {RUNNER_APPS.map((a) => (
+        <li key={a.file}>
+          <a
+            href={`${DOWNLOADS}/${a.file}`}
+            className="inline-flex rounded-md border border-border px-3 py-1.5 text-sm font-medium hover:bg-surface-2"
+          >
+            {a.label}
+          </a>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -870,14 +898,14 @@ function TestFailureView({ failure }: { failure: TestFailure }) {
       )}
       {failure.code === "runner_needs_login" && (
         <p className="mt-1">
-          Sign in to the site in the runner&apos;s Chrome window, or stop the runner and run{" "}
-          <Cmd>{`uv run scraper0 agent login ${failure.siteId ?? "<site_id>"}`}</Cmd>, then try again.
+          Choose Sign in in the runner app, then try again. From a terminal: stop the runner and run{" "}
+          <Cmd>{`uv run scraper0 agent login ${failure.siteId ?? "<site_id>"}`}</Cmd>.
         </p>
       )}
       {failure.code === "runner_session_missing" && (
         <p className="mt-1">
-          Stop the runner and run <Cmd>{`uv run scraper0 agent login ${failure.siteId ?? "<site_id>"}`}</Cmd>, then
-          try again.
+          Choose Sign in in the runner app, then try again. From a terminal: stop the runner and run{" "}
+          <Cmd>{`uv run scraper0 agent login ${failure.siteId ?? "<site_id>"}`}</Cmd>.
         </p>
       )}
       {failure.code === "runner_rate_limited" && failure.limit !== "page_loads" && failure.limit !== "writes" && (
