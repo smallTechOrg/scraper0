@@ -63,7 +63,7 @@ jobs:
         working-directory: desktop
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.APP_UPDATE_SIGNING_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.APP_UPDATE_SIGNING_PASSWORD }}
         run: npx tauri build --bundles ${{ matrix.bundles }} --config src-tauri/release.conf.json
       - name: Install the app and start it
         run: uv run python desktop/launch_check.py screen.png
