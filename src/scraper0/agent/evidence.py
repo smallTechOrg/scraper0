@@ -204,8 +204,9 @@ def _screenshot(page, hide: list[str], left_ms, max_bytes: int) -> tuple[dict | 
                 return None, "timeout"
             try:
                 data = page.screenshot(type="jpeg", quality=quality, full_page=False, timeout=ms)
-            except Exception:  # noqa: BLE001 — a page that never settles (fonts), or a closed tab
-                return None, "timeout" if left_ms() <= 0 else "failed"
+            except Exception as e:  # noqa: BLE001 — a page that never settles (fonts), or a closed tab
+                # by the error first: Playwright's timer can fire some ms before this clock reaches the deadline
+                return None, "timeout" if type(e).__name__ == "TimeoutError" or left_ms() <= 0 else "failed"
             if not isinstance(data, (bytes, bytearray)) or not bytes(data).startswith(JPEG_MAGIC):
                 return None, "failed"
             if len(data) <= max_bytes:
