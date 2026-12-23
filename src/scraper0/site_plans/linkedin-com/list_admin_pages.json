@@ -1,0 +1,317 @@
+{
+  "plan_version": 1,
+  "kind": "action",
+  "mode": "lookup",
+  "name": "LinkedIn: the company pages this account administers",
+  "timeout_ms": 30000,
+  "run_timeout_s": 120,
+  "pace": {
+    "min_ms": 3000,
+    "max_ms": 9000
+  },
+  "safety": {
+    "session_cookie": "li_at",
+    "same_site": "domain",
+    "rate_limit_statuses": [
+      429,
+      999
+    ],
+    "throttle_403_paths": [
+      "/voyager/api/"
+    ],
+    "url_rules": [
+      {
+        "kind": "captcha",
+        "segment_contains": "captcha"
+      },
+      {
+        "kind": "logout",
+        "first_segment": [
+          "login",
+          "login-submit",
+          "uas",
+          "authwall",
+          "signup",
+          "signin",
+          "reg"
+        ]
+      },
+      {
+        "kind": "logout",
+        "path_prefix": [
+          "/checkpoint/lg/",
+          "/checkpoint/rm/sign-in-another-account",
+          "/m/login"
+        ]
+      },
+      {
+        "kind": "checkpoint",
+        "first_segment": [
+          "checkpoint"
+        ]
+      }
+    ],
+    "markers": {
+      "captcha": [
+        "iframe[src*='captcha' i]",
+        "iframe[src*='recaptcha']",
+        "iframe[src*='arkoselabs']",
+        "iframe[src*='funcaptcha']",
+        "iframe[title*='captcha' i]",
+        "#captcha-internal",
+        "form[action*='captcha']"
+      ],
+      "logout": [
+        "input#username",
+        "input[name='session_key']",
+        "form[action*='login']",
+        ".authwall",
+        "[data-test-id*='authwall']",
+        "#authwall"
+      ]
+    },
+    "http_error": "continue"
+  },
+  "evidence": {
+    "scope": [
+      "[role='alertdialog']",
+      "[role='dialog']",
+      "main",
+      "body"
+    ],
+    "hide": [
+      "#msg-overlay",
+      "[data-testid*='msg-overlay']",
+      ".msg-overlay-container",
+      "aside[aria-label*='messaging' i]"
+    ]
+  },
+  "inputs": {},
+  "steps": [
+    {
+      "id": "open",
+      "type": "browser",
+      "do": "goto",
+      "url": "{site.base_url}/feed/",
+      "wait_until": "domcontentloaded",
+      "note": "Opening the feed"
+    },
+    {
+      "id": "session",
+      "type": "session",
+      "key": "linkedin",
+      "sign_in": {
+        "url": "{site.base_url}/login",
+        "check_url": "{site.base_url}/feed/"
+      },
+      "logged_in": {
+        "visible": [
+          {
+            "css": "[data-testid=\"primary-nav\"]"
+          },
+          {
+            "css": "header a[href*=\"/notifications/\"]"
+          },
+          {
+            "css": "header a[href*=\"/mynetwork\"]"
+          },
+          {
+            "css": "img.global-nav__me-photo"
+          },
+          {
+            "css": "button.global-nav__primary-link-me-menu-trigger"
+          },
+          {
+            "css": "#global-nav"
+          },
+          {
+            "css": "header.global-nav"
+          }
+        ],
+        "timeout_ms": 15000,
+        "unless": {
+          "any": [
+            {
+              "visible": [
+                {
+                  "css": "input#session_key"
+                },
+                {
+                  "css": "form.login__form"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "note": "Checking the LinkedIn sign-in"
+    },
+    {
+      "id": "find",
+      "type": "any_of",
+      "note": "Reading the pages you administer",
+      "alternatives": [
+        [
+          {
+            "id": "rail",
+            "type": "expect",
+            "visible": {
+              "css": "aside a[href*='/company/'][href*='/admin']"
+            },
+            "timeout_ms": 5000
+          },
+          {
+            "id": "rail_pages",
+            "type": "extract",
+            "each": [
+              "aside a[href*='/company/'][href*='/admin']"
+            ],
+            "max": 50,
+            "fields": {
+              "admin_url": {
+                "css": "a[href]",
+                "attr": "href",
+                "url": true
+              },
+              "page_id": {
+                "css": "a[href]",
+                "attr": "href",
+                "regex": "/company/(\\d+)/admin",
+                "required": true
+              },
+              "name": {
+                "text": true,
+                "whitespace": "collapse",
+                "max_chars": 200,
+                "required": true
+              },
+              "slug": {
+                "css": "a[href]",
+                "attr": "href",
+                "regex": "/company/([^/\\d][^/?#]*)/"
+              }
+            }
+          }
+        ],
+        [
+          {
+            "id": "me",
+            "type": "browser",
+            "do": "click",
+            "timeout_ms": 5000,
+            "target": [
+              {
+                "role": "button",
+                "name": "Me",
+                "exact": true
+              },
+              {
+                "css": "button[aria-label^='Me ']"
+              },
+              {
+                "css": "button.global-nav__primary-link-me-menu-trigger"
+              },
+              {
+                "text": "Me",
+                "exact": true
+              }
+            ]
+          },
+          {
+            "id": "menu",
+            "type": "browser",
+            "do": "wait_for",
+            "target": {
+              "css": "[role='menu']"
+            },
+            "timeout_ms": 5000
+          },
+          {
+            "id": "menu_pages",
+            "type": "extract",
+            "each": [
+              "[role='menu'] a[href*='/company/'][href*='/admin']"
+            ],
+            "max": 50,
+            "fields": {
+              "admin_url": {
+                "css": "a[href]",
+                "attr": "href",
+                "url": true
+              },
+              "page_id": {
+                "css": "a[href]",
+                "attr": "href",
+                "regex": "/company/(\\d+)/admin",
+                "required": true
+              },
+              "name": {
+                "text": true,
+                "whitespace": "collapse",
+                "max_chars": 200,
+                "required": true
+              },
+              "slug": {
+                "css": "a[href]",
+                "attr": "href",
+                "regex": "/company/([^/\\d][^/?#]*)/"
+              }
+            }
+          }
+        ],
+        [
+          {
+            "id": "none",
+            "type": "expect",
+            "visible": [
+              {
+                "css": "[data-testid=\"primary-nav\"]"
+              },
+              {
+                "css": "header a[href*=\"/notifications/\"]"
+              },
+              {
+                "css": "header a[href*=\"/mynetwork\"]"
+              },
+              {
+                "css": "img.global-nav__me-photo"
+              },
+              {
+                "css": "button.global-nav__primary-link-me-menu-trigger"
+              },
+              {
+                "css": "#global-nav"
+              },
+              {
+                "css": "header.global-nav"
+              }
+            ],
+            "timeout_ms": 5000,
+            "message": "LinkedIn shows neither the pages rail nor the Me menu"
+          }
+        ]
+      ]
+    }
+  ],
+  "output": {
+    "pages": {
+      "first_of": [
+        "vars.rail_pages",
+        "vars.menu_pages"
+      ],
+      "type": "list",
+      "default": []
+    },
+    "count": {
+      "first_of": [
+        "vars.rail_pages",
+        "vars.menu_pages"
+      ],
+      "type": "count"
+    },
+    "page_loads": {
+      "from": "usage.page_loads",
+      "type": "int"
+    }
+  }
+}

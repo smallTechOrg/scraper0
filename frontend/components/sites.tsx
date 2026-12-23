@@ -11,6 +11,7 @@ import {
   type Action,
   type ActionStatus,
   type ActionSummary,
+  type RunOn,
   type VersionStatus,
 } from "@/lib/api";
 import type { ItemRow } from "./items-table";
@@ -39,16 +40,49 @@ export function KindBadge({ kind }: { kind: string }) {
   return <Badge tone={kind === "write" ? "accent" : "neutral"}>{kind}</Badge>;
 }
 
-/** One chip per action: name + status, coloured by status. */
+/**
+ * "local" when the work runs on a person's paired local runner (spec/local-runner.md). Cloud is the default and
+ * shows nothing unless `showCloud` is set.
+ */
+export function RunOnBadge({
+  runOn,
+  showCloud = false,
+  className,
+}: {
+  runOn: RunOn | string | null | undefined;
+  showCloud?: boolean;
+  className?: string;
+}) {
+  if (runOn === "local") {
+    return (
+      <span title="Runs on a person's paired local runner, in their own Chrome profile" className="inline-flex">
+        <Badge tone="accent" className={className}>
+          local
+        </Badge>
+      </span>
+    );
+  }
+  if (!showCloud) return null;
+  return (
+    <Badge tone="neutral" className={className}>
+      cloud
+    </Badge>
+  );
+}
+
+/** One chip per action: name + status, coloured by status; local actions also get a `local` badge. */
 export function ActionChips({ actions, empty = "No actions yet" }: { actions: ActionSummary[]; empty?: ReactNode }) {
   if (actions.length === 0) return <span className="text-xs text-subtle">{empty}</span>;
   return (
     <span className="flex flex-wrap gap-1.5">
       {actions.map((a) => (
-        <Badge key={a.name} tone={STATUS_TONE[a.status] ?? "neutral"} className="font-mono">
-          {a.name}
-          <span className="font-sans font-normal opacity-80">· {a.status}</span>
-        </Badge>
+        <span key={a.name} className="inline-flex items-center gap-1">
+          <Badge tone={STATUS_TONE[a.status] ?? "neutral"} className="font-mono">
+            {a.name}
+            <span className="font-sans font-normal opacity-80">· {a.status}</span>
+          </Badge>
+          <RunOnBadge runOn={a.run_on} />
+        </span>
       ))}
     </span>
   );
@@ -119,6 +153,10 @@ export function isLookup(action: Pick<Action, "kind" | "entity" | "input_schema"
   return !action.entity;
 }
 
+/** The address as typed (trimmed), with `https://` added only when no scheme was typed; null when it does not parse
+ * as an http(s) URL with a dotted host. `new URL()` is only a pre-check: its rewritten form is never sent, because it
+ * can hide a mistake the server must see (a doubled paste `https://a.comhttps://a.com` would become
+ * `https://a.comhttps//a.com` and slip past the server's doubled-address check). */
 export function normaliseUrl(raw: string): string | null {
   const v = raw.trim();
   if (!v) return null;
@@ -127,7 +165,7 @@ export function normaliseUrl(raw: string): string | null {
     const u = new URL(withScheme);
     if (u.protocol !== "http:" && u.protocol !== "https:") return null;
     if (!u.hostname.includes(".")) return null;
-    return u.toString();
+    return withScheme;
   } catch {
     return null;
   }

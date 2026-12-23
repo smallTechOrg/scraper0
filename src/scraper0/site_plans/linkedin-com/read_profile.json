@@ -1,0 +1,369 @@
+{
+  "plan_version": 1,
+  "kind": "action",
+  "mode": "lookup",
+  "name": "LinkedIn: read a profile",
+  "timeout_ms": 30000,
+  "pace": {
+    "min_ms": 3000,
+    "max_ms": 9000
+  },
+  "safety": {
+    "session_cookie": "li_at",
+    "same_site": "domain",
+    "rate_limit_statuses": [
+      429,
+      999
+    ],
+    "throttle_403_paths": [
+      "/voyager/api/"
+    ],
+    "url_rules": [
+      {
+        "kind": "captcha",
+        "segment_contains": "captcha"
+      },
+      {
+        "kind": "logout",
+        "first_segment": [
+          "login",
+          "login-submit",
+          "uas",
+          "authwall",
+          "signup",
+          "signin",
+          "reg"
+        ]
+      },
+      {
+        "kind": "logout",
+        "path_prefix": [
+          "/checkpoint/lg/",
+          "/checkpoint/rm/sign-in-another-account",
+          "/m/login"
+        ]
+      },
+      {
+        "kind": "checkpoint",
+        "first_segment": [
+          "checkpoint"
+        ]
+      }
+    ],
+    "markers": {
+      "captcha": [
+        "iframe[src*='captcha' i]",
+        "iframe[src*='recaptcha']",
+        "iframe[src*='arkoselabs']",
+        "iframe[src*='funcaptcha']",
+        "iframe[title*='captcha' i]",
+        "#captcha-internal",
+        "form[action*='captcha']"
+      ],
+      "logout": [
+        "input#username",
+        "input[name='session_key']",
+        "form[action*='login']",
+        ".authwall",
+        "[data-test-id*='authwall']",
+        "#authwall"
+      ]
+    },
+    "http_error": "continue"
+  },
+  "inputs": {
+    "profile": {
+      "type": "string",
+      "required": true,
+      "max_length": 300,
+      "normalize": {
+        "pattern": "(?i)^(?:(?:(?:https?://)?(?:[a-z]{1,3}\\.)?(?:www\\.)?linkedin\\.com/|/)?in/|(?!in/)(?=(?:[\\w\\-.~\\u0300-\\u036f]|%(?!2e|2f|5c)[0-9a-f]{2}){3,100}/?(?:[?#].*)?$))(?!\\.+(?:[/?#]|$))(?P<value>(?:[\\w\\-.~\\u0300-\\u036f]|%(?!2e|2f|5c)[0-9a-f]{2}){3,100})(?:[/?#].*)?$"
+      },
+      "example": "williamhgates",
+      "description": "a LinkedIn profile URL (https://www.linkedin.com/in/<handle>/) or the handle alone"
+    }
+  },
+  "steps": [
+    {
+      "id": "open",
+      "type": "browser",
+      "do": "goto",
+      "url": "{site.base_url}/in/{input.profile}/",
+      "wait_until": "domcontentloaded",
+      "note": "Opening the profile"
+    },
+    {
+      "id": "session",
+      "type": "session",
+      "key": "linkedin",
+      "sign_in": {
+        "url": "{site.base_url}/login",
+        "check_url": "{site.base_url}/feed/"
+      },
+      "logged_in": {
+        "visible": [
+          {
+            "css": "[data-testid=\"primary-nav\"]"
+          },
+          {
+            "css": "header a[href*=\"/notifications/\"]"
+          },
+          {
+            "css": "header a[href*=\"/mynetwork\"]"
+          },
+          {
+            "css": "img.global-nav__me-photo"
+          },
+          {
+            "css": "button.global-nav__primary-link-me-menu-trigger"
+          },
+          {
+            "css": "#global-nav"
+          },
+          {
+            "css": "header.global-nav"
+          }
+        ],
+        "timeout_ms": 15000,
+        "unless": {
+          "any": [
+            {
+              "visible": [
+                {
+                  "css": "input#session_key"
+                },
+                {
+                  "css": "form.login__form"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "note": "Checking the LinkedIn sign-in"
+    },
+    {
+      "id": "found",
+      "type": "expect",
+      "all": [
+        {
+          "visible": [
+            {
+              "css": "[componentkey$='Topcard'] h2"
+            },
+            {
+              "css": "main h1"
+            },
+            {
+              "css": "h1.text-heading-xlarge"
+            }
+          ],
+          "timeout_ms": 15000,
+          "unless": {
+            "any": [
+              {
+                "text_contains": "This page doesn't exist",
+                "timeout_ms": 0
+              },
+              {
+                "text_contains": "This page doesn’t exist",
+                "timeout_ms": 0
+              },
+              {
+                "url_contains": "/404/",
+                "timeout_ms": 0
+              }
+            ]
+          }
+        },
+        {
+          "not": {
+            "any": [
+              {
+                "text_contains": "This page doesn't exist",
+                "timeout_ms": 0
+              },
+              {
+                "text_contains": "This page doesn’t exist",
+                "timeout_ms": 0
+              },
+              {
+                "url_contains": "/404/",
+                "timeout_ms": 0
+              }
+            ]
+          }
+        }
+      ],
+      "message": "LinkedIn shows no profile at that address"
+    },
+    {
+      "id": "top",
+      "type": "extract",
+      "target": {
+        "css": "main"
+      },
+      "fields": {
+        "name": {
+          "css": [
+            "[componentkey$='Topcard'] h2",
+            "h1"
+          ],
+          "required": true,
+          "message": "LinkedIn shows no profile at that address"
+        },
+        "headline": {
+          "css": [
+            "[componentkey$='Topcard'] div:has(h2) + p",
+            "div.text-body-medium.break-words",
+            "main section div.text-body-medium",
+            "section div.text-body-medium"
+          ]
+        },
+        "location": {
+          "css": [
+            "[componentkey$='Topcard'] div:has(h2) ~ div > p:first-child",
+            "span.text-body-small.inline.t-black--light.break-words",
+            "main section span.text-body-small",
+            "section span.text-body-small"
+          ]
+        },
+        "followers": {
+          "regex": "([\\d,.]+[KM]?)\\s+followers"
+        },
+        "connections": {
+          "regex": "(\\d+\\+?)\\s+connections"
+        },
+        "current_company": {
+          "css": [
+            "[componentkey$='Topcard'] div:has(h2) + p + p"
+          ]
+        }
+      }
+    },
+    {
+      "id": "scroll",
+      "type": "browser",
+      "do": "press",
+      "key": "End",
+      "optional": true,
+      "settle_ms": 500,
+      "timeout_ms": 3000
+    },
+    {
+      "id": "about",
+      "type": "extract",
+      "target": [
+        {
+          "css": "[componentkey$='About']"
+        },
+        {
+          "css": "section:has(#about)"
+        }
+      ],
+      "optional": true,
+      "timeout_ms": 3000,
+      "fields": {
+        "about": {
+          "css": [
+            "[data-testid='expandable-text-box']",
+            "div.inline-show-more-text span[aria-hidden='true']",
+            "div.display-flex.ph5.pv3 span[aria-hidden='true']"
+          ]
+        }
+      }
+    },
+    {
+      "id": "experience",
+      "type": "extract",
+      "target": [
+        {
+          "css": "[componentkey$='Experience']"
+        },
+        {
+          "css": "section:has(#experience)"
+        }
+      ],
+      "optional": true,
+      "timeout_ms": 3000,
+      "fields": {
+        "current_title": {
+          "css": [
+            "li.artdeco-list__item div.t-bold span[aria-hidden='true']",
+            "li div.t-bold span"
+          ]
+        },
+        "current_company": {
+          "css": [
+            "li.artdeco-list__item span.t-14.t-normal span[aria-hidden='true']",
+            "li span.t-14 span"
+          ]
+        }
+      }
+    },
+    {
+      "id": "experience_group",
+      "type": "extract",
+      "target": {
+        "css": "section:has(#experience) ul > li:first-child:has(li div.t-bold)"
+      },
+      "optional": true,
+      "timeout_ms": 500,
+      "fields": {
+        "current_title": {
+          "css": [
+            "li li div.t-bold span[aria-hidden='true']",
+            "li li div.t-bold span"
+          ]
+        },
+        "current_company": {
+          "css": [
+            "div.t-bold span[aria-hidden='true']",
+            "div.t-bold span"
+          ]
+        }
+      }
+    }
+  ],
+  "output": {
+    "profile_url": {
+      "template": "{site.base_url}/in/{input.profile}/"
+    },
+    "handle": {
+      "from": "input.profile"
+    },
+    "name": {
+      "from": "vars.top.name",
+      "required": true,
+      "message": "LinkedIn shows no profile at that address"
+    },
+    "headline": {
+      "from": "vars.top.headline"
+    },
+    "location": {
+      "from": "vars.top.location"
+    },
+    "followers": {
+      "from": "vars.top.followers"
+    },
+    "connections": {
+      "from": "vars.top.connections"
+    },
+    "about": {
+      "from": "vars.about.about"
+    },
+    "current_title": {
+      "first_of": [
+        "vars.experience_group.current_title",
+        "vars.experience.current_title"
+      ]
+    },
+    "current_company": {
+      "first_of": [
+        "vars.experience_group.current_company",
+        "vars.experience.current_company",
+        "vars.top.current_company"
+      ]
+    }
+  }
+}

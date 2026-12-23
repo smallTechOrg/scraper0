@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 import structlog
 
-from scraper0.core.fetch import is_public_url
+from scraper0.core.urls import is_public_url
 
 log = structlog.get_logger(__name__)
 
@@ -88,6 +88,115 @@ def is_js_shell(html: str, visible_text: str) -> bool:
 def _site(host: str) -> str:
     parts = (host or "").removeprefix("www.").split(".")
     return ".".join(parts[-2:]) if len(parts) >= 2 else host
+
+
+def _open_by_click(ctx, page, url: str, texts: list[str], allowed) -> list[dict]:
+    """Click the element showing each text; where the browser ends up is that item's page."""
+    opened = []
+    for text in texts:
+        probe = " ".join(text.split())[:28].strip()
+        if len(probe) < 4:
+            continue
+        try:
+            loc = page.get_by_text(probe, exact=False).first
+            loc.scroll_into_view_if_needed(timeout=2000)
+            before, pages_before = page.url, len(ctx.pages)
+            loc.click(timeout=3000)
+            try:
+                page.wait_for_url(lambda u: u != before, timeout=4000)
+            except Exception:  # noqa: BLE001 — a new tab, or a click that does not navigate
+                pass
+            target = ctx.pages[-1] if len(ctx.pages) > pages_before else page
+            try:
+                target.wait_for_load_state("domcontentloaded", timeout=5000)
+            except Exception:  # noqa: BLE001
+                pass
+            after = target.url
+            if after and after != before and allowed(after):
+                canonical = target.evaluate(
+                    "() => (document.querySelector('link[rel=canonical]') || {}).href || "
+                    "(document.querySelector('meta[property=\"og:url\"]') || {}).content || ''")
+                opened.append({"text": text, "url": after, "canonical": canonical or ""})
+            if target is not page:
+                target.close()
+            elif page.url != before:
+                page.goto(url, wait_until="networkidle", timeout=NAV_TIMEOUT_MS)
+        except Exception as e:  # noqa: BLE001 — best effort: a link that can't be found stays unknown
+            log.info("render_click_failed", url=url, text=probe, error=str(e)[:120])
+            try:
+                if page.url != url:
+                    page.goto(url, wait_until="networkidle", timeout=NAV_TIMEOUT_MS)
+            except Exception:  # noqa: BLE001
+                break
+    return opened
+
+
+def render_in_context(ctx, url: str, allowed, block_resources: bool = True, clicks: list[str] | None = None) -> RenderResult:
+    """Render `url` in a new tab of the browser context `ctx` and close the tab. One implementation for the cloud
+    renderer (a fresh context per render) and the local runner (a person's persistent Chrome profile:
+    agent/browser.py). `allowed(url)` is the SSRF guard applied to every request the page makes; images, media and
+    fonts are skipped when `block_resources`. Raises what Playwright raises when the tab cannot be opened or read."""
+    captured: list[tuple[str, str]] = []
+    calls: list[CapturedRequest] = []
+    site = _site(urlsplit(url).hostname or "")
+    page = ctx.new_page()
+    try:
+        def route(r):
+            req = r.request
+            if (block_resources and req.resource_type in _BLOCK_TYPES) or not allowed(req.url):
+                r.abort()
+            else:
+                r.continue_()
+        page.route("**/*", route)
+
+        def on_response(resp):
+            try:
+                req = resp.request
+                if (req.resource_type in ("xhr", "fetch") and req.method == "GET" and resp.status == 200
+                        and "json" in (resp.headers.get("content-type") or "")
+                        and _site(urlsplit(resp.url).hostname or "") == site
+                        and len(captured) < MAX_JSON_RESPONSES):
+                    body = resp.text()
+                    if len(body) <= MAX_JSON_BYTES:
+                        captured.append((resp.url, body))
+            except Exception:  # noqa: BLE001 — a body can be unavailable after navigation
+                pass
+            try:
+                req = resp.request
+                if req.resource_type not in ("xhr", "fetch") or len(calls) >= MAX_CAPTURED:
+                    return
+                ctype = (resp.headers.get("content-type") or "").lower()
+                text = None
+                if any(t in ctype for t in ("json", "text", "html", "xml", "javascript")):
+                    text = resp.text()
+                    if len(text) > MAX_CAPTURE_BYTES:
+                        text = None
+                headers, dropped = clean_headers(req.headers)
+                raw = {k.lower(): v for k, v in req.headers.items() if k.lower() in dropped and k.lower() != "cookie"}
+                calls.append(CapturedRequest(req.method, req.url, headers, req.post_data, resp.status, ctype,
+                                             text, dropped, {k.lower(): v for k, v in resp.headers.items()}, raw))
+            except Exception:  # noqa: BLE001
+                pass
+        page.on("response", on_response)
+
+        try:
+            page.goto(url, wait_until="networkidle", timeout=NAV_TIMEOUT_MS)
+        except Exception as e:  # noqa: BLE001 — pages that poll forever never go idle: use what loaded
+            log.info("render_no_idle", url=url, error=str(e)[:120])
+        try:  # trigger lazy-loaded lists once
+            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            page.wait_for_timeout(700)
+        except Exception:  # noqa: BLE001
+            pass
+        html = page.content()
+        final = page.url
+        opened = _open_by_click(ctx, page, final, clicks, allowed) if clicks else []
+    finally:
+        try:
+            page.close()
+        except Exception:  # noqa: BLE001 — the tab or its window is already gone
+            pass
+    return RenderResult(html=html, final_url=final, json_responses=captured, requests=calls, opened=opened)
 
 
 class Renderer:
@@ -194,110 +303,16 @@ class Renderer:
             self._host_ok[host] = self._allow(url)       # SSRF guard for every sub-request, cached per host
         return self._host_ok[host]
 
-    def _open_by_click(self, ctx, page, url: str, texts: list[str]) -> list[dict]:
-        """Click the element showing each text; where the browser ends up is that item's page."""
-        opened = []
-        for text in texts:
-            probe = " ".join(text.split())[:28].strip()
-            if len(probe) < 4:
-                continue
-            try:
-                loc = page.get_by_text(probe, exact=False).first
-                loc.scroll_into_view_if_needed(timeout=2000)
-                before, pages_before = page.url, len(ctx.pages)
-                loc.click(timeout=3000)
-                try:
-                    page.wait_for_url(lambda u: u != before, timeout=4000)
-                except Exception:  # noqa: BLE001 — a new tab, or a click that does not navigate
-                    pass
-                target = ctx.pages[-1] if len(ctx.pages) > pages_before else page
-                try:
-                    target.wait_for_load_state("domcontentloaded", timeout=5000)
-                except Exception:  # noqa: BLE001
-                    pass
-                after = target.url
-                if after and after != before and self._allowed(after):
-                    canonical = target.evaluate(
-                        "() => (document.querySelector('link[rel=canonical]') || {}).href || "
-                        "(document.querySelector('meta[property=\"og:url\"]') || {}).content || ''")
-                    opened.append({"text": text, "url": after, "canonical": canonical or ""})
-                if target is not page:
-                    target.close()
-                elif page.url != before:
-                    page.goto(url, wait_until="networkidle", timeout=NAV_TIMEOUT_MS)
-            except Exception as e:  # noqa: BLE001 — best effort: a link that can't be found stays unknown
-                log.info("render_click_failed", url=url, text=probe, error=str(e)[:120])
-                try:
-                    if page.url != url:
-                        page.goto(url, wait_until="networkidle", timeout=NAV_TIMEOUT_MS)
-                except Exception:  # noqa: BLE001
-                    break
-        return opened
-
     def _render_one(self, browser, url: str, clicks: list[str] | None = None) -> RenderResult:
         t0 = time.monotonic()
         ctx = browser.new_context(viewport={"width": 1280, "height": 2000}, locale="en-IN", timezone_id="Asia/Kolkata")
-        captured: list[tuple[str, str]] = []
-        calls: list[CapturedRequest] = []
-        site = _site(urlsplit(url).hostname or "")
         try:
-            page = ctx.new_page()
-
-            def route(r):
-                req = r.request
-                if req.resource_type in _BLOCK_TYPES or not self._allowed(req.url):
-                    r.abort()
-                else:
-                    r.continue_()
-            page.route("**/*", route)
-
-            def on_response(resp):
-                try:
-                    req = resp.request
-                    if (req.resource_type in ("xhr", "fetch") and req.method == "GET" and resp.status == 200
-                            and "json" in (resp.headers.get("content-type") or "")
-                            and _site(urlsplit(resp.url).hostname or "") == site
-                            and len(captured) < MAX_JSON_RESPONSES):
-                        body = resp.text()
-                        if len(body) <= MAX_JSON_BYTES:
-                            captured.append((resp.url, body))
-                except Exception:  # noqa: BLE001 — a body can be unavailable after navigation
-                    pass
-                try:
-                    req = resp.request
-                    if req.resource_type not in ("xhr", "fetch") or len(calls) >= MAX_CAPTURED:
-                        return
-                    ctype = (resp.headers.get("content-type") or "").lower()
-                    text = None
-                    if any(t in ctype for t in ("json", "text", "html", "xml", "javascript")):
-                        text = resp.text()
-                        if len(text) > MAX_CAPTURE_BYTES:
-                            text = None
-                    headers, dropped = clean_headers(req.headers)
-                    raw = {k.lower(): v for k, v in req.headers.items() if k.lower() in dropped and k.lower() != "cookie"}
-                    calls.append(CapturedRequest(req.method, req.url, headers, req.post_data, resp.status, ctype,
-                                                 text, dropped, {k.lower(): v for k, v in resp.headers.items()}, raw))
-                except Exception:  # noqa: BLE001
-                    pass
-            page.on("response", on_response)
-
-            try:
-                page.goto(url, wait_until="networkidle", timeout=NAV_TIMEOUT_MS)
-            except Exception as e:  # noqa: BLE001 — pages that poll forever never go idle: use what loaded
-                log.info("render_no_idle", url=url, error=str(e)[:120])
-            try:  # trigger lazy-loaded lists once
-                page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                page.wait_for_timeout(700)
-            except Exception:  # noqa: BLE001
-                pass
-            html = page.content()
-            final = page.url
-            opened = self._open_by_click(ctx, page, final, clicks) if clicks else []
+            res = render_in_context(ctx, url, self._allowed, block_resources=True, clicks=clicks)
         finally:
             ctx.close()
-        log.info("rendered", url=url, ms=int((time.monotonic() - t0) * 1000), html_chars=len(html), json=len(captured),
-                 calls=len(calls))
-        return RenderResult(html=html, final_url=final, json_responses=captured, requests=calls, opened=opened)
+        log.info("rendered", url=url, ms=int((time.monotonic() - t0) * 1000), html_chars=len(res.html),
+                 json=len(res.json_responses), calls=len(res.requests))
+        return res
 
 
 _shared: Renderer | None = None

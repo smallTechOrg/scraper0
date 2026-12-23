@@ -1,0 +1,281 @@
+{
+  "plan_version": 1,
+  "kind": "action",
+  "mode": "lookup",
+  "name": "LinkedIn: a company page as text",
+  "timeout_ms": 30000,
+  "run_timeout_s": 120,
+  "pace": {
+    "min_ms": 3000,
+    "max_ms": 9000
+  },
+  "safety": {
+    "session_cookie": "li_at",
+    "same_site": "domain",
+    "rate_limit_statuses": [
+      429,
+      999
+    ],
+    "throttle_403_paths": [
+      "/voyager/api/"
+    ],
+    "url_rules": [
+      {
+        "kind": "captcha",
+        "segment_contains": "captcha"
+      },
+      {
+        "kind": "logout",
+        "first_segment": [
+          "login",
+          "login-submit",
+          "uas",
+          "authwall",
+          "signup",
+          "signin",
+          "reg"
+        ]
+      },
+      {
+        "kind": "logout",
+        "path_prefix": [
+          "/checkpoint/lg/",
+          "/checkpoint/rm/sign-in-another-account",
+          "/m/login"
+        ]
+      },
+      {
+        "kind": "checkpoint",
+        "first_segment": [
+          "checkpoint"
+        ]
+      }
+    ],
+    "markers": {
+      "captcha": [
+        "iframe[src*='captcha' i]",
+        "iframe[src*='recaptcha']",
+        "iframe[src*='arkoselabs']",
+        "iframe[src*='funcaptcha']",
+        "iframe[title*='captcha' i]",
+        "#captcha-internal",
+        "form[action*='captcha']"
+      ],
+      "logout": [
+        "input#username",
+        "input[name='session_key']",
+        "form[action*='login']",
+        ".authwall",
+        "[data-test-id*='authwall']",
+        "#authwall"
+      ]
+    },
+    "http_error": "continue"
+  },
+  "inputs": {
+    "company": {
+      "type": "string",
+      "required": true,
+      "max_length": 300,
+      "normalize": {
+        "pattern": "(?i)^(?:(?:(?:https?://)?(?:[a-z]{1,3}\\.)?(?:www\\.)?linkedin\\.com/|/)?company/|(?!company/)(?=(?:[\\w\\-.~\\u0300-\\u036f]|%(?!2e|2f|5c)[0-9a-f]{2}){2,100}/?(?:[?#].*)?$))(?!\\.+(?:[/?#]|$))(?P<value>(?:[\\w\\-.~\\u0300-\\u036f]|%(?!2e|2f|5c)[0-9a-f]{2}){2,100})(?:[/?#].*)?$"
+      },
+      "example": "microsoft",
+      "description": "a LinkedIn company URL (https://www.linkedin.com/company/<slug>/) or the slug alone"
+    }
+  },
+  "steps": [
+    {
+      "id": "open",
+      "type": "browser",
+      "do": "goto",
+      "url": "{site.base_url}/company/{input.company}/",
+      "wait_until": "domcontentloaded",
+      "note": "Opening the company page"
+    },
+    {
+      "id": "session",
+      "type": "session",
+      "key": "linkedin",
+      "sign_in": {
+        "url": "{site.base_url}/login",
+        "check_url": "{site.base_url}/feed/"
+      },
+      "logged_in": {
+        "visible": [
+          {
+            "css": "[data-testid=\"primary-nav\"]"
+          },
+          {
+            "css": "header a[href*=\"/notifications/\"]"
+          },
+          {
+            "css": "header a[href*=\"/mynetwork\"]"
+          },
+          {
+            "css": "img.global-nav__me-photo"
+          },
+          {
+            "css": "button.global-nav__primary-link-me-menu-trigger"
+          },
+          {
+            "css": "#global-nav"
+          },
+          {
+            "css": "header.global-nav"
+          }
+        ],
+        "timeout_ms": 15000,
+        "unless": {
+          "any": [
+            {
+              "visible": [
+                {
+                  "css": "input#session_key"
+                },
+                {
+                  "css": "form.login__form"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "note": "Checking the LinkedIn sign-in"
+    },
+    {
+      "id": "found",
+      "type": "expect",
+      "all": [
+        {
+          "visible": [
+            {
+              "css": "main h1"
+            },
+            {
+              "css": "main h2"
+            },
+            {
+              "css": "main"
+            },
+            {
+              "css": "[role='main']"
+            }
+          ],
+          "timeout_ms": 15000,
+          "unless": {
+            "any": [
+              {
+                "text_contains": "This page doesn't exist",
+                "timeout_ms": 0
+              },
+              {
+                "text_contains": "This page doesn’t exist",
+                "timeout_ms": 0
+              },
+              {
+                "url_contains": "/404/",
+                "timeout_ms": 0
+              },
+              {
+                "url_contains": "/company/unavailable",
+                "timeout_ms": 0
+              }
+            ]
+          }
+        },
+        {
+          "not": {
+            "any": [
+              {
+                "text_contains": "This page doesn't exist",
+                "timeout_ms": 0
+              },
+              {
+                "text_contains": "This page doesn’t exist",
+                "timeout_ms": 0
+              },
+              {
+                "url_contains": "/404/",
+                "timeout_ms": 0
+              },
+              {
+                "url_contains": "/company/unavailable",
+                "timeout_ms": 0
+              }
+            ]
+          }
+        }
+      ],
+      "message": "LinkedIn shows no company at that address"
+    },
+    {
+      "id": "scroll",
+      "type": "browser",
+      "do": "scroll",
+      "px": [
+        500,
+        1000
+      ],
+      "times": 1,
+      "note": "Scrolling once: the recent posts render lazily"
+    },
+    {
+      "id": "rest",
+      "type": "pace",
+      "min_ms": 500,
+      "max_ms": 1300
+    },
+    {
+      "id": "page",
+      "type": "extract",
+      "target": [
+        {
+          "css": "main"
+        },
+        {
+          "css": "body"
+        }
+      ],
+      "fields": {
+        "text": {
+          "text": true,
+          "whitespace": "lines",
+          "max_chars": 20000,
+          "required": true,
+          "message": "the company page had no readable text"
+        },
+        "title": {
+          "page": "title",
+          "max_chars": 300
+        },
+        "url": {
+          "page": "url"
+        }
+      }
+    }
+  ],
+  "output": {
+    "company": {
+      "from": "input.company"
+    },
+    "company_url": {
+      "template": "{site.base_url}/company/{input.company}/"
+    },
+    "title": {
+      "from": "vars.page.title"
+    },
+    "url": {
+      "from": "vars.page.url"
+    },
+    "text": {
+      "from": "vars.page.text",
+      "required": true,
+      "message": "the company page had no readable text"
+    },
+    "page_loads": {
+      "from": "usage.page_loads",
+      "type": "int"
+    }
+  }
+}

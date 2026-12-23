@@ -108,6 +108,28 @@ class ApiKey(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
 
 
+class Runner(Base):
+    """A local runner (spec/local-runner.md): one installed agent, owned by (tenant, person). It is `pending` until
+    its pairing code is traded for the runner token; only hashes of the code and the token are stored. At most one
+    live (unrevoked) runner per person per tenant, enforced in services/runners.py."""
+    __tablename__ = "runners"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)   # the run_as account
+    name: Mapped[str] = mapped_column(String(100), default="Local runner")
+    pairing_code_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)  # NULL once used
+    pairing_expires_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)         # NULL until paired
+    token_prefix: Mapped[str | None] = mapped_column(String(16), nullable=True)                    # shown in the UI
+    platform: Mapped[str] = mapped_column(String(64), default="")
+    agent_version: Mapped[str] = mapped_column(String(32), default="")
+    sessions: Mapped[dict] = mapped_column(JSON, default=dict)          # {site_id: {"state": "ok" | "logged_out", "checked_at"}}
+    created_at: Mapped[datetime] = mapped_column(TS, default=now)
+    paired_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+
+
 # ------------------------------------------------------------------ AI
 
 class AIProvider(Base):
@@ -170,6 +192,7 @@ class EntitySpecRow(Base):
 
 class Job(Base):
     __tablename__ = "jobs"
+    __table_args__ = (Index("ix_jobs_runner_queue", "runner_user_id", "status"),)
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     tenant_id: Mapped[str] = mapped_column(String(32), index=True)
     kind: Mapped[str] = mapped_column(String(32))                                # site_* | connector (old: crawl, ingest)
@@ -185,6 +208,11 @@ class Job(Base):
     started_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
     heartbeat_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    # local runner (spec/local-runner.md): all NULL for cloud jobs
+    runner_user_id: Mapped[str | None] = mapped_column(String(32), nullable=True)   # set = a local job for this person's runner
+    runner_id: Mapped[str | None] = mapped_column(String(32), nullable=True)        # the runner that claimed it
+    claim_deadline_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)       # machine-readable failure reason
 
 
 class JobEvent(Base):
@@ -249,8 +277,32 @@ class Site(Base):
     site_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     base_url: Mapped[str] = mapped_column(String(500))
     name: Mapped[str] = mapped_column(String(255))
+    # local runner Phase 2 (spec/local-runner.md P2.3, P2.5): the default run_on of actions created later, and the
+    # site's own pacing of local jobs (NULL = the built-in value of services/pacing.py; never looser than it)
+    run_on: Mapped[str] = mapped_column(String(8), default="cloud", server_default="cloud")   # cloud | local
+    pace_min_interval_s: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pace_daily_cap: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Phase 3 (P3.6, P3.10): page loads per person per day (NULL = the built-in value; never looser than it)
+    pace_daily_page_loads: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_by_tenant: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(TS, default=now)
+
+
+class RunnerPacing(Base):
+    """Pacing counters of local jobs per (person, site) (spec/local-runner.md P2.5, P3.6): the last job queued, the
+    jobs queued and page loads counted on `day` (the Asia/Kolkata date), the cool-down after a safety stop and the
+    run of consecutive errors. Changed only by services/pacing's conditional UPDATEs."""
+    __tablename__ = "runner_pacing"
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    site_id: Mapped[str] = mapped_column(ForeignKey("sites.site_id", ondelete="CASCADE"), primary_key=True)
+    last_job_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    day: Mapped[str] = mapped_column(String(10), default="", server_default="")                 # YYYY-MM-DD
+    day_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    day_page_loads: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cooldown_until: Mapped[datetime | None] = mapped_column(TS, nullable=True)
+    # rate_limited | captcha | checkpoint | logout | error_streak
+    cooldown_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    error_streak: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class SiteAction(Base):
@@ -263,7 +315,8 @@ class SiteAction(Base):
     kind: Mapped[str] = mapped_column(String(16))                                # read | write
     mode: Mapped[str] = mapped_column(String(16), default="list")               # list | lookup | write
     entity: Mapped[str] = mapped_column(String(64), default="event")
-    implementation: Mapped[str] = mapped_column(String(16), default="learned")  # learned | code
+    implementation: Mapped[str] = mapped_column(String(16), default="learned")  # learned | code | plan | render
+    run_on: Mapped[str] = mapped_column(String(8), default="cloud", server_default="cloud")   # cloud | local
     connector: Mapped[str | None] = mapped_column(String(64), nullable=True)
     connector_action: Mapped[str | None] = mapped_column(String(64), nullable=True)
     seed_urls: Mapped[list] = mapped_column(JSON, default=list)

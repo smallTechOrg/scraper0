@@ -1,0 +1,332 @@
+{
+  "plan_version": 1,
+  "kind": "action",
+  "mode": "lookup",
+  "name": "LinkedIn: read a company page",
+  "timeout_ms": 30000,
+  "pace": {
+    "min_ms": 3000,
+    "max_ms": 9000
+  },
+  "safety": {
+    "session_cookie": "li_at",
+    "same_site": "domain",
+    "rate_limit_statuses": [
+      429,
+      999
+    ],
+    "throttle_403_paths": [
+      "/voyager/api/"
+    ],
+    "url_rules": [
+      {
+        "kind": "captcha",
+        "segment_contains": "captcha"
+      },
+      {
+        "kind": "logout",
+        "first_segment": [
+          "login",
+          "login-submit",
+          "uas",
+          "authwall",
+          "signup",
+          "signin",
+          "reg"
+        ]
+      },
+      {
+        "kind": "logout",
+        "path_prefix": [
+          "/checkpoint/lg/",
+          "/checkpoint/rm/sign-in-another-account",
+          "/m/login"
+        ]
+      },
+      {
+        "kind": "checkpoint",
+        "first_segment": [
+          "checkpoint"
+        ]
+      }
+    ],
+    "markers": {
+      "captcha": [
+        "iframe[src*='captcha' i]",
+        "iframe[src*='recaptcha']",
+        "iframe[src*='arkoselabs']",
+        "iframe[src*='funcaptcha']",
+        "iframe[title*='captcha' i]",
+        "#captcha-internal",
+        "form[action*='captcha']"
+      ],
+      "logout": [
+        "input#username",
+        "input[name='session_key']",
+        "form[action*='login']",
+        ".authwall",
+        "[data-test-id*='authwall']",
+        "#authwall"
+      ]
+    },
+    "http_error": "continue"
+  },
+  "inputs": {
+    "company": {
+      "type": "string",
+      "required": true,
+      "max_length": 300,
+      "normalize": {
+        "pattern": "(?i)^(?:(?:(?:https?://)?(?:[a-z]{1,3}\\.)?(?:www\\.)?linkedin\\.com/|/)?company/|(?!company/)(?=(?:[\\w\\-.~\\u0300-\\u036f]|%(?!2e|2f|5c)[0-9a-f]{2}){2,100}/?(?:[?#].*)?$))(?!\\.+(?:[/?#]|$))(?P<value>(?:[\\w\\-.~\\u0300-\\u036f]|%(?!2e|2f|5c)[0-9a-f]{2}){2,100})(?:[/?#].*)?$"
+      },
+      "example": "microsoft",
+      "description": "a LinkedIn company URL (https://www.linkedin.com/company/<slug>/) or the slug alone"
+    }
+  },
+  "steps": [
+    {
+      "id": "open",
+      "type": "browser",
+      "do": "goto",
+      "url": "{site.base_url}/company/{input.company}/about/",
+      "wait_until": "domcontentloaded",
+      "note": "Opening the company page"
+    },
+    {
+      "id": "session",
+      "type": "session",
+      "key": "linkedin",
+      "sign_in": {
+        "url": "{site.base_url}/login",
+        "check_url": "{site.base_url}/feed/"
+      },
+      "logged_in": {
+        "visible": [
+          {
+            "css": "[data-testid=\"primary-nav\"]"
+          },
+          {
+            "css": "header a[href*=\"/notifications/\"]"
+          },
+          {
+            "css": "header a[href*=\"/mynetwork\"]"
+          },
+          {
+            "css": "img.global-nav__me-photo"
+          },
+          {
+            "css": "button.global-nav__primary-link-me-menu-trigger"
+          },
+          {
+            "css": "#global-nav"
+          },
+          {
+            "css": "header.global-nav"
+          }
+        ],
+        "timeout_ms": 15000,
+        "unless": {
+          "any": [
+            {
+              "visible": [
+                {
+                  "css": "input#session_key"
+                },
+                {
+                  "css": "form.login__form"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "note": "Checking the LinkedIn sign-in"
+    },
+    {
+      "id": "found",
+      "type": "expect",
+      "all": [
+        {
+          "visible": [
+            {
+              "css": "main h2"
+            },
+            {
+              "css": "main h1"
+            },
+            {
+              "css": "h1.text-heading-xlarge"
+            }
+          ],
+          "timeout_ms": 15000,
+          "unless": {
+            "any": [
+              {
+                "text_contains": "This page doesn't exist",
+                "timeout_ms": 0
+              },
+              {
+                "text_contains": "This page doesn’t exist",
+                "timeout_ms": 0
+              },
+              {
+                "url_contains": "/404/",
+                "timeout_ms": 0
+              },
+              {
+                "url_contains": "/company/unavailable",
+                "timeout_ms": 0
+              }
+            ]
+          }
+        },
+        {
+          "not": {
+            "any": [
+              {
+                "text_contains": "This page doesn't exist",
+                "timeout_ms": 0
+              },
+              {
+                "text_contains": "This page doesn’t exist",
+                "timeout_ms": 0
+              },
+              {
+                "url_contains": "/404/",
+                "timeout_ms": 0
+              },
+              {
+                "url_contains": "/company/unavailable",
+                "timeout_ms": 0
+              }
+            ]
+          }
+        }
+      ],
+      "message": "LinkedIn shows no company at that address"
+    },
+    {
+      "id": "top",
+      "type": "extract",
+      "target": {
+        "css": "main"
+      },
+      "fields": {
+        "name": {
+          "css": [
+            "h1",
+            "h2"
+          ],
+          "required": true,
+          "message": "LinkedIn shows no company at that address"
+        },
+        "tagline": {
+          "css": [
+            "p.org-top-card-summary__tagline",
+            "main h1 ~ p",
+            "h1 ~ p"
+          ]
+        },
+        "followers": {
+          "regex": "([\\d,.]+[KM]?)\\s+followers"
+        },
+        "overview": {
+          "regex": "Overview\\s*\\n\\s*(.+)"
+        },
+        "website": {
+          "regex": "Website\\s*\\n\\s*(\\S+)"
+        },
+        "industry": {
+          "regex": "Industry\\s*\\n\\s*(.+)"
+        },
+        "company_size": {
+          "regex": "Company size\\s*\\n\\s*(.+)"
+        },
+        "headquarters": {
+          "regex": "Headquarters\\s*\\n\\s*(.+)"
+        },
+        "founded": {
+          "regex": "Founded\\s*\\n\\s*(\\d{4})"
+        },
+        "specialties": {
+          "regex": "Specialties\\s*\\n\\s*(.+)"
+        }
+      }
+    },
+    {
+      "id": "header",
+      "type": "extract",
+      "target": {
+        "css": "main"
+      },
+      "optional": true,
+      "timeout_ms": 3000,
+      "fields": {
+        "industry": {
+          "css": [
+            "div:has(> h2) + div > p:nth-of-type(1)"
+          ]
+        },
+        "headquarters": {
+          "css": [
+            "div:has(> h2) + div > p:nth-of-type(3)"
+          ]
+        },
+        "company_size": {
+          "css": [
+            "div:has(> h2) + div > p:-soup-contains('employees')"
+          ]
+        }
+      }
+    }
+  ],
+  "output": {
+    "company_url": {
+      "template": "{site.base_url}/company/{input.company}/"
+    },
+    "slug": {
+      "from": "input.company"
+    },
+    "name": {
+      "from": "vars.top.name",
+      "required": true,
+      "message": "LinkedIn shows no company at that address"
+    },
+    "tagline": {
+      "from": "vars.top.tagline"
+    },
+    "overview": {
+      "from": "vars.top.overview"
+    },
+    "website": {
+      "from": "vars.top.website"
+    },
+    "industry": {
+      "first_of": [
+        "vars.header.industry",
+        "vars.top.industry"
+      ]
+    },
+    "company_size": {
+      "first_of": [
+        "vars.header.company_size",
+        "vars.top.company_size"
+      ]
+    },
+    "headquarters": {
+      "first_of": [
+        "vars.header.headquarters",
+        "vars.top.headquarters"
+      ]
+    },
+    "founded": {
+      "from": "vars.top.founded"
+    },
+    "specialties": {
+      "from": "vars.top.specialties"
+    },
+    "followers": {
+      "from": "vars.top.followers"
+    }
+  }
+}

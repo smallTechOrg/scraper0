@@ -1,0 +1,229 @@
+{
+  "plan_version": 1,
+  "kind": "action",
+  "mode": "lookup",
+  "name": "LinkedIn: search people (first page)",
+  "timeout_ms": 30000,
+  "pace": {
+    "min_ms": 3000,
+    "max_ms": 9000
+  },
+  "safety": {
+    "session_cookie": "li_at",
+    "same_site": "domain",
+    "rate_limit_statuses": [
+      429,
+      999
+    ],
+    "throttle_403_paths": [
+      "/voyager/api/"
+    ],
+    "url_rules": [
+      {
+        "kind": "captcha",
+        "segment_contains": "captcha"
+      },
+      {
+        "kind": "logout",
+        "first_segment": [
+          "login",
+          "login-submit",
+          "uas",
+          "authwall",
+          "signup",
+          "signin",
+          "reg"
+        ]
+      },
+      {
+        "kind": "logout",
+        "path_prefix": [
+          "/checkpoint/lg/",
+          "/checkpoint/rm/sign-in-another-account",
+          "/m/login"
+        ]
+      },
+      {
+        "kind": "checkpoint",
+        "first_segment": [
+          "checkpoint"
+        ]
+      }
+    ],
+    "markers": {
+      "captcha": [
+        "iframe[src*='captcha' i]",
+        "iframe[src*='recaptcha']",
+        "iframe[src*='arkoselabs']",
+        "iframe[src*='funcaptcha']",
+        "iframe[title*='captcha' i]",
+        "#captcha-internal",
+        "form[action*='captcha']"
+      ],
+      "logout": [
+        "input#username",
+        "input[name='session_key']",
+        "form[action*='login']",
+        ".authwall",
+        "[data-test-id*='authwall']",
+        "#authwall"
+      ]
+    },
+    "http_error": "continue"
+  },
+  "inputs": {
+    "keywords": {
+      "type": "string",
+      "required": true,
+      "max_length": 200,
+      "normalize": {
+        "pattern": "(?s)(?P<value>.+)"
+      },
+      "example": "product manager bangalore",
+      "description": "what you would type in LinkedIn's search box (at most 200 characters)"
+    }
+  },
+  "steps": [
+    {
+      "id": "open",
+      "type": "browser",
+      "do": "goto",
+      "encode": true,
+      "url": "{site.base_url}/search/results/people/?keywords={input.keywords}&origin=GLOBAL_SEARCH_HEADER",
+      "wait_until": "domcontentloaded",
+      "note": "Searching people"
+    },
+    {
+      "id": "session",
+      "type": "session",
+      "key": "linkedin",
+      "sign_in": {
+        "url": "{site.base_url}/login",
+        "check_url": "{site.base_url}/feed/"
+      },
+      "logged_in": {
+        "visible": [
+          {
+            "css": "[data-testid=\"primary-nav\"]"
+          },
+          {
+            "css": "header a[href*=\"/notifications/\"]"
+          },
+          {
+            "css": "header a[href*=\"/mynetwork\"]"
+          },
+          {
+            "css": "img.global-nav__me-photo"
+          },
+          {
+            "css": "button.global-nav__primary-link-me-menu-trigger"
+          },
+          {
+            "css": "#global-nav"
+          },
+          {
+            "css": "header.global-nav"
+          }
+        ],
+        "timeout_ms": 15000,
+        "unless": {
+          "any": [
+            {
+              "visible": [
+                {
+                  "css": "input#session_key"
+                },
+                {
+                  "css": "form.login__form"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "note": "Checking the LinkedIn sign-in"
+    },
+    {
+      "id": "loaded",
+      "type": "browser",
+      "do": "wait_for",
+      "timeout_ms": 20000,
+      "target": [
+        {
+          "css": "[role='list'] figure"
+        },
+        {
+          "css": "ul.reusable-search__entity-result-list"
+        },
+        {
+          "css": "div.search-results-container ul[role='list']"
+        },
+        {
+          "text": "No results found"
+        }
+      ],
+      "message": "LinkedIn did not show a search result list",
+      "settle_ms": 2000
+    },
+    {
+      "id": "people",
+      "type": "extract",
+      "target": {
+        "css": "main"
+      },
+      "into": "people",
+      "max": 10,
+      "each": [
+        "[role='list'] > div:has(figure)",
+        "li.reusable-search__result-container",
+        "div.search-results-container ul[role='list'] > li:has(a[href*='/in/'])"
+      ],
+      "fields": {
+        "name": {
+          "css": [
+            "figure + div > p:first-child",
+            "span.entity-result__title-text a span[aria-hidden='true']",
+            "a[href*='/in/'] span[aria-hidden='true']"
+          ],
+          "required": true
+        },
+        "profile_url": {
+          "css": [
+            "span.entity-result__title-text a",
+            "a[href*='/in/']"
+          ],
+          "attr": "href",
+          "url": true
+        },
+        "headline": {
+          "css": [
+            "figure + div > div:nth-of-type(1) > p",
+            "div.entity-result__primary-subtitle",
+            "div.t-14.t-black.t-normal"
+          ]
+        },
+        "location": {
+          "css": [
+            "figure + div > div:nth-of-type(2) > p",
+            "div.entity-result__secondary-subtitle",
+            "div.t-14.t-normal:not(.t-black)"
+          ]
+        },
+        "current": {
+          "regex": "(?:Current|Past):\\s*([\\s\\S]+?)(?:\\n(?:View|Connect|Follow|Message)\\b|$)",
+          "whitespace": "collapse"
+        }
+      }
+    }
+  ],
+  "output": {
+    "keywords": {
+      "from": "input.keywords"
+    },
+    "results": {
+      "from": "vars.people",
+      "type": "list",
+      "required": true
+    }
+  }
+}

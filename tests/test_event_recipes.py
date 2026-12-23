@@ -129,7 +129,7 @@ def test_migration_0006_removes_the_experimental_learned_actions(tmp_path):
             s.add(AIVerdict(tenant_id="t1", item_id=iid, content_hash="h", options_hash="o", selected=True))
             s.add(Source(tenant_id="t1", name=f"{site_id}/{name}", site_id=site_id, action=name))
         s.commit()
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0008")   # these test main's data migrations; later ones (0009+) create tables create_all already made
     with eng.begin() as c:
         rows = {(r.site_id, r.name) for r in c.execute(text("SELECT site_id, name FROM site_actions"))}
         assert rows == {("mybharat-gov-in", "fetch_events"), ("other-org", "fetch_events_learned"),
@@ -147,7 +147,7 @@ def test_migration_0006_removes_the_experimental_learned_actions(tmp_path):
         assert {(r.site_id, r.action) for r in c.execute(text("SELECT site_id, action FROM sources"))} == {
             ("mybharat-gov-in", "fetch_events"), ("other-org", "fetch_events_learned"), ("ivolunteer-in", "fetch_events_learned")}
     command.stamp(cfg, "0005")                                                  # run it again over the result: nothing more to do
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0008")   # these test main's data migrations; later ones (0009+) create tables create_all already made
     with eng.begin() as c:
         assert c.execute(text("SELECT count(*) FROM site_actions")).scalar() == 3
         assert c.execute(text("SELECT count(*) FROM sources")).scalar() == 3
@@ -361,7 +361,7 @@ def _migrate_0007(tmp_path, setup):
         s.flush()
         setup(s)
         s.commit()
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0008")   # these test main's data migrations; later ones (0009+) create tables create_all already made
     return cfg, eng
 
 
@@ -400,7 +400,7 @@ def test_migration_0007_adds_the_default_image_as_the_next_locked_version(tmp_pa
     assert act.last_item_count is None and act.last_scraped_at is None                       # the next read refreshes
     from alembic import command
     command.stamp(cfg, "0006")                                                              # run it again: nothing more to add
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0008")   # these test main's data migrations; later ones (0009+) create tables create_all already made
     assert [(v, st) for v, st, _, _ in _versions(eng)[0]] == [(1, "retired"), (2, "retired"), (3, "locked")]
 
 

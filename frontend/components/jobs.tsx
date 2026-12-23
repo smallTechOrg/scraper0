@@ -10,7 +10,7 @@ export function describeJob(job: Pick<Job, "kind"> & { input?: unknown }): strin
   const input = (job.input ?? null) as Record<string, unknown> | null;
   if (!input || typeof input !== "object") return job.kind;
   if (job.kind.startsWith("site_")) {
-    const verbs: Record<string, string> = { site_refresh: "refresh", site_learn: "learn", site_write: "write" };
+    const verbs: Record<string, string> = { site_refresh: "refresh", site_learn: "learn", site_write: "write", site_lookup: "lookup" };
     const verb = verbs[job.kind] ?? job.kind;
     return `${String(input.site_id ?? "site")} · ${String(input.action ?? "")} · ${verb}`;
   }

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { AdminOnly } from "@/components/session";
-import { ActionChips, OnboardSiteModal, sitePath } from "@/components/sites";
+import { ActionChips, OnboardSiteModal, RunOnBadge, sitePath } from "@/components/sites";
 import { Button, Card, DataView, EmptyState, Input, PageHeader, Table, Td, Th } from "@/components/ui";
 import { sitesApi } from "@/lib/api";
 import { useAsync } from "@/lib/hooks";
@@ -77,9 +77,12 @@ export default function SitesPage() {
                 {list.map((s) => (
                   <tr key={s.site_id} className="hover:bg-surface-2/60">
                     <Td className="min-w-[12rem]">
-                      <Link href={sitePath(s.site_id)} className="font-medium hover:text-accent hover:underline">
-                        {s.name || s.site_id}
-                      </Link>
+                      <span className="inline-flex flex-wrap items-center gap-1.5">
+                        <Link href={sitePath(s.site_id)} className="font-medium hover:text-accent hover:underline">
+                          {s.name || s.site_id}
+                        </Link>
+                        <RunOnBadge runOn={s.run_on} />
+                      </span>
                       <p className="font-mono text-xs text-subtle">{s.site_id}</p>
                       <p className="mt-0.5 truncate text-xs text-muted md:hidden">{s.base_url}</p>
                     </Td>

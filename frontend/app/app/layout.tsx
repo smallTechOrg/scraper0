@@ -26,6 +26,7 @@ const groups: NavGroup[] = [
     label: "Workspace",
     items: [
       { href: "/app/api-keys", label: "API keys" },
+      { href: "/app/runners", label: "Local runners" },
       { href: "/app/members", label: "Members" },
     ],
   },

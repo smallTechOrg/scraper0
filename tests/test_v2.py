@@ -161,8 +161,8 @@ def test_create_site_reuses_existing_and_seeded_actions(app, tenants):
     sites = {s["site_id"]: s for s in acme.get("/v2/sites").json()["data"]}
     assert {"teameverest-ngo", "mybharat-gov-in", "ivolunteer-in", "smartoneblr-com", "karmana-in"} <= set(sites)
     assert sites["smartoneblr-com"]["actions"] == [                                       # action plans, as drafts
-        {"name": "report_issue", "kind": "write", "mode": "write", "status": "draft"},
-        {"name": "track_issue", "kind": "read", "mode": "lookup", "status": "draft"}]
+        {"name": "report_issue", "kind": "write", "mode": "write", "status": "draft", "run_on": "cloud"},
+        {"name": "track_issue", "kind": "read", "mode": "lookup", "status": "draft", "run_on": "cloud"}]
     assert [s["site_id"] for s in acme.get("/v2/sites?q=bharat").json()["data"]] == ["mybharat-gov-in"]
     a = acme.get("/v2/sites/teameverest-ngo/actions/fetch_events").json()["data"]
     assert a["implementation"] == "learned" and a["locked_version"] == 1 and a["status"] == "locked"      # no code connector
