@@ -24,5 +24,5 @@ The dashboard's download buttons point at the latest release, so don't publish o
 
 ## Keys
 
-- **Update signing.** Installed apps accept only updates signed with the private key behind `plugins.updater.pubkey` in `tauri.conf.json`. It is the repository secret `APP_UPDATE_SIGNING_KEY`. If it is lost, installed apps can't be updated any more and everyone has to install the app again, so keep a copy in the password manager.
+- **Update signing.** Installed apps accept only updates signed with the private key behind `plugins.updater.pubkey` in `tauri.conf.json`. The key and its password are the repository secrets `APP_UPDATE_SIGNING_KEY` and `APP_UPDATE_SIGNING_PASSWORD` (Tauri's signer can't open a key made with an empty password). If either is lost, installed apps can't be updated any more and everyone has to install the app again, so keep a copy of both in the password manager.
 - **System signing.** The installers aren't signed yet, so Windows and macOS warn on the first install. That needs a Windows code-signing certificate and an Apple Developer account.
