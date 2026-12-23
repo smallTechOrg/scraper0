@@ -357,14 +357,20 @@
       "id": "identity",
       "type": "expect",
       "code": "identity_mismatch",
-      "in": [
+      "visible": [
         {
-          "css": "[role='dialog']:has([contenteditable='true'])"
+          "css": "[role='dialog']:has([contenteditable='true']) :is([data-testid*='identity'], [data-testid*='author'], [aria-label*='posting as' i], [aria-label*='author' i]):not([contenteditable]):not([contenteditable] *):not(:has([contenteditable])):text-is(\"{vars.page_info.name}\")"
+        },
+        {
+          "css": "[role='dialog']:has([contenteditable='true']) :is([data-testid*='identity'], [data-testid*='author'], [aria-label*='posting as' i], [aria-label*='author' i]):not([contenteditable]):not([contenteditable] *):not(:has([contenteditable])) :text-is(\"{vars.page_info.name}\")"
+        },
+        {
+          "css": "[role='dialog']:has([contenteditable='true']):not(:has(:is([data-testid*='identity'], [data-testid*='author'], [aria-label*='posting as' i], [aria-label*='author' i]))) :text-is(\"{vars.page_info.name}\"):not([contenteditable]):not([contenteditable] *):not(:has([contenteditable])):not(button, [role='button'], [role='menu'], [role='menuitem'], [role='menuitemradio'], [role='listbox'], [role='option'], [role='combobox'], select):not(:is(button, [role='button'], [role='menu'], [role='menuitem'], [role='menuitemradio'], [role='listbox'], [role='option'], [role='combobox'], select) *):not(:has(button, [role='button'], [role='menu'], [role='menuitem'], [role='menuitemradio'], [role='listbox'], [role='option'], [role='combobox'], select))"
         }
       ],
-      "text_contains": "{vars.page_info.name}",
-      "timeout_ms": 5000,
-      "message": "the composer does not show the page as the author"
+      "timeout_ms": 15000,
+      "message": "the composer does not show the page as the author",
+      "note": "Checking the composer posts as the page"
     },
     {
       "id": "type_text",
@@ -535,6 +541,11 @@
       "id": "date",
       "type": "browser",
       "do": "type",
+      "in": [
+        {
+          "css": "[role='dialog']"
+        }
+      ],
       "value": "{vars.when.date}",
       "check_text": false,
       "target": [
@@ -554,6 +565,11 @@
       "id": "time",
       "type": "browser",
       "do": "type",
+      "in": [
+        {
+          "css": "[role='dialog']"
+        }
+      ],
       "value": "{vars.when.time}",
       "check_text": false,
       "target": [
@@ -573,6 +589,11 @@
       "id": "time_pick",
       "type": "browser",
       "do": "press",
+      "in": [
+        {
+          "css": "[role='dialog']"
+        }
+      ],
       "key": "Enter",
       "target": [
         {
@@ -708,10 +729,10 @@
           "timeout_ms": 15000,
           "target": [
             {
-              "css": "[aria-label*='Scheduled posts' i] [role='listitem']"
+              "css": "[aria-label*='Scheduled posts' i] [role='listitem']:not([role='listitem'] [role='listitem'])"
             },
             {
-              "css": "[data-testid*='scheduled'] li"
+              "css": "[data-testid*='scheduled'] li:not([data-testid*='scheduled'] li li)"
             },
             {
               "text": "No scheduled posts"
@@ -723,13 +744,13 @@
           "id": "posts",
           "type": "extract",
           "each": [
-            "[aria-label*='Scheduled posts' i] [role='listitem']",
-            "[data-testid*='scheduled'] li"
+            "[aria-label*='Scheduled posts' i] [role='listitem']:not([role='listitem'] [role='listitem'])",
+            "[data-testid*='scheduled'] li:not([data-testid*='scheduled'] li li)"
           ],
           "max": 100,
           "fields": {
             "post_id": {
-              "regex": "(?:\\bdata-urn=\"|\\bcomponentkey=\"|/feed/update/)(urn:li:[A-Za-z]+:[0-9]+|[^\"/?#&\\s]+)",
+              "regex": "^(?=(?:<[^\\s<>/\"'=]+(?:\\s+[^\\s<>/\"'=]+(?:=\"[^\"]*\"|='[^']*')?)*?\\s+(?:data-urn|componentkey)=\\\"|[\\s\\S]*?<[^\\s<>/\"'=]+(?:\\s+[^\\s<>/\"'=]+(?:=\"[^\"]*\"|='[^']*')?)*?\\s+(?:data-urn|componentkey)=\\\")(urn:li:(?:share|ugcPost|activity):[0-9]{1,40})\\\")(?:<[^\\s<>/\"'=]+(?:\\s+[^\\s<>/\"'=]+(?:=\"[^\"]*\"|='[^']*')?)*?\\s+(?:data-urn|componentkey)=\\\"\\1\\\"|(?![\\s\\S]*?(?:(?:data-urn|componentkey)=\\\"|/feed/update/)(?!\\1(?![0-9]))urn(?::|%3[Aa])li(?::|%3[Aa])(?:share|ugcPost|activity)(?::|%3[Aa])[0-9]))",
               "from": "html",
               "required": true
             },
@@ -793,11 +814,65 @@
             },
             "edit_url": {
               "css": "a[href*='edit']",
-              "attr": "href",
-              "url": true
+              "attr": "href"
             }
           },
           "note": "Reading the scheduled posts"
+        },
+        {
+          "id": "unidentified",
+          "type": "extract",
+          "each": [
+            "[aria-label*='Scheduled posts' i] [role='listitem']:not([role='listitem'] [role='listitem'])",
+            "[data-testid*='scheduled'] li:not([data-testid*='scheduled'] li li)"
+          ],
+          "max": 100,
+          "fields": {
+            "no_id": {
+              "regex": "^(?=(<))(?!(?=(?:<[^\\s<>/\"'=]+(?:\\s+[^\\s<>/\"'=]+(?:=\"[^\"]*\"|='[^']*')?)*?\\s+(?:data-urn|componentkey)=\\\"|[\\s\\S]*?<[^\\s<>/\"'=]+(?:\\s+[^\\s<>/\"'=]+(?:=\"[^\"]*\"|='[^']*')?)*?\\s+(?:data-urn|componentkey)=\\\")(urn:li:(?:share|ugcPost|activity):[0-9]{1,40})\\\")(?:<[^\\s<>/\"'=]+(?:\\s+[^\\s<>/\"'=]+(?:=\"[^\"]*\"|='[^']*')?)*?\\s+(?:data-urn|componentkey)=\\\"\\2\\\"|(?![\\s\\S]*?(?:(?:data-urn|componentkey)=\\\"|/feed/update/)(?!\\2(?![0-9]))urn(?::|%3[Aa])li(?::|%3[Aa])(?:share|ugcPost|activity)(?::|%3[Aa])[0-9])))",
+              "from": "html",
+              "required": true
+            },
+            "text": {
+              "css": [
+                "[data-testid*='post-text']",
+                "[dir='ltr']",
+                ".break-words"
+              ],
+              "whitespace": "lines",
+              "drop_re": "(?:…|\\.\\.\\.)\\s*see more\\s*$",
+              "max_chars": 3000
+            },
+            "scheduled_at": {
+              "regex": "Scheduled for\\s+([^\\n]+)",
+              "datetime": {
+                "regex": "(?:Scheduled for\\s+)?([^\\n]+)",
+                "formats": [
+                  "ddd, MMM D, YYYY [at] h:mm A",
+                  "MMM D, YYYY, h:mm A",
+                  "MMM D, YYYY [at] h:mm A",
+                  "ddd, MMM D [at] h:mm A",
+                  "MMM D [at] h:mm A"
+                ]
+              }
+            }
+          },
+          "note": "Looking for a scheduled post that shows no id"
+        },
+        {
+          "id": "mine_no_id",
+          "type": "pick",
+          "from": "vars.unidentified",
+          "where": {
+            "text": "{input.text}",
+            "scheduled_at": "{input.scheduled_at}"
+          },
+          "match": {
+            "text": "prefix",
+            "scheduled_at": "same_minute"
+          },
+          "absent": true,
+          "message": "the scheduled post shows no id"
         },
         {
           "id": "mine",

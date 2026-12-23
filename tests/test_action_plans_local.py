@@ -474,8 +474,8 @@ def test_report_mode_raises_needs_login_without_running_login_steps(site, contex
         r.run_in_context(context, allow_all)
     e = ei.value
     assert e.code == "runner_needs_login" and e.step == "session"
-    assert "127-0-0-1: this runner's Chrome profile is not signed in" in e.message
-    assert "uv run scraper0 agent login 127-0-0-1" in e.message
+    assert f"127-0-0-1-{urlsplit(site.base).port}: this runner's Chrome profile is not signed in" in e.message
+    assert f"uv run scraper0 agent login 127-0-0-1-{urlsplit(site.base).port}" in e.message
     assert e.evidence == {"url": f"{site.base}/in/ana/", "title": "Page /in/ana/"}
     assert not any("login-step-ran" in h for h in site.hits)
     assert r.stats.failed_step == "session" and r.final_url == f"{site.base}/in/ana/"

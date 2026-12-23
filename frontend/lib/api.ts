@@ -469,33 +469,312 @@ export function dryRunPreview(p: ActionVersion["preview"]): DryRunPreview | null
 // Local writes: dry runs, write summaries and failure evidence (spec/local-runner.md P5.5 to P5.9, P5.13)
 // ---------------------------------------------------------------------------
 
-/**
- * One part of a write plan's summary (`action_plans.write_summary`). The server's wording is a string
- * (the step's `describe()`), or an object naming the step, its target and the input it uses.
- */
-export type WriteSummaryPart =
-  | string
-  | {
-      step?: string;
-      describe?: string;
-      target?: string;
-      input?: string;
-      kind?: string;
-      [k: string]: unknown;
-    };
+/** `write_summary.commit`: the commit step (P5.13). `target` is the server's words for its first alternative. */
+export interface WriteSummaryCommit {
+  step: string | null;
+  /** describe() of the commit step, e.g. `clicks button "Schedule"`. */
+  describe: string | null;
+  /** The target in words: `button "Delete"`, `css input[aria-label='Date']`… */
+  target: string | null;
+}
+
+/** `write_summary.types[]`: one `type` step: where it types, which inputs feed it, and its raw value template. */
+export interface WriteSummaryType {
+  step: string | null;
+  target: string | null;
+  /** Input names the value uses (`text` for `{input.text}`); empty when the value comes from vars. */
+  inputs: string[];
+  value: string | null;
+}
+
+/** `write_summary.attach[]`: one `upload` step. */
+export interface WriteSummaryAttach {
+  step: string | null;
+  /** "image" today; null when the step names no kind. */
+  kind: string | null;
+  inputs: string[];
+  max_mb: number | null;
+}
+
+/** `write_summary.verify`: the verify step and describe() of each of its steps. */
+export interface WriteSummaryVerify {
+  step: string | null;
+  steps: string[];
+}
+
+/** `write_summary.dry_run`: the fields a dry run reads at the commit step and describe() of each discard step. */
+export interface WriteSummaryDryRun {
+  show: string[];
+  discard: string[];
+}
 
 /** `write_summary(plan)` = {commit, types, attach, verify, dry_run} (P5.3, P5.13). */
 export interface WriteSummary {
-  /** What it commits: the commit step's describe(), e.g. "clicks Schedule in the post composer". */
-  commit?: WriteSummaryPart | null;
-  /** What it types: each `type` step's target and which input. */
-  types?: WriteSummaryPart[];
-  /** What it attaches (an upload step's file). */
-  attach?: WriteSummaryPart[] | WriteSummaryPart | null;
-  /** How it verifies after the click (a verify step re-reading the list). */
-  verify?: WriteSummaryPart | WriteSummaryPart[] | null;
-  /** What a dry run shows and how it leaves the page. */
-  dry_run?: WriteSummaryPart | WriteSummaryPart[] | null;
+  commit: WriteSummaryCommit | null;
+  types: WriteSummaryType[];
+  attach: WriteSummaryAttach[];
+  verify: WriteSummaryVerify | null;
+  dry_run: WriteSummaryDryRun | null;
+}
+
+/** A write summary in words, for the lock dialog. Every string is plain text; nothing is raw JSON. */
+export interface WriteSummaryText {
+  commit: string | null;
+  types: string[];
+  attach: string[];
+  /** "then re-reads the page to confirm it" plus each verify step in words; null when there is no verify step. */
+  verify: { text: string; steps: string[] } | null;
+  dryRun: { show: string[]; discard: string[] } | null;
+}
+
+/** Cut `s` to at most `max` characters at a word or selector boundary, never mid-token, with an ellipsis. */
+export function clipText(s: string, max = 60): string {
+  const t = s.replace(/\s+/g, " ").trim();
+  if (t.length <= max) return t;
+  const head = t.slice(0, max);
+  let cut = -1;
+  for (let i = head.length - 1; i >= Math.floor(max / 2); i--) {
+    if (" ]),/".includes(head[i])) {
+      cut = head[i] === " " ? i : i + 1;
+      break;
+    }
+  }
+  return `${(cut > 0 ? head.slice(0, cut) : head).trimEnd()}…`;
+}
+
+const ROLE_WORDS: Record<string, string> = {
+  textbox: "text box",
+  input: "field",
+  textarea: "text box",
+  a: "link",
+  combobox: "field",
+  listitem: "list item",
+  alertdialog: "dialog",
+};
+
+function roleWords(role: string): string {
+  return ROLE_WORDS[role] ?? role;
+}
+
+/** Split a selector into its compound parts at top-level descendant/child combinators (outside [], (), quotes). */
+function cssCompounds(sel: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let depth = 0;
+  let quote = "";
+  for (const ch of sel) {
+    if (quote) {
+      if (ch === quote) quote = "";
+    } else if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === "[" || ch === "(") depth++;
+    else if (ch === "]" || ch === ")") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && (ch === " " || ch === ">" || ch === "~" || ch === "+")) {
+      if (cur.trim()) out.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+/** What one compound selector names: its role or tag, aria-label, test ids and :has-text, ignoring :has(...) parts. */
+function compoundParts(compound: string) {
+  const text = compound.match(/:has-text\(\s*(['"])(.*?)\1\s*\)/i)?.[2];
+  let base = compound.replace(/:has-text\((?:[^()]|\([^()]*\))*\)/gi, "");
+  while (/:(?:has|not|is|where)\(/i.test(base)) {
+    const next = base.replace(/:(?:has|not|is|where)\((?:[^()]|\([^()]*\))*\)/gi, "");
+    if (next === base) break;
+    base = next;
+  }
+  return {
+    label: base.match(/\[aria-label[*^$~|]?=\s*(['"])(.*?)\1/i)?.[2],
+    role: base.match(/\[role=\s*(['"])(.*?)\1\]/i)?.[2],
+    tag: base.match(/^([a-z][a-z0-9-]*)/i)?.[1]?.toLowerCase(),
+    testIds: [...base.matchAll(/\[data-testid[*^$~|]?=\s*(['"])(.*?)\1\]/gi)].map((m) => m[2]),
+    text,
+  };
+}
+
+/** A CSS selector in words when it names a role or label (`text box "Text editor"`), else the selector clipped. */
+function cssWords(css: string, max: number): string {
+  const first = css.split(",")[0].trim();
+  const parts = cssCompounds(first);
+  const last = compoundParts(parts[parts.length - 1] ?? first);
+  const kind = last.role ?? last.tag;
+  const noun = kind ? roleWords(kind) : "element";
+  const name = last.label ?? (last.testIds.length > 0 ? last.testIds.join(" ") : undefined);
+  let words: string | null = null;
+  if (name) words = `${noun} "${clipText(name, 40)}"`;
+  else if (last.text) words = `${noun} showing "${clipText(last.text, 40)}"`;
+  else if (kind) words = `the ${noun}`;
+  if (parts.length > 1) {
+    const outer = parts.slice(0, -1).map(compoundParts).reverse().find((x) => x.label || x.role);
+    if (outer) {
+      const where = outer.label ? `"${clipText(outer.label, 40)}"` : `the ${roleWords(outer.role as string)}`;
+      words = `${words ?? "an element"} in ${where}`;
+    }
+  }
+  return words ?? `the element at ${clipText(first, max)}`;
+}
+
+/** One target alternative (an object like `{role, name}` or `{css}`) in words. */
+function altWords(alt: Record<string, unknown>, max: number): string | null {
+  if (typeof alt.role === "string") {
+    return typeof alt.name === "string" && alt.name ? `${roleWords(alt.role)} "${clipText(alt.name, 40)}"` : roleWords(alt.role);
+  }
+  for (const k of ["label", "text", "placeholder"] as const) {
+    if (typeof alt[k] === "string") return `${k === "label" ? "field labelled" : k === "text" ? "element showing" : "field with placeholder"} "${clipText(alt[k] as string, 40)}"`;
+  }
+  if (typeof alt.test_id === "string") return `element "${clipText(alt.test_id, 40)}"`;
+  if (typeof alt.css === "string") return cssWords(alt.css, max);
+  return null;
+}
+
+/**
+ * A step target in short words. Accepts the server's string (`button "Delete"`, `css …`, `label …`) or, defensively,
+ * a target object or list of alternatives, preferring a role/name alternative and using CSS last.
+ */
+export function targetWords(target: unknown, max = 60): string | null {
+  if (target === null || target === undefined || target === "") return null;
+  if (typeof target === "string") {
+    const t = target.trim();
+    const m = t.match(/^(css|label|text|placeholder|test_id)\s+([\s\S]+)$/);
+    if (m) return altWords({ [m[1]]: m[2] }, max);
+    return clipText(t, max);
+  }
+  const alts: unknown[] = Array.isArray(target)
+    ? target
+    : typeof target === "object" && Array.isArray((target as { any?: unknown }).any)
+      ? ((target as { any: unknown[] }).any)
+      : [target];
+  const objs = alts.filter((a): a is Record<string, unknown> => !!a && typeof a === "object" && !Array.isArray(a));
+  const ranked = [
+    ...objs.filter((a) => typeof a.role === "string"),
+    ...objs.filter((a) => typeof a.role !== "string" && typeof a.css !== "string"),
+    ...objs.filter((a) => typeof a.role !== "string" && typeof a.css === "string"),
+  ];
+  for (const a of ranked) {
+    const w = altWords(a, max);
+    if (w) return w;
+  }
+  return null;
+}
+
+/** Text that is (or contains) raw JSON or a truncated selector dump, which a person should not have to read. */
+function looksRaw(s: string): boolean {
+  return /[[{]\s*"|"\s*:\s*"|\{"/.test(s);
+}
+
+/** A placeholder template (`{input.text}`, `\n\n{input.link}`, `{vars.when.date}`) in words. */
+function valueWords(value: string | null, plan?: unknown): string {
+  if (!value) return "a value";
+  const refs = [...value.matchAll(/\{([a-z_]+(?:\.[a-z0-9_]+)+)\}/gi)].map((m) => m[1]);
+  if (refs.length === 0) return `"${clipText(value, 30)}"`;
+  const words = refs.map((r) => {
+    const [root, ...rest] = r.split(".");
+    if (root === "input") return `input.${rest.join(".")}`;
+    if (root === "vars") {
+      const [varId, ...leaf] = rest;
+      const what = leaf.length > 0 ? `the ${leaf.join(" ")}` : `the value of ${varId}`;
+      const from = varSource(plan, varId);
+      return from ? `${what} worked out from ${from}` : `${what} it works out (${rest.join(".")})`;
+    }
+    return r;
+  });
+  return words.join(" and ");
+}
+
+/** Which inputs a plan step with this id reads from (`{input.scheduled_at}` → "input.scheduled_at"), if known. */
+function varSource(plan: unknown, varId: string): string | null {
+  const steps = plan && typeof plan === "object" ? (plan as { steps?: unknown }).steps : undefined;
+  if (!Array.isArray(steps)) return null;
+  const st = steps.find((x) => x && typeof x === "object" && (x as { id?: unknown }).id === varId) as
+    | { from?: unknown }
+    | undefined;
+  if (!st || typeof st.from !== "string") return null;
+  const ins = [...st.from.matchAll(/\{input\.([a-z0-9_]+)\}/gi)].map((m) => `input.${m[1]}`);
+  return ins.length > 0 ? ins.join(" and ") : null;
+}
+
+const VERBS: Record<string, string> = {
+  click: "clicks",
+  wait_for: "waits for",
+  goto: "opens",
+  extract: "reads the page",
+  press: "presses a key",
+  type: "types",
+  fill: "fills",
+  upload: "uploads",
+  scroll: "scrolls",
+  hover: "hovers over",
+  select: "selects",
+  pick: "picks",
+};
+
+/** One describe() line (`discard: click [{"role": "button", "name": "Discard"…`) in words: `clicks button "Discard"`. */
+export function stepLineWords(line: string): string {
+  const m = line.match(/^([\w-]+):\s*([\w-]+)\s*([\s\S]*)$/);
+  if (!m) return clipText(line.replace(/\s*·\s*COMMIT$/, ""), 80);
+  const [, id, verb, rawRest] = m;
+  const rest = rawRest.replace(/\s*·\s*COMMIT$/, "").trim();
+  let what = "";
+  if (rest) {
+    if (looksRaw(rest)) {
+      const role = rest.match(/"role"\s*:\s*"([^"]+)"\s*,\s*"name"\s*:\s*"([^"]*)"/);
+      const css = rest.match(/"css"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+      const bareRole = rest.match(/"role"\s*:\s*"([^"]+)"/);
+      what = role
+        ? (targetWords({ role: role[1], name: role[2] }) ?? "")
+        : css
+          ? cssWords(css[1].replace(/\\"/g, '"'), 50)
+          : bareRole
+            ? (targetWords({ role: bareRole[1] }) ?? "")
+            : "";
+    } else if (verb === "goto") {
+      what = clipText(rest.replace(/^\{site\.base_url\}/, "").replace(/\{vars\.(?:[\w]+\.)*([\w]+)\}/g, "{$1}"), 70);
+    } else if (verb === "pick") {
+      const pm = rest.match(/^from\s+(?:vars\.)?(\S+)\s+where\s+(.*?)\s*(\((?:required|must be absent)\))?$/);
+      if (pm) {
+        const gone = pm[3] === "(must be absent)";
+        return `checks the re-read list ${gone ? "no longer has" : "has"} the post, by ${pm[2]} (${id})`;
+      }
+      what = clipText(rest, 70);
+    } else {
+      what = clipText(rest, 70);
+    }
+  }
+  const words = VERBS[verb] ?? verb;
+  return `${words}${what ? ` ${what}` : ""} (${id})`;
+}
+
+/** A write summary in words for the lock dialog (P5.13). `plan` (the version's snapshot) names where vars come from. */
+export function writeSummaryText(s: WriteSummary, plan?: unknown): WriteSummaryText {
+  let commit: string | null = null;
+  if (s.commit) {
+    const d = typeof s.commit.describe === "string" ? s.commit.describe.trim() : "";
+    if (d && !looksRaw(d)) commit = d;
+    else {
+      const verb = d.match(/^[\w-]+:\s*([\w-]+)/)?.[1];
+      const t = targetWords(s.commit.target);
+      commit = t ? `${VERBS[verb ?? "click"] ?? "clicks"} ${t}` : d ? stepLineWords(d) : null;
+    }
+  }
+  const types = (s.types ?? []).map((t) => {
+    const into = targetWords(t.target) ?? "a field";
+    const what = t.inputs && t.inputs.length > 0 ? t.inputs.map((i) => `input.${i}`).join(" and ") : valueWords(t.value, plan);
+    return `types ${what} into ${into}`;
+  });
+  const attach = (s.attach ?? []).map((a) => {
+    const kind = a.kind ? `an ${a.kind}`.replace(/^an ([^aeiou])/i, "a $1") : "a file";
+    const from = a.inputs && a.inputs.length > 0 ? ` from ${a.inputs.map((i) => `input.${i}`).join(" and ")}` : "";
+    const cap = typeof a.max_mb === "number" ? ` (up to ${a.max_mb} MB)` : "";
+    return `attaches ${kind}${from}${cap}`;
+  });
+  const verify = s.verify ? { text: "then re-reads the page to confirm it", steps: (s.verify.steps ?? []).map(stepLineWords) } : null;
+  const dryRun = s.dry_run ? { show: s.dry_run.show ?? [], discard: (s.dry_run.discard ?? []).map(stepLineWords) } : null;
+  return { commit, types, attach, verify, dryRun };
 }
 
 /** P5.9: the summary of a job's evidence, in the job result and in every local error body. */
@@ -519,10 +798,10 @@ export interface JobEvidence {
   page_text: string | null;
   dom_excerpt: string | null;
   dom_truncated: boolean;
-  screenshot: { mime: string; width: number; height: number; bytes: number; url: string } | null;
+  screenshot: { mime: string | null; width: number | null; height: number | null; bytes: number | null; url: string } | null;
   /** Why there is no screenshot, e.g. "too_large" (over 400 KB even at JPEG quality 35). */
   screenshot_omitted?: string | null;
-  captured_at: ISODate;
+  captured_at: ISODate | null;
 }
 
 /** A dry run's result (P5.7): the job's `result.data`. */

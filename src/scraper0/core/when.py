@@ -96,6 +96,12 @@ def _tokens(pattern: str) -> list[tuple[str, str]]:
     return out
 
 
+def literal_chars(pattern: str) -> int:
+    """How many literal characters a pattern adds to what it formats: bracketed text, spaces and punctuation.
+    ValueError for a bad pattern."""
+    return sum(len(v) for k, v in _tokens(pattern) if k == "lit")
+
+
 def check_pattern(pattern: str) -> None:
     """ValueError unless the pattern is valid."""
     _tokens(pattern)

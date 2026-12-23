@@ -1023,7 +1023,7 @@ The user's decision (2026-12-23) fixes the order and the scope: (1) `list_schedu
 up test posts). It replaces the earlier `create_company_post`/page-admin outline. Rescheduling or editing a
 scheduled post is not planned until content0 asks for it.
 
-**Capabilities (6).** Contract: [local-runner.md](local-runner.md) "Phase 5" (P5.1 to P5.16; A75 to A93).
+**Capabilities (6).** Contract: [local-runner.md](local-runner.md) "Phase 5" (P5.1 to P5.16; A75 to A96).
 **No migration** (P5.12). Publishing now is deferred out of the phase (A89).
 1. **The page check and `list_admin_pages`:** every plan opens the page's admin view and stops with
    `not_page_admin` (422, nothing done) unless the person administers it with posting rights; slug and numeric id
@@ -1035,8 +1035,8 @@ scheduled post is not planned until content0 asks for it.
    an idempotent delete (P5.1, P5.3, P5.4, P5.11).
 4. **Local writes over the wire:** `site_write` local jobs, the commit handshake, the outcome table, 202 for long
    calls, replays by `Idempotency-Key` (P5.5, P5.6).
-5. **Dry runs and the daily write cap:** `POST …/versions/{n}/dry-run`, the version's dry-run preview, 10 writes a
-   day per person on LinkedIn on top of the shared read limits (P5.7, P5.8).
+5. **Dry runs and the daily write cap:** `POST …/versions/{n}/dry-run`, the version's dry-run preview (per tenant), 10
+   writes a day per person on LinkedIn on top of the shared read limits (P5.7, P5.8).
 6. **Error evidence and the dashboard:** a viewport screenshot, a redacted DOM excerpt and the quoted page text for
    write failures and dry runs, kept 14 days and shown on the job page; the lock dialog and the Dry run button
    (P5.9, P5.13).
@@ -1062,23 +1062,29 @@ migration: `pyproject.toml`, `uv.lock`, `frontend/package.json`, `migrations/`, 
 `src/scraper0/jobs/`, `src/scraper0/site_plans/__init__.py` and `src/scraper0/core/__init__.py` are not touched.
 Every other existing test file is not edited and must keep passing (in particular `tests/test_action_plans_local.py`:
 `local_problem` keeps its "write" message and SmartOne BLR's `track_issue` still passes it; every shipped
-`linkedin-com` file has a session `sign_in` descriptor). No test contacts LinkedIn: every browser test builds its
-plans on the fixture's base URL and gives `LocalBrowser` `allow=lambda _url: False` with the fixture as the only
-`allow_hosts` entry (the image download included).
+`linkedin-com` file has a session `sign_in` descriptor). One exception was allowed during the build: a
+one-assertion update in `tests/test_action_plans_local.py`, whose stale message check predated Phase 3's
+login hint naming the site id with its port; nothing else in that file changed. No test contacts LinkedIn: every
+browser test builds its plans on the fixture's base URL and gives `LocalBrowser` `allow=lambda _url: False` with the
+fixture as the only `allow_hosts` entry (the image download included).
 
 **Slice W: what it builds.** P5.3 and P5.4 in `core/action_plans.py` (the additions, `PLAN_STOP_CODES`,
 `plan_level` 3, `local_write_problem`, `local_problem` refusing `type`/`verify`/`dry_run`, `cloud_problem` refusing
-the local-only steps, `_walk` into `verify.steps`, `nav_upper_bound` counting verify gotos, `write_summary`,
+the local-only steps, `_walk` into `verify.steps`, `nav_upper_bound` counting verify gotos, `write_summary` and
+`commit_words`,
 `check_inputs(…, now, grace_s)`, `ActionRunner(dry_run, local_tz, on_failure)`, the local commit order of P5.6,
 `committed_click`, `capture`, the image `download` hook with the content-type and magic-byte checks) and
 `core/when.py`. Tests: `tests/test_when.py` (offline): every token both ways, `[literal]`, English names under a
 non-English locale, the year rule across New Year, `check_window` (59 min refused, 60 accepted, 90 days + 1 minute
 refused, :07 refused, a naive time refused, `+05:30` input → canonical `Z`, `grace_s` 900 accepts 46 min).
 `tests/test_plan_engine_p5.py` (offline): each addition validates and each malformed form is a `PlanError` (a `type`
-value with `{vars.x}` of a non-datetime step or a 21-character literal, `delay_ms` [5, 50], a `pick` `code` of
-`site_captcha`, a `verify` before the commit step, a step other than `pace` between commit and `verify`, a `fill`
-inside `verify`, two uploads, an upload without `kind: "image"`, a plan-level `verify` on a local write, a commit on
-a `press`); `local_write_problem` row by row of P5.4; `local_problem` refuses `type` and still passes `track_issue`;
+value with `{vars.x}` of a non-datetime step, of a datetime step whose `from` is not exactly one `{input.<name>}`,
+or with more than 20 literal characters counting a typed datetime format's literals, `delay_ms` [5, 50], a `pick`
+`code` of `site_captcha`, a `verify` before the commit step, a step other than `pace` between commit and `verify`, a
+`fill` inside `verify`); the forms that still validate but are reported by `local_write_problem` (P5.4), not as a
+`PlanError`: two uploads, an upload without `kind: "image"`, a plan-level `verify` on a local write, a commit on a
+`press`; `local_write_problem` row by row of P5.4; a `regex` beside `css` or `page` alone not making a plan level
+3; `commit_words` of a commit step (P5.13); `local_problem` refuses `type` and still passes `track_issue`;
 `plan_level` 3 for each addition alone and 2 for every Phase 3 plan; `nav_upper_bound` 2/2/3 for the shapes of
 P5.1; `check_inputs` for `datetime_window`, `http_url` and `text_rules` (`\r\n`, U+202E, a lone `\x07`, 3001
 characters); `write_summary` of a small write plan. `tests/test_plan_engine_p5_browser.py` (`browser`, small pages on
@@ -1087,14 +1093,24 @@ character, `dismiss` (a page whose listbox picks a suggestion on Enter: nothing 
 called after the target is found and before the click; `on_commit` raising → no click, `committed_click` false; a
 latch set before the commit step → stop, no `on_commit`); `dry_run` (no `on_commit`, no click, `show` read, `discard`
 run, the dry-run output); `verify` failing after a click → a `PlanError` the caller sees as `verify_failed` with
-`committed_click` true; `on_failure` called once with the page before the tab closes; `click` `all` with `max`;
-`pick` `prefix`/`same_minute`/`absent`/`max_rows`; `datetime` step and field with `local_tz` Asia/Kolkata and
+`committed_click` true; a plan stop code (`not_page_admin`, `identity_mismatch`) inside `verify` → `verify_failed`;
+a commit step skipped by its `when` → the verify skipped; `regex` beside `css` keeping its old meaning below level 3
+and applying to what was read at level 3; `on_failure` called once with the page before the tab closes; `click`
+`all` with `max`; `pick` `prefix`/`same_minute`/`absent`/`max_rows`; `datetime` step and field with `local_tz` Asia/Kolkata and
 America/New_York; `upload` of a PNG through an injected download hook, a `text/plain` and a fake PNG refused.
 
 **Slice F: what it builds.** P5.14. `tests/test_fake_linkedin_admin.py` (offline, plain HTTP with the fixture's
 cookie): the admin redirect for an admin, an analyst and a non-admin; the scheduled list's seeded rows and the empty
-marker; `POST`/`DELETE` of `/voyager/api/scheduled-posts` change `scheduled_posts()` and `commits()`; each `fail`
-knob changes the answer as P5.14 says; the assets' content types and sizes; `reset()`.
+marker; every row starts with the author block carrying `urn:li:organization:<id>` (`data-urn` in layout a,
+`componentkey` in layout b) ahead of the post's block, and layout b's row menu button reads "Open control menu for
+post by {page name}"; `row_key` (global, and a post's own) puts the layout key in place of the post URN in that
+row's holder attribute only (other rows unchanged); `urn_on_row` puts the post URN on the row's own `li` (`data-urn`
+layout a, `componentkey` layout b) and none on the inner holder; `row_key` and `urn_on_row` set through `POST
+/__control/pages` (a non-bool `urn_on_row` and an empty `row_key` refused) and reported by `GET /__control/admin`; a
+post whose link is a LinkedIn `/feed/update/<URN>/` URL shows it in its link card;
+`POST`/`DELETE` of `/voyager/api/scheduled-posts` change `scheduled_posts()` and `commits()`;
+each `fail` knob changes the answer as P5.14 says (`restored_draft`: the editor holds "Draft: news from {page
+name}"); the assets' content types and sizes; `reset()`.
 
 **Slice A: what it builds.** P5.10's agent half and P5.9's capture: `claim` with `plan_level: 3`, `commit`,
 `complete(capture)`, `fail(committed, capture)`, `_handle_write`, `check_plan_job` for `site_write`,
@@ -1118,18 +1134,22 @@ seeded actions now include the four Phase 5 plans; lookups pass `local_problem` 
 `local_write_problem` at level 3). Tests (each plays the runner over HTTP from a thread, as the Phase 3 tests):
 `tests/test_local_writes.py`: the check order of P5.5 (auth, a bad key, `timeout_s` 601, a naive or 59-minute
 `scheduled_at`, `plan_not_local` for a write version with a captcha step), replay before the runner check (a stored
-success answers 200 `replayed: true` with the runner offline), `run_as` and pacing refusals with no job, 200 on
+success answers 200 `replayed: true` with the runner offline), replay before the window check (a stored outcome
+answered when its `scheduled_at` is now under 60 minutes ahead or past, A96), a same-key call refused by the
+interval answering the other call's record, `run_as` and pacing refusals with no job, 200 on
 success with the record `succeeded`, 202 at `timeout_s: 0` then the job and a replay, `force: true` runs again, two
 concurrent calls with one key → one job, `runner_outdated` for a claim at level 2 (record `failed`, page loads
 refunded), the contract curl of `schedule_post` (`run_as`, `timeout_s: 0`, the key header, the job poll).
-`tests/test_write_handshake.py`: every row of P5.6's table, including the cancel flag refusing the handshake,
+`tests/test_write_handshake.py`: every row of P5.6's table, including the cancel flag refusing the handshake and a
+cancel landing between the handshake's read and its conditional update winning (nothing committed),
 `committed: false` after a stored `submit_started` → `failed`, `committed` missing after it → `outcome_unknown`,
 `runner_lost` before and after the handshake, a safety stop after the click → 409 with `safety` and the cool-down
 set, `verify_failed` → 409, and a dry-run job's `submit_started` answered `commit: false`. `tests/test_dry_run.py`:
 who may (a tenant admin for themself; another person's `run_as` → 403; an API key with and without `run_as`; a
 member who is not an admin → 403), a draft and a locked version, no write record, the cap untouched, the version's
-`preview.dry_run` after a success and after a failure, `invalid_result` for a dry run whose output lacks
-`dry_run: true`. `tests/test_write_cap.py`: 10 writes then the 11th 429 `limit: "writes"` with `Retry-After` and
+`preview.dry_run` after a success and after a failure, the preview seen only by its own tenant (another tenant's
+dry run neither shows nor overwrites it; an old shared `preview.dry_run` is shown to no tenant, A95),
+`invalid_result` for a dry run whose output lacks `dry_run: true`. `tests/test_write_cap.py`: 10 writes then the 11th 429 `limit: "writes"` with `Retry-After` and
 the page loads refunded, dry runs not counted, the Asia/Kolkata rollover, ten threads racing for the last slot on a
 cap set to 3 → exactly three (run on Postgres by the suite's Postgres pass). `tests/test_evidence_store.py`: a
 `fail` with a capture stores one `evidence` event and the summary, `GET …/evidence` and `…/screenshot` (content
@@ -1143,19 +1163,59 @@ the server's pass, `GET …/events` without the evidence row, another tenant's j
 P3.5 `safety` block with `http_error: "continue"`; inputs, bounds, `datetime_window` and `run_timeout_s` of P5.1;
 `nav_upper_bound` 1/2/2/3; the `page` input accepts a slug, a numeric id and an admin URL and refuses
 `company/../feed`; the page-check steps are the same four in the three plans that have them; every `type` value
-comes from the input; no fixed wait over 2 s; the contract example of each is a valid call.
+comes from the input; no fixed wait over 2 s; the contract example of each is a valid call; the `post_id` regex
+(the same in every list extract of the three plans) on row HTML: only a post URN from a `data-urn`/`componentkey`
+attribute is an id, taken in P5.11's order, after the organization URN of the author block: the row's own-tag id
+wins over a link card or reshare of another post; a lone nested id is accepted; a nested id plus a foreign
+`/feed/update/` link, a reshare, a link in the text, a longer id starting with it (prefix) or a URL-encoded foreign
+URN gives no id; a row with only a link gives no id; a `data-urn="urn:li:…"` inside another attribute's value or
+in the text gives no id; an organization or member URN or a layout key gives no id; a 1 MB row is read within a
+time bound (no catastrophic backtracking); every id it can give matches delete's input pattern (P5.11, A92); the
+`unidentified` `no_id` regex is the exact complement (`<` exactly when `post_id` gives nothing); every `each` and the `loaded`/`reloaded` waits use the two top-level row selectors;
+`schedule_post` has one `identity` expect (`identity_mismatch`, 15 s, no `when`) and `unidentified` + `mine_no_id`
+before `mine`; `delete_scheduled_post` has `unidentified` + `no_id` (no `when`) after `posts`, `one_row` between
+`target` and `menu` (no `href` forms), the four `menu` alternatives each tied to the row carrying the id (no `href`
+forms), and `unidentified_after` + `no_id_after` before `gone`; `list_scheduled_posts` has `unidentified` + `no_id`
+after `posts`.
 `tests/test_linkedin_pages_browser.py` (`browser`, `LocalBrowser` with `pace_scale` 0.01, `tz` = the fixture's
 zone, a temporary profile, `allow` denying everything and the fixture as `allow_hosts`): `list_admin_pages` (the
 rail, then the Me menu with `admin_rail` false); `list_scheduled_posts` by slug and by id (the same page object;
-each media kind, the row without an author, the long text whole, `scheduled_at` with the offset) and on an empty
+each media kind, the row without an author, the long text whole, `scheduled_at` with the offset, every row's
+`edit_url` distinct with its query kept, A94; each row's `post_id` is that post's own URN, never the page's
+organization URN, in both layouts; every listed id is one `delete_scheduled_post` accepts) and on an empty
 page; `admin_layout` "b" gives the same outputs; `not_page_admin` for the non-admin and the analyst page (no click);
 `schedule_post` with text containing `@mention` and a newline (`mention_picked` never), with a link, with the PNG
 (and refused for `not-image.txt`, `fake.png`, `big.png`), then `scheduled_posts()` holds it and the output's
-`post_id` matches; `identity_personal` → `identity_mismatch`; `time_rejected` → `plan_failed`, `commits()` 0;
+`post_id` matches; `identity_personal` → `identity_mismatch`; `restored_draft` with `identity_personal` (a draft
+naming the page, the author line the person's) → `identity_mismatch` at step `identity`, nothing committed;
+`restored_draft` alone → the post still schedules with only the typed text; `time_rejected` → `plan_failed`, `commits()` 0;
 `no_schedule_button` → `plan_failed`, `commits()` 0; `captcha_on_composer` → `site_captcha`, `commits()` 0; each
 after-commit knob → a failure with `committed_click` true; a dry run of each write (`commits()` 0, `discards()` 1,
-no `commit_*` click, `shown` holds the page name and the text); `delete_scheduled_post` (deleted, then
-`already_absent` with no click); no fixture token value in any wire, partial, failure or capture. And the journey
+no `commit_*` click; for `schedule_post` `shown` holds the page name and the text, for `delete_scheduled_post` the
+confirm dialog's words, with the page name in `output_so_far.page`, P5.7); `server_500` and `hang` after the click →
+`verify_failed` (the composer did not close) with `committed_click` true; `delete_scheduled_post` (deleted, then
+`already_absent` with no click); `schedule_post` then `delete_scheduled_post` with its `post_id` removes only that
+post (every other seeded post still in `scheduled_posts()`), in both layouts; two rows carrying the id →
+`plan_failed` "more than one scheduled post shows that post_id: nothing was clicked", no click, `commits()` 0;
+rows without a post URN (`row_key`) fail `list_scheduled_posts` at `no_id` "the scheduled post shows no id", in
+both layouts, the layout key never in the message; two single-row lists whose row shows the same layout key: each
+list fails, and deleting the row's real URN or the layout key stops at `no_id` before any click (never
+`already_absent`), the post still stored; one id-less row (a post's own `row_key`) stops the delete of another
+listed post at `no_id`, nothing clicked, all six posts kept; a scheduled post whose row shows no id →
+`verify_failed` at `mine_no_id` with `committed_click` true and one commit; a scheduled post linking a LinkedIn
+post (`/feed/update/…` in its text) with `urn_on_row`, in both layouts: the list reads the row's own id, and each
+such post deletes by its own id; the same with only a nested URN: the row shows no id (`schedule_post`
+`verify_failed` at `mine_no_id`, `list_scheduled_posts` `plan_failed`, `delete_scheduled_post` `plan_failed` with
+no click); the plans' selectors checked in Chromium on hand-written markup: 15 identity cases (pass: the author
+element holding the name as its own span, the author element being the name, a switcher button with the name
+inside the author element, no author element and a header naming the page; fail: the author element showing
+"Founder at <page>", the name in another case, the member with a draft naming the page; with no author element, a
+headline "Founder at <page>", a button naming it, a "Post as <page>" switcher, a menu item naming it, a listbox
+option naming it, only the draft naming it; an author element wrapping the editor; a hidden author element with
+the name in a header), the top-level rows (a nested list item is not a
+row), `one_row` (a row embedding the id in a nested attribute is a second match; a row only linking to the id never
+matches; no prefix match) and the `menu` alternatives (own-attribute row versus `one_row` row); no fixture token value in any wire,
+partial, failure or capture. And the journey
 through the app (`TestClient`, the real agent loop, `LocalBrowser`): the four plans locked on a fixture-based site;
 `schedule_post` with `timeout_s: 0` → 202 → the job `succeeded`; the same key → `replayed: true` and `commits()`
 still 1; `fail("after_commit", "hidden")` with a new key → 409 `outcome_unknown` with `reason: "verify_failed"`

@@ -8,10 +8,12 @@ the row without an author, the long text whole, `scheduled_at` with the offset),
 layout; `not_page_admin` for a page with no role and for an analyst (nothing clicked); `schedule_post` with a mention
 and a newline, with a link, with an image (and refused for a text file, a fake PNG and a 6 MB PNG); every failure
 before the commit (identity, the scheduler's refusal, no Schedule button, a captcha in the composer) with nothing
-committed; every failure after it with `committed`; a dry run of each write; `delete_scheduled_post` and its
+committed; every failure after it with `committed`; a post linking another LinkedIn post (the row's own id
+read, never the link's; with the id only nested, no id and nothing deleted); a dry run of each write; `delete_scheduled_post` and its
 idempotent repeat; no fixture token in anything the runner returns; and the journey through the app."""
 import json
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
 import pytest
 from fake_linkedin import FakeLinkedIn
@@ -173,7 +175,10 @@ def check_listed(out: dict, li: FakeLinkedIn) -> None:
         assert got["scheduled_at"].endswith("-05:00")
         assert instant(got["scheduled_at"]) == instant(want["scheduled_at"])
         assert got["scheduled_text"].startswith("Scheduled for ")
-        assert got["edit_url"].startswith(f"{li.base_url}/company/90001/admin/page-posts/scheduled/edit")
+        # the edit link whole, its per-post query kept (`url: true` dropped it: every row had the same edit_url)
+        assert got["edit_url"] == \
+            f"{li.base_url}/company/90001/admin/page-posts/scheduled/edit/?postUrn={quote(got['post_id'], safe='')}"
+    assert len({p["edit_url"] for p in posts}) == len(posts)
     assert {p["media"] for p in posts} == {"image", "video", "link", "document", "none"}
     assert [p["author"] for p in posts].count(None) == 1
     assert norm(next(p["text"] for p in posts if p["text"].startswith("Three things"))) == norm(LONG_TEXT)
@@ -213,6 +218,17 @@ def test_the_second_layout_gives_the_same_outputs(li, browser):
     assert pages_b == run(browser, li, "list_admin_pages").output
 
 
+@pytest.mark.parametrize("layout", ["a", "b"])
+def test_ids_are_each_posts_own_not_the_pages(li, browser, layout):
+    """Each row's author block carries the page's URN ahead of the post's: the id is still each post's own."""
+    li.admin_layout = layout
+    out = run(browser, li, "list_scheduled_posts", page="smalltech-test").output
+    ids = [p["post_id"] for p in out["posts"]]
+    assert ids == [p["post_id"] for p in li.scheduled_posts("90001")]
+    assert len(set(ids)) == len(ids) == 6
+    assert all(i.startswith("urn:li:share:") for i in ids) and "urn:li:organization:90001" not in ids
+
+
 @pytest.mark.parametrize("page", ["othercorp", "90002", "viewonly", "no-such-page"])
 def test_not_page_admin_before_anything_is_clicked(li, browser, page):
     e = fails(browser, li, "list_scheduled_posts", page=page)
@@ -240,6 +256,7 @@ def test_schedule_post_with_a_mention_and_a_newline(li, browser):
     assert run_out["page"] == SMALLTECH and run_out["verified"] is True
     assert instant(run_out["scheduled_at"]) == instant(when) and run_out["scheduled_at"].endswith("-05:00")
     assert norm(run_out["text_excerpt"]) == norm(text)
+    assert run_out["edit_url"].endswith(f"/edit/?postUrn={quote(run_out['post_id'], safe='')}")
     assert run_out["page_loads"] == 2 and out.usage["page_loads"] == 2
     clicked = kinds(li)
     assert "mention_picked" not in clicked
@@ -294,6 +311,25 @@ def test_a_failure_before_the_commit_commits_nothing(li, browser, knob, code, st
     assert e.committed is False and commits.calls == 0
     assert li.commits() == [] and "commit_schedule" not in kinds(li)
     assert isinstance(e.capture, dict) and leaks(li, e.capture) == []
+
+
+def test_a_restored_draft_naming_the_page_does_not_pass_the_identity_check(li, browser):
+    """The editor holds a restored draft that names the page while the composer posts as the member: the identity is
+    read from the author element, not the whole dialog, so it is still identity_mismatch."""
+    li.fail("before_commit", "identity_personal")
+    li.fail("before_commit", "restored_draft")
+    commits = Commits()
+    e = fails(browser, li, "schedule_post", write={"dry_run": False, "on_commit": commits}, page="smalltech-test",
+              text="nothing is sent", scheduled_at=ahead())
+    assert e.code == "identity_mismatch" and e.step == "identity", (e.code, e.step, e.message)
+    assert e.committed is False and commits.calls == 0 and li.commits() == []
+
+
+def test_a_restored_draft_as_the_page_still_schedules(li, browser):
+    li.fail("before_commit", "restored_draft")
+    out, commits = schedule(browser, li, "Typed over the draft")
+    [mine] = [p for p in li.scheduled_posts("90001") if p["post_id"] == out.output["post_id"]]
+    assert norm(mine["text"]) == "Typed over the draft" and mine["as_page"] is True and commits.calls == 1
 
 
 def test_a_refused_handshake_clicks_nothing(li, browser):
@@ -363,6 +399,223 @@ def test_delete_in_the_second_layout(li, browser):
     target = li.scheduled_posts("90001")[0]["post_id"]
     out = run(browser, li, "delete_scheduled_post", page="smalltech-test", post_id=target).output
     assert out["deleted"] is True and target not in [p["post_id"] for p in li.scheduled_posts("90001")]
+
+
+@pytest.mark.parametrize("layout", ["a", "b"])
+def test_schedule_then_delete_removes_that_post_and_no_other(li, browser, layout):
+    li.admin_layout = layout
+    before = [p["post_id"] for p in li.scheduled_posts("90001")]
+    out, _ = schedule(browser, li, f"Short-lived post {layout}")
+    new_id = out.output["post_id"]
+    assert new_id not in before and new_id.startswith("urn:li:share:")
+    li._clicks.clear()
+    got = run(browser, li, "delete_scheduled_post", page="smalltech-test", post_id=new_id).output
+    assert got["deleted"] is True and got["already_absent"] is False
+    assert [p["post_id"] for p in li.scheduled_posts("90001")] == before
+    assert [(c["kind"], c["post_id"]) for c in li.commits()] == [("schedule", new_id), ("delete", new_id)]
+    assert kinds(li).count("row_menu") == 1
+
+
+def test_two_rows_with_the_id_refuse_the_delete_before_any_click(li, browser):
+    rows = li.scheduled["90001"]
+    rows.append(dict(rows[1]))                              # the same post id shown twice
+    target = rows[1]["urn"]
+    commits = Commits()
+    e = fails(browser, li, "delete_scheduled_post", write={"dry_run": False, "on_commit": commits},
+              page="smalltech-test", post_id=target)
+    assert e.code == "plan_failed" and e.step == "one_row" and e.committed is False, (e.code, e.step)
+    assert "more than one" in e.message
+    assert commits.calls == 0 and li.commits() == [] and kinds(li) == []
+
+
+@pytest.mark.parametrize("layout", ["a", "b"])
+def test_rows_that_show_no_post_urn_fail_the_list(li, browser, layout):
+    """B1: rows that show a layout key in place of their post URN give no id: the list is plan_failed "the scheduled
+    post shows no id", never rows without an id (or with the layout key as one)."""
+    li.admin_layout = layout
+    li.row_key = "expandable-text-box"
+    e = fails(browser, li, "list_scheduled_posts", page="smalltech-test")
+    assert e.code == "plan_failed" and e.step == "no_id", (e.code, e.step, e.message)
+    assert "the scheduled post shows no id" in e.message and "expandable-text-box" not in e.message
+
+
+def test_two_single_row_lists_without_post_urns_never_delete(li, browser):
+    """B1: two different single-row lists whose row shows the same layout key: neither gives an id, and a delete of
+    the row's real id or of the layout key stops before any click (never already_absent, never the other post)."""
+    li.row_key = "expandable-text-box"
+    for text in ("The first lone post", "The second lone post"):
+        li.scheduled["90001"] = []
+        urn = li.add_scheduled("90001", text, ahead())
+        e = fails(browser, li, "list_scheduled_posts", page="smalltech-test")
+        assert e.code == "plan_failed" and e.step == "no_id"
+        for asked in (urn, "expandable-text-box"):
+            li._clicks.clear()
+            commits = Commits()
+            e = fails(browser, li, "delete_scheduled_post", write={"dry_run": False, "on_commit": commits},
+                      page="smalltech-test", post_id=asked)
+            assert e.code == "plan_failed" and e.step == "no_id" and e.committed is False, (e.code, e.step)
+            assert "the scheduled post shows no id: nothing was clicked" in e.message
+            assert commits.calls == 0 and kinds(li) == [] and li.commits() == []
+        assert [p["post_id"] for p in li.scheduled_posts("90001")] == [urn]
+
+
+def test_one_row_without_a_post_urn_stops_the_delete_of_another(li, browser):
+    """The id-less row might be the post asked for: the delete stops before any click even though the asked id's
+    own row is listed."""
+    rows = li.scheduled["90001"]
+    rows[3]["row_key"] = "auto-component-abc123"
+    target = rows[0]["urn"]
+    commits = Commits()
+    e = fails(browser, li, "delete_scheduled_post", write={"dry_run": False, "on_commit": commits},
+              page="smalltech-test", post_id=target)
+    assert e.code == "plan_failed" and e.step == "no_id" and e.committed is False
+    assert commits.calls == 0 and kinds(li) == [] and li.commits() == [] and len(li.scheduled_posts("90001")) == 6
+
+
+def test_a_scheduled_post_that_shows_no_id_is_verify_failed(li, browser):
+    """The new post is committed but its row shows no post URN: verify_failed "the scheduled post shows no id"
+    (committed), never an id guessed or "not in the scheduled list"."""
+    li.row_key = "expandable-text-box"
+    commits = Commits()
+    with pytest.raises(RenderError) as e:
+        schedule(browser, li, "A post whose row shows no id", commits=commits)
+    err = e.value
+    assert err.code == "verify_failed" and err.committed is True, (err.code, err.step, err.message)
+    assert "the scheduled post shows no id" in err.message and "mine_no_id" in str(err.step)
+    assert commits.calls == 1 and [c["kind"] for c in li.commits()] == ["schedule"]
+
+
+FOREIGN = "https://www.linkedin.com/feed/update/urn:li:activity:7777777/"     # another, published post's link
+
+
+@pytest.mark.parametrize("layout", ["a", "b"])
+def test_a_post_linking_a_linkedin_post_reads_the_rows_own_id(li, browser, layout):
+    """The row's own opening tag carries the post URN (`urn_on_row`); the post links to another LinkedIn post, so its
+    link card shows that post's /feed/update/ URN too: schedule_post answers the stored id (never the link's), the
+    list shows it, and two posts linking the same URL are each deleted by their own id."""
+    li.admin_layout, li.urn_on_row = layout, True
+    first, _ = schedule(browser, li, "Our launch, as covered", link=FOREIGN)
+    second, _ = schedule(browser, li, "The same coverage again", when=ahead(11), link=FOREIGN)
+    stored = [p["post_id"] for p in li.scheduled_posts("90001") if p["link"] == FOREIGN]
+    assert [first.output["post_id"], second.output["post_id"]] == stored and len(set(stored)) == 2
+    assert "urn:li:activity:7777777" not in stored
+    listed = [p["post_id"] for p in run(browser, li, "list_scheduled_posts", page="smalltech-test").output["posts"]]
+    assert set(stored) <= set(listed) and "urn:li:activity:7777777" not in listed and len(listed) == 8
+    for pid in stored:
+        out = run(browser, li, "delete_scheduled_post", page="smalltech-test", post_id=pid).output
+        assert out["deleted"] is True and out["already_absent"] is False, out
+    left = [p["post_id"] for p in li.scheduled_posts("90001")]
+    assert len(left) == 6 and not set(stored) & set(left)
+
+
+@pytest.mark.parametrize("layout", ["a", "b"])
+def test_a_post_linking_a_linkedin_post_with_only_a_nested_urn_shows_no_id(li, browser, layout):
+    """The post URN only on a nested holder and the link card's /feed/update/ URN in the same row: two post URNs, so
+    the row shows no id. schedule_post is verify_failed at mine_no_id (committed), never the link's id; the list is
+    plan_failed; a delete of the real id or of the link's stops before any click, never already_absent."""
+    li.admin_layout = layout
+    commits = Commits()
+    with pytest.raises(RenderError) as e:
+        schedule(browser, li, "Our launch, as covered", link=FOREIGN, commits=commits)
+    err = e.value
+    assert err.code == "verify_failed" and err.committed is True, (err.code, err.step, err.message)
+    assert "the scheduled post shows no id" in err.message and "mine_no_id" in str(err.step)
+    assert commits.calls == 1 and [c["kind"] for c in li.commits()] == ["schedule"]
+    [mine] = [p["post_id"] for p in li.scheduled_posts("90001") if p["link"] == FOREIGN]
+    e = fails(browser, li, "list_scheduled_posts", page="smalltech-test")
+    assert e.code == "plan_failed" and e.step == "no_id", (e.code, e.step, e.message)
+    for asked in (mine, "urn:li:activity:7777777"):
+        li._clicks.clear()
+        commits = Commits()
+        e = fails(browser, li, "delete_scheduled_post", write={"dry_run": False, "on_commit": commits},
+                  page="smalltech-test", post_id=asked)
+        assert e.code == "plan_failed" and e.step == "no_id" and e.committed is False, (e.code, e.step)
+        assert commits.calls == 0 and kinds(li) == [] and len(li.commits()) == 1
+    assert mine in [p["post_id"] for p in li.scheduled_posts("90001")]
+
+
+def test_the_plans_selectors_in_chromium():
+    """S1, S2, S4 in a real browser, on hand-written markup: the identity check (the page's exact name as or in the
+    author element, else in the dialog but the editor and any button / menu), the top-level rows, and the delete's
+    row / menu selectors (own id, nested id, never a link, an id that is a prefix of another)."""
+    from playwright.sync_api import sync_playwright
+    sp, dp = load("schedule_post"), load("delete_scheduled_post")
+    ident = next(s for s in sp["steps"] if s["id"] == "identity")
+    alts = [a["css"].replace("{vars.page_info.name}", "Acme Co") for a in ident["visible"]]
+    one = next(s for s in dp["steps"] if s["id"] == "one_row")["hidden"]["css"]
+    menu = [t["css"] for t in next(s for s in dp["steps"] if s["id"] == "menu")["target"]]
+    each = next(s for s in dp["steps"] if s["id"] == "posts")["each"]
+    ed = '<div contenteditable="true">x</div>'
+    dialogs = {
+        "author names the page": ('<div data-testid="share-identity"><span>Posting as </span><span>Acme Co</span>'
+                                  '</div><div contenteditable="true">hi</div>', True),
+        "author is the name": ('<span data-testid="author">Acme Co</span><div contenteditable="true">x</div>', True),
+        "author is a switcher button with the name": (
+            f'<div data-testid="share-identity"><button><span>Acme Co</span> \u25be</button></div>{ed}', True),
+        "author names the page in a headline": (
+            f'<div data-testid="share-identity"><span>Founder at Acme Co</span></div>{ed}', False),
+        "author names the page in another case": (
+            f'<div data-testid="share-identity"><span>acme co</span></div>{ed}', False),
+        "author is the member, draft names the page": (
+            '<div data-testid="share-identity"><span>Asha</span></div>'
+            '<div contenteditable="true">Draft: news from Acme Co</div>', False),
+        "no author element, header names the page": (f'<header><h2> Acme Co </h2></header>{ed}', True),
+        "no author element, a headline names it": (f'<p>Founder at Acme Co</p>{ed}', False),
+        "no author element, a button names it": (f'<header><button>Acme Co</button></header>{ed}', False),
+        "no author element, a 'Post as' switcher": (
+            f'<div><button>Post as <span>Acme Co</span></button></div>{ed}', False),
+        "no author element, a menu item names it": (
+            f'<div role="menu"><div role="menuitem"><span>Acme Co</span></div></div>{ed}', False),
+        "no author element, a listbox option names it": (
+            f'<div role="listbox"><div role="option">Acme Co</div></div>{ed}', False),
+        "no author element, only the draft names it": (
+            '<header><button>Asha</button></header><div contenteditable="true"><p>Acme Co</p></div>', False),
+        "author element wraps the editor": (
+            '<div aria-label="author box"><span>Asha</span><div contenteditable="true">Acme Co</div></div>', False),
+        "author element hidden, header names the page": (
+            '<div data-testid="share-identity" hidden>Asha</div><h2>Acme Co</h2>'
+            '<div contenteditable="true">x</div>', False),
+    }
+    rows = (
+        '<li role="listitem" id="r1" data-urn="urn:li:share:2"><button aria-label="More actions">…</button>'
+        '<ul><li role="listitem">poll a</li><li role="listitem">poll b</li></ul></li>'
+        '<li role="listitem" id="r2" data-urn="urn:li:share:3"><a href="/feed/update/urn:li:share:2/">link card</a>'
+        '<button aria-label="More actions">…</button></li>'
+        '<li role="listitem" id="r3"><div data-urn="urn:li:share:20"><button aria-label="More actions">…</button>'
+        '</div></li>'
+        '<li role="listitem" id="r4"><div componentkey="urn:li:share:4"><a href="https://x.test/feed/update/'
+        'urn:li:share:40#c">o</a><button aria-label="Open control menu for post by Acme Co">…</button></div></li>'
+        '<li role="listitem" id="r5" data-urn="urn:li:share:5"><div data-urn="urn:li:share:2">embedded</div>'
+        '<button aria-label="More actions">…</button></li>')
+    with sync_playwright() as pw:
+        b = pw.chromium.launch()
+        try:
+            page = b.new_page()
+            for what, (inner, want) in dialogs.items():
+                page.set_content(f'<div role="dialog">{inner}</div>')
+                got = False
+                for css in alts:
+                    loc = page.locator(css)
+                    got = got or any(loc.nth(i).is_visible() for i in range(min(loc.count(), 5)))
+                assert got is want, what
+            page.set_content(f'<section aria-label="Scheduled posts"><ul role="list">{rows}</ul></section>')
+            assert page.locator(each[0]).count() == 5
+            row = one.removesuffix(" >> nth=1")
+
+            def ids(post_id, css=row):
+                loc = page.locator(css.replace("{input.post_id}", post_id))
+                return [loc.nth(i).evaluate("e => (e.closest('li[id]') || e).id") for i in range(loc.count())]
+            assert ids("urn:li:share:2") == ["r1", "r5"]       # a nested attribute is a 2nd match: one_row stops it
+            assert page.locator(one.replace("{input.post_id}", "urn:li:share:2")).count() == 1
+            assert ids("urn:li:share:3") == ["r2"] and ids("urn:li:share:5") == ["r5"]
+            assert ids("urn:li:share:20") == ["r3"] and ids("urn:li:share:4") == ["r4"]
+            assert ids("urn:li:share:40") == []                 # a link never makes a row the id's
+            assert ids("urn:li:share:") == [] and ids("urn:li:share:21") == []
+            assert ids("urn:li:share:3", menu[0]) == [] and ids("urn:li:share:3", menu[2]) == ["r2"]
+            assert ids("urn:li:share:20", menu[3]) == ["r3"] and ids("urn:li:share:4", menu[1]) == ["r4"]
+            assert ids("urn:li:share:40", menu[1]) == [] and ids("urn:li:share:40", menu[3]) == []
+        finally:
+            b.close()
 
 
 def test_a_delete_still_listed_after_the_click_is_verify_failed(li, browser):

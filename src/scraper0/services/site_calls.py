@@ -796,6 +796,33 @@ def _write_plan(site_id: str, base_url: str, name: str, version: int, plan, inp:
                   "base_url": base_url, "plan_level": max(3, action_plans.plan_level(plan)), "page_loads": n}
 
 
+def _replay_input(plan, inp: dict) -> dict | None:
+    """The canonical input for the replay key (P5.5 step 3) WITHOUT the scheduler window's clock: the same shape
+    checks and canonical values as check_inputs (a `datetime_window` value parsed, on its step, made canonical
+    UTC), but no "at least 60 minutes ahead / at most 90 days ahead" rule, so a caller that lost its 202 and
+    replays a write scheduled near (or now past) the floor still gets the stored outcome. None when the input is
+    not even well formed (step 2 then answers the 422) or the version is not a runnable plan."""
+    from scraper0.core import action_plans
+    from scraper0.core import when as _when
+    from scraper0.core.plans import PlanError
+    if not isinstance(plan, dict) or action_plans.local_write_problem(plan):
+        return None
+    inputs = plan.get("inputs") if isinstance(plan.get("inputs"), dict) else {}
+    windows = {k: spec["datetime_window"] for k, spec in inputs.items()
+               if isinstance(spec, dict) and isinstance(spec.get("datetime_window"), dict)}
+    relaxed = {**plan, "inputs": {k: ({kk: vv for kk, vv in spec.items() if kk != "datetime_window"}
+                                      if k in windows else spec) for k, spec in inputs.items()}}
+    try:
+        data, _ = action_plans.check_inputs(relaxed, inp, None, now=now())
+        for k, window in windows.items():
+            if isinstance(data.get(k), str):
+                at = _when.parse_iso(data[k])          # its own instant as "now", the floor taken off: shape only
+                data[k] = _when.check_window(data[k], window, at, grace_s=int(window.get("min_ahead_s") or 0))
+    except (PlanError, ValueError, TypeError):
+        return None
+    return data
+
+
 def _run_as_email(run_as: str | None, caller_email: str | None) -> str:
     email = (run_as or "").strip().lower() or (caller_email or "").strip().lower()
     if not email:
@@ -864,10 +891,12 @@ def _safety_view(result: dict) -> dict | None:
 
 def _write_local(tenant_id: str, site_id: str, name: str, body: dict, idem_key: str | None,
                  caller_email: str | None) -> tuple[int, dict]:
-    """A write on a person's local runner (P5.5). Checked in this order before anything is queued: the body, the
-    version and the input (with the server's clock), then the replay of a stored record (no runner, no pacing, no
-    job), then run_as → a paired, online runner, then pacing, then in ONE transaction the daily write cap, the write
-    record and the job. Never retried, never queued for later: the job runs now or fails."""
+    """A write on a person's local runner (P5.5). Checked in this order before anything is queued: the body, then
+    the replay of a stored record (no runner, no pacing, no job; its key from the input checked for shape, not
+    against the scheduler window's clock), then the version and the input with the server's clock, then run_as → a
+    paired, online runner, then pacing (an interval refusal caused by a same-key call answers that call's record),
+    then in ONE transaction the daily write cap, the write record and the job. Never retried, never queued for
+    later: the job runs now or fails."""
     from scraper0.services import pacing, runners
     inp, timeout, run_as = _local_call_body(body, MAX_WRITE_TIMEOUT_S, DEFAULT_WRITE_TIMEOUT_S)
     force = body.get("force", False)
@@ -884,14 +913,18 @@ def _write_local(tenant_id: str, site_id: str, name: str, body: dict, idem_key: 
         version = v.version
         plan = (v.implementation_snapshot or {}).get("plan")
         base_url = sites_svc.get_site(s, site_id).base_url
-    data, local = _write_plan(site_id, base_url, name, version, plan, inp)
-    key = idem_key or default_key(tenant_id, site_id, name, data)
 
-    # 3. replay first: a stored outcome answers with no runner, no pacing and no job
-    if not force:
-        replay = _stored_record(tenant_id, site_id, name, key)
+    # 3. replay first: a stored outcome answers with no runner, no pacing and no job. The key comes from the
+    # canonical input checked for shape only (no scheduler window): a replay of a write scheduled near the floor
+    # still answers its stored outcome; the window (step 2) applies before a NEW job is queued.
+    # A version that cannot run locally or a malformed input skips this and gets step 2's 422.
+    canon = _replay_input(plan, inp) if not force else None
+    if canon is not None:
+        replay = _stored_record(tenant_id, site_id, name, idem_key or default_key(tenant_id, site_id, name, canon))
         if replay is not None:
             return _local_write_answer(replay, replayed=True)
+    data, local = _write_plan(site_id, base_url, name, version, plan, inp)
+    key = idem_key or default_key(tenant_id, site_id, name, data)
 
     # 4. run_as → a paired, online runner (404 runner_not_found | 503 runner_offline)
     account = runners.resolve_account(tenant_id, _run_as_email(run_as, caller_email))
@@ -899,7 +932,17 @@ def _write_local(tenant_id: str, site_id: str, name: str, body: dict, idem_key: 
     with session_scope() as s:
         limits = pacing.effective(sites_svc.get_site(s, site_id))
     n = local.pop("page_loads", 1)
-    budget = pacing.reserve(account["user_id"], site_id, limits, page_loads=n)
+    try:
+        budget = pacing.reserve(account["user_id"], site_id, limits, page_loads=n)
+    except SiteError as e:
+        # a concurrent call with the same key (P5.5 step 6) that reserved first makes this one's interval refusal:
+        # this call answers the other's record (replayed) like the loser on the unique constraint
+        if force or e.status != 429 or e.extra.get("limit") != "interval":
+            raise
+        replay = _concurrent_record(tenant_id, site_id, name, key)
+        if replay is None:
+            raise
+        return _local_write_answer(replay, replayed=True)
     local["budget"] = budget
     local["write"] = {"dry_run": False}
 
@@ -953,6 +996,20 @@ def _write_local(tenant_id: str, site_id: str, name: str, body: dict, idem_key: 
         _reconcile(s, rec)
         snap = _snap(rec)
     return _local_write_answer(snap, replayed=False)
+
+
+CONCURRENT_WAIT_S = 0.5      # how long an interval-refused write looks for a same-key call's record
+
+
+def _concurrent_record(tenant_id: str, site_id: str, name: str, key: str) -> dict | None:
+    """The record of a same-key call that is queuing its job right now (it reserved pacing first and inserts the
+    record in its step-6 transaction), polled for up to CONCURRENT_WAIT_S → its reconciled snapshot, or None."""
+    deadline = time.monotonic() + CONCURRENT_WAIT_S
+    while True:
+        rec = _stored_record(tenant_id, site_id, name, key)
+        if rec is not None or time.monotonic() >= deadline:
+            return rec
+        time.sleep(0.05)
 
 
 def _stored_record(tenant_id: str, site_id: str, name: str, key: str) -> dict | None:

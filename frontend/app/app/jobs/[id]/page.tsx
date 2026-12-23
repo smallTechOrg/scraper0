@@ -159,7 +159,7 @@ function isDryRun(job: Job, capture: Capture | null): boolean {
   return data?.dry_run === true || capture?.code === "dry_run";
 }
 
-function bytes(n: number | undefined): string | null {
+function bytes(n: number | null | undefined): string | null {
   if (typeof n !== "number" || !Number.isFinite(n)) return null;
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
@@ -280,12 +280,13 @@ function EvidenceCard({ jobId, capture, dryRun }: { jobId: string; capture: Capt
               <img
                 src={api.jobEvidenceScreenshotUrl(jobId, e.screenshot.url)}
                 alt={`Screenshot of the runner's tab at step ${e.step ?? "?"}`}
-                width={e.screenshot.width}
-                height={e.screenshot.height}
+                width={e.screenshot.width ?? undefined}
+                height={e.screenshot.height ?? undefined}
                 className="h-auto w-full rounded-md border border-border"
               />
               <figcaption className="mt-1 text-xs text-subtle">
-                The visible part of the window, {e.screenshot.width}×{e.screenshot.height}
+                The visible part of the window
+                {e.screenshot.width && e.screenshot.height ? `, ${e.screenshot.width}×${e.screenshot.height}` : ""}
                 {bytes(e.screenshot.bytes) ? `, ${bytes(e.screenshot.bytes)}` : ""}.
               </figcaption>
             </figure>

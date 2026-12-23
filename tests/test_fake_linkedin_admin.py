@@ -250,6 +250,76 @@ def test_scheduled_list_layout_b_same_rows_other_anchors(site, client):
     assert re.findall(r"Scheduled for ([^<]+)</p>", main) == re.findall(r"Scheduled for ([^<]+)</p>", main_of(a))
 
 
+def test_rows_carry_the_pages_urn_ahead_of_the_posts(site, client):
+    """Each row's author block holds the page's own URN before the post's (an id read from a row's first URN would
+    be the page's); layout b's menu is LinkedIn's "Open control menu for post by …"."""
+    for layout, attr in (("a", "data-urn"), ("b", "componentkey")):
+        site.admin_layout = layout
+        main = main_of(client.get(SCHEDULED)[2])
+        rows = [r for r in re.findall(r"<li\b[^>]*>(.*?)</li>", main) if "Scheduled for" in r]
+        assert len(rows) == 6
+        for row in rows:
+            urns = re.findall(rf'{attr}="(urn:li:[^"]+)"', row)
+            assert urns[0] == f"urn:li:organization:{ADMIN_ID}" and urns[1].startswith("urn:li:share:"), urns
+        labels = re.findall(r'aria-label="([^"]*)" aria-haspopup="menu"', main)
+        want = "More actions" if layout == "a" else "Open control menu for post by SmallTech Test"
+        assert labels == [want] * 6
+
+
+def rows_of(html_text: str) -> list[tuple[str, str]]:
+    """The scheduled list's rows → [(the li's opening tag, its body)]."""
+    return [(m.group(1), m.group(2)) for m in re.finditer(r"(<li\b[^>]*>)(.*?)</li>", main_of(html_text), re.S)
+            if "Scheduled for" in m.group(2)]
+
+
+@pytest.mark.parametrize("layout, attr", [("a", "data-urn"), ("b", "componentkey")])
+def test_row_key_shows_a_layout_key_in_place_of_the_post_urn(site, client, layout, attr):
+    """`row_key` (every row) and a post's own `row_key` (one row): the holder shows the layout key, no post URN; the
+    page's author block keeps its URN; the state (`scheduled_posts`) keeps the real ids."""
+    site.admin_layout = layout
+    ids = [p["post_id"] for p in site.scheduled_posts(ADMIN_ID)]
+    site.scheduled[ADMIN_ID][2]["row_key"] = "auto-component-abc123"
+    rows = rows_of(client.get(SCHEDULED)[2])
+    assert len(rows) == 6
+    for i, (_, body) in enumerate(rows):
+        shown = re.findall(rf'{attr}="([^"]+)"', body)
+        assert shown[0] == f"urn:li:organization:{ADMIN_ID}"
+        assert shown[1] == ("auto-component-abc123" if i == 2 else ids[i]), shown
+    site.row_key = "expandable-text-box"
+    rows = rows_of(client.get(SCHEDULED)[2])
+    assert [re.findall(rf'{attr}="([^"]+)"', body)[1] for _, body in rows] == \
+        [("auto-component-abc123" if i == 2 else "expandable-text-box") for i in range(6)]
+    assert not any(re.search(rf'{attr}="urn:li:share:', tag + body) for tag, body in rows)
+    assert [p["post_id"] for p in site.scheduled_posts(ADMIN_ID)] == ids
+    assert client.write("POST", "/__control/pages", {"row_key": None})[0] == 200 and site.row_key is None
+    assert client.write("POST", "/__control/pages", {"row_key": 5})[0] == 400
+    assert client.write("POST", "/__control/pages", {"row_key": "k"})[0] == 200 and site.row_key == "k"
+    assert json.loads(client.get("/__control/admin")[2])["row_key"] == "k"
+
+
+@pytest.mark.parametrize("layout, attr", [("a", "data-urn"), ("b", "componentkey")])
+def test_urn_on_row_puts_the_post_urn_on_the_li(site, client, layout, attr):
+    """`urn_on_row`: the row's own li carries the post URN and the inner holder none; the menu and Delete still find
+    the post (the row's own URN is its holder); a post linking a LinkedIn post shows that link in its card."""
+    site.admin_layout = layout
+    ids = [p["post_id"] for p in site.scheduled_posts(ADMIN_ID)]
+    foreign = "https://www.linkedin.com/feed/update/urn:li:activity:7777777/"
+    urn = site.add_scheduled(ADMIN_ID, f"Coverage {foreign}", local_slot(12)[2], media="link", link=foreign)
+    default = rows_of(client.get(SCHEDULED)[2])
+    assert all(attr not in tag for tag, _ in default)                    # by default only a nested holder
+    assert client.write("POST", "/__control/pages", {"urn_on_row": True})[0] == 200 and site.urn_on_row is True
+    assert client.write("POST", "/__control/pages", {"urn_on_row": "yes"})[0] == 400
+    rows = rows_of(client.get(SCHEDULED)[2])
+    assert sorted(re.search(rf'{attr}="([^"]+)"', tag).group(1) for tag, _ in rows) == sorted(ids + [urn])
+    for _, body in rows:
+        assert re.findall(rf'{attr}="([^"]+)"', body) == [f"urn:li:organization:{ADMIN_ID}"]   # the holder: none
+    [card] = [body for tag, body in rows if urn in tag]
+    assert f'href="{foreign}"' in card
+    assert json.loads(client.get("/__control/admin")[2])["urn_on_row"] is True
+    site.reset()
+    assert site.urn_on_row is False and site.row_key is None
+
+
 def test_scheduled_list_empty_marker(site, client):
     site.scheduled[ADMIN_ID] = []
     _, _, body = client.get(SCHEDULED)

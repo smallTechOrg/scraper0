@@ -356,10 +356,29 @@ def action_public(a: SiteAction) -> dict:
             "last_failure_at": _iso(a.last_failure_at), "consecutive_failures": a.consecutive_failures or 0}
 
 
-def version_public(v: ActionVersion) -> dict:
+def preview_for(preview, tenant_id: str | None):
+    """A version's preview as one tenant sees it (P5.7). Versions are a shared catalogue but a local write's dry
+    runs are a tenant's own (who ran it, the post text, what the page showed, the evidence): they are stored per
+    tenant under `dry_run_by_tenant` and the caller sees only its own entry, as `dry_run`. Another tenant's entry
+    is never shown, nor an old-format shared `dry_run` (its tenant is unknown). A preview left with nothing is None,
+    as before any dry run."""
+    if not isinstance(preview, dict):
+        return preview
+    out = {k: v for k, v in preview.items() if k not in ("dry_run", "dry_run_by_tenant")}
+    by = preview.get("dry_run_by_tenant")
+    mine = by.get(tenant_id) if isinstance(by, dict) and isinstance(tenant_id, str) else None
+    if isinstance(mine, dict):
+        out["dry_run"] = mine
+    if not out and ("dry_run" in preview or "dry_run_by_tenant" in preview):
+        return None
+    return out
+
+
+def version_public(v: ActionVersion, tenant_id: str | None = None) -> dict:
+    """A version for the API. `tenant_id` is the caller's: only that tenant's dry run is in the preview."""
     d = {"version": v.version, "status": v.status, "created_at": _iso(v.created_at), "locked_at": _iso(v.locked_at),
-         "locked_by": v.locked_by, "preview": v.preview, "implementation_snapshot": v.implementation_snapshot or {},
-         "job_id": v.job_id}
+         "locked_by": v.locked_by, "preview": preview_for(v.preview, tenant_id),
+         "implementation_snapshot": v.implementation_snapshot or {}, "job_id": v.job_id}
     plan = (v.implementation_snapshot or {}).get("plan")
     if isinstance(plan, dict) and plan.get("mode") == "write":      # what the lock dialog shows (P5.13)
         from scraper0.core import action_plans
@@ -697,12 +716,13 @@ def start_learn(site_id: str, name: str, tenant_id: str) -> dict:
     return {"job_id": job_id, "version": version}
 
 
-def list_versions(site_id: str, name: str) -> list[dict]:
+def list_versions(site_id: str, name: str, tenant_id: str | None = None) -> list[dict]:
+    """Every version, newest first, as the caller's tenant sees it (its own dry runs only, P5.7)."""
     with session_scope() as s:
         a = get_action(s, site_id, name)
         rows = s.scalars(select(ActionVersion).where(ActionVersion.action_id == a.id)
                          .order_by(ActionVersion.version.desc()))
-        return [version_public(v) for v in rows]
+        return [version_public(v, tenant_id) for v in rows]
 
 
 def lock_version(site_id: str, name: str, version: int, locked_by: str) -> None:

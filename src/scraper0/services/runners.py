@@ -22,7 +22,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 import structlog
-from sqlalchemy import exists, select, update
+from sqlalchemy import exists, false, func, select, update
 from sqlalchemy.orm import aliased
 
 from scraper0.config import get_settings
@@ -641,8 +641,10 @@ def _finalize_write(s, j: Job, status: str, error_code: str | None, error: str |
         inp = j.input or {}
         a = s.scalar(select(SiteAction).where(SiteAction.site_id == inp.get("site_id"),
                                               SiteAction.name == inp.get("action")))
+        # the row is locked (after the job's, the order every path takes) so two tenants' dry runs ending at once
+        # never lose one another's entry
         v = s.scalar(select(ActionVersion).where(ActionVersion.action_id == a.id,
-                                                 ActionVersion.version == inp.get("version"))) \
+                                                 ActionVersion.version == inp.get("version")).with_for_update()) \
             if a is not None and isinstance(inp.get("version"), int) else None
         if v is None:
             return
@@ -657,7 +659,13 @@ def _finalize_write(s, j: Job, status: str, error_code: str | None, error: str |
                    "code": (err or {}).get("code") or error_code, "message": (err or {}).get("message") or error,
                    "step": (err or {}).get("step")},
                "capture": result.get("capture")}
-        v.preview = {**(v.preview if isinstance(v.preview, dict) else {}), "dry_run": dry}
+        # per tenant (the version is shared; the dry run is the tenant's own): sites.preview_for shows a caller only
+        # its tenant's entry as `dry_run`. An old-format shared `dry_run` (tenant unknown) is dropped here.
+        prev = {k: val for k, val in (v.preview if isinstance(v.preview, dict) else {}).items() if k != "dry_run"}
+        by = dict(prev["dry_run_by_tenant"]) if isinstance(prev.get("dry_run_by_tenant"), dict) else {}
+        by[j.tenant_id] = dry
+        prev["dry_run_by_tenant"] = by
+        v.preview = prev
         return
     rec = _write_record(s, j)
     if rec is None:
@@ -888,12 +896,8 @@ def report_progress(runner_id: str, job_id: str, message: str | None, data: dict
         j = _own_running(s, runner_id, job_id)
         commit: bool | None = False if asked else None
         rec = _write_record(s, j) if wants_commit else None
-        if rec is not None:
-            if j.cancel_requested:                 # cancelled before the point of no return: nothing is clicked
-                return True, False
-            commit = bool(s.execute(update(WriteRecord).where(
-                WriteRecord.id == rec.id, WriteRecord.job_id == job_id, WriteRecord.status == "running")
-                .values(submit_started=True, updated_at=now()).execution_options(synchronize_session=False)).rowcount)
+        if rec is not None and j.cancel_requested:  # cancelled before the point of no return: nothing is clicked
+            return True, False
         values: dict = {"heartbeat_at": now()}
         scalars = {k: v for k, v in (data if isinstance(data, dict) else {}).items()
                    if isinstance(k, str) and isinstance(v, (int, float, str, bool))}
@@ -904,10 +908,23 @@ def report_progress(runner_id: str, job_id: str, message: str | None, data: dict
             if message:
                 snap["message"] = message[:300]
             values["progress"] = snap
-        won = s.execute(update(Job).where(Job.id == job_id, Job.runner_id == runner_id, Job.status == "running")
-                        .values(**values).execution_options(synchronize_session=False)).rowcount
+        # the job row first, then the write record: the order _finish / _finalize_write take (no deadlock). A commit
+        # request's UPDATE also requires the cancel flag unset, so a cancel that lands between the read above and
+        # this UPDATE wins and nothing is clicked.
+        where = [Job.id == job_id, Job.runner_id == runner_id, Job.status == "running"]
+        if rec is not None:
+            where.append(func.coalesce(Job.cancel_requested, false()) == false())
+        won = s.execute(update(Job).where(*where).values(**values)
+                        .execution_options(synchronize_session=False)).rowcount
         if not won:
+            st = s.execute(select(Job.status, Job.cancel_requested).where(Job.id == job_id)).first()
+            if rec is not None and st is not None and st[0] == "running" and st[1]:
+                return True, False               # lost to the cancel: the record and the job are unchanged
             raise _ended()
+        if rec is not None:
+            commit = bool(s.execute(update(WriteRecord).where(
+                WriteRecord.id == rec.id, WriteRecord.job_id == job_id, WriteRecord.status == "running")
+                .values(submit_started=True, updated_at=now()).execution_options(synchronize_session=False)).rowcount)
         if "progress" in values:
             s.add(JobEvent(job_id=job_id, type="progress", data=values["progress"]))
         if commit:

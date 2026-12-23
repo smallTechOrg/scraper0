@@ -314,16 +314,45 @@ def test_schedule_post_steps():
     ids = [s["id"] for s in sp["steps"]]
     assert ids[:4] == PAGE_CHECK
     order = ["when", "open_composer", "composer", "identity", "type_text", "type_link", "attach", "open_schedule",
-             "date", "time", "schedule_ok", "next", "ready", "commit", "rest", "verify"]
+             "date", "time", "time_pick", "schedule_ok", "next", "ready", "commit", "rest", "verify"]
     assert [i for i in ids if i in order] == order
-    assert step(sp, "identity")["code"] == "identity_mismatch"
-    assert step(sp, "identity")["text_contains"] == "{vars.page_info.name}"
+    assert "identity_shown" not in ids and "identity_dialog" not in ids
+    # ONE expect polls both cases at once (no instant `when` that a late author line could slip between): the page's
+    # exact name (Playwright's :text-is: trimmed, case-sensitive, the whole text of an element) as the author element
+    # or inside it, or, only when the composer has no author element, an element of the dialog that is neither the
+    # editor (a restored draft that names the page never passes) nor a button / menu / listbox ("Post as …" switcher)
+    ident = step(sp, "identity")
+    assert ident["type"] == "expect" and ident["code"] == "identity_mismatch" and "when" not in ident
+    assert "in" not in ident and set(ident) == {"id", "type", "code", "visible", "timeout_ms", "message", "note"}
+    assert ident["timeout_ms"] >= 15000
+    assert ident["message"] == "the composer does not show the page as the author"
+    dlg = "[role='dialog']:has([contenteditable='true'])"
+    author = ":is([data-testid*='identity'], [data-testid*='author'], [aria-label*='posting as' i], " \
+             "[aria-label*='author' i])"
+    safe = ":not([contenteditable]):not([contenteditable] *):not(:has([contenteditable]))"
+    name = ':text-is("{vars.page_info.name}")'
+    sw = "button, [role='button'], [role='menu'], [role='menuitem'], [role='menuitemradio'], [role='listbox'], " \
+         "[role='option'], [role='combobox'], select"
+    assert ident["visible"] == [
+        {"css": f"{dlg} {author}{safe}{name}"},
+        {"css": f"{dlg} {author}{safe} {name}"},
+        {"css": f"{dlg}:not(:has({author})) {name}{safe}:not({sw}):not(:is({sw}) *):not(:has({sw}))"}]
+    assert not any("text" in alt for alt in ident["visible"])        # never a substring match
+    assert step(sp, "identity") is sp["steps"][[s["id"] for s in sp["steps"]].index("composer") + 1]
+    # the scheduler's fields are the dialog's, never a date or time input elsewhere on the admin page
+    for sid in ("date", "time", "time_pick"):
+        assert step(sp, sid)["in"] == [{"css": "[role='dialog']"}], sid
     assert step(sp, "schedule_ok")["message"] == "LinkedIn's scheduler refused that time"
     commit = step(sp, "commit")
     assert {"role": "button", "name": "Schedule", "exact": True} in commit["target"]
     verify = step(sp, "verify")["steps"]
-    assert [s["id"] for s in verify][-1] == "mine"
+    assert [s["id"] for s in verify][-3:] == ["unidentified", "mine_no_id", "mine"]
     mine = verify[-1]
+    # the new post's row showing no post id is verify_failed "the scheduled post shows no id", never an id guessed
+    no_id = verify[-2]
+    assert no_id["from"] == "vars.unidentified" and no_id["absent"] is True
+    assert no_id["where"] == mine["where"] and no_id["match"] == mine["match"]
+    assert no_id["message"] == "the scheduled post shows no id"
     assert mine["match"] == {"text": "prefix", "scheduled_at": "same_minute"} and mine["required"] is True
     assert mine["message"] == "the post was submitted but is not in the scheduled list"
     show = sp["dry_run"]["show"]
@@ -338,24 +367,295 @@ def test_schedule_post_steps():
 def test_delete_scheduled_post_steps():
     dp = load("delete_scheduled_post")
     ids = [s["id"] for s in dp["steps"]]
-    assert ids == PAGE_CHECK + ["open_scheduled", "loaded", "posts", "target", "menu", "delete_item", "confirm",
-                                "commit", "rest", "verify"]
+    assert ids == PAGE_CHECK + ["open_scheduled", "loaded", "posts", "unidentified", "no_id", "target", "one_row",
+                                "menu", "delete_item", "confirm", "commit", "rest", "verify"]
+    # a row that shows no post id might be the one asked for: plan_failed before any click, never already_absent
+    no_id = step(dp, "no_id")
+    assert no_id == {"id": "no_id", "type": "pick", "from": "vars.unidentified", "where": {"no_id": "<"},
+                     "absent": True, "message": "the scheduled post shows no id: nothing was clicked"}
+    assert "when" not in no_id and "code" not in no_id
     target = step(dp, "target")
     assert target["type"] == "pick" and target["where"] == {"post_id": "{input.post_id}"}
     assert target["max_rows"] == 100 and not target.get("required")
+    # two rows with the requested id: refused before any click (plan_failed), never a guess between them
+    one = step(dp, "one_row")
+    assert one["type"] == "expect" and "code" not in one and one["timeout_ms"] <= 1000
+    assert one["hidden"]["css"].endswith(" >> nth=1") and "{input.post_id}" in one["hidden"]["css"]
+    assert "more than one" in one["message"]
     assert step(dp, "posts")["max"] == 100
     for sid in ids[ids.index("menu"):]:
         assert step(dp, sid)["when"] == {"var": "target.row"}, sid
-    gone = step(dp, "verify")["steps"][-1]
+    after = step(dp, "verify")["steps"]
+    assert [x["id"] for x in after][-4:] == ["posts_after", "unidentified_after", "no_id_after", "gone"]
+    assert after[-2]["from"] == "vars.unidentified_after" and after[-2]["absent"] is True
+    gone = after[-1]
     assert gone["absent"] is True and gone["message"] == "the delete was submitted but the post is still listed"
     assert dp["output"]["deleted"]["from"] == "vars.target.found"
     assert dp["output"]["already_absent"]["from"] == "vars.target.absent"
     assert dp["dry_run"]["discard"][0]["target"] == [{"role": "button", "name": "Cancel", "exact": True}]
 
 
+def test_delete_menu_is_the_rows_own():
+    """The menu click is anchored to the list row (a top-level row, never a nested list's) that carries the id the way
+    the id is read: the row's own data-urn / componentkey, else a nested one; never a /feed/update/ link (a link in
+    a scheduled row is always another post's). LinkedIn's "Open control menu for post by …" first, then "More
+    actions"."""
+    menu = step(load("delete_scheduled_post"), "menu")
+    css = [t["css"] for t in menu["target"]]
+    assert [c.endswith("button[aria-label*='control menu' i]") for c in css] == [True, True, False, False]
+    assert all(c.startswith(ROW_IS) and "{input.post_id}" in c for c in css)
+    assert css[0] == ROW_IS + ":is([data-urn='{input.post_id}'], [componentkey='{input.post_id}'])" \
+        " button[aria-label*='control menu' i]"
+    assert css[1] == ROW_IS + ":is([data-urn='{input.post_id}'], [componentkey='{input.post_id}'], " \
+        ":has([data-urn='{input.post_id}'], [componentkey='{input.post_id}'])) button[aria-label*='control menu' i]"
+    assert not any("href" in c for c in css)
+    one = step(load("delete_scheduled_post"), "one_row")["hidden"]["css"]
+    assert one == css[1].removesuffix(" button[aria-label*='control menu' i]") + " >> nth=1"
+
+
+ROWS = ["[aria-label*='Scheduled posts' i] [role='listitem']:not([role='listitem'] [role='listitem'])",
+        "[data-testid*='scheduled'] li:not([data-testid*='scheduled'] li li)"]
+ROW_IS = f":is({ROWS[0]}, {ROWS[1]})"
+
+
+def test_rows_are_the_lists_own_everywhere():
+    """Every read of the scheduled list (extracts, waits) takes its top-level rows only: a list nested in a row
+    (a poll, a carousel) is never a row of its own (a false duplicate, an extra id-less row)."""
+    for name in WITH_PAGE:
+        for s in steps_of(load(name)):
+            if s["type"] == "extract" and "each" in s:
+                assert s["each"] == ROWS, (name, s["id"])
+            if s.get("do") == "wait_for" and isinstance(s.get("target"), list):
+                css = [t.get("css") for t in s["target"]]
+                assert not any(c and "scheduled" in c.lower() and c not in ROWS for c in css), (name, s["id"])
+    import soupsieve as sv
+    from bs4 import BeautifulSoup
+    html = ('<div data-testid="scheduled-posts-list"><ul><li id="a">A<ul><li id="a1">poll 1</li><li>poll 2</li>'
+            '</ul></li><li id="b">B</li></ul></div><section aria-label="Scheduled posts"><ul role="list">'
+            '<li role="listitem" id="c">C<div role="listitem" id="c1">x</div></li></ul></section>')
+    soup = BeautifulSoup(html, "html.parser")
+    assert [e["id"] for e in sv.select(ROWS[1], soup)] == ["a", "b"]
+    assert [e["id"] for e in sv.select(ROWS[0], soup)] == ["c"]
+
+
+POST_ID_SAMPLES = [
+    # (row HTML, the id read): only a post URN (share / ugcPost / activity) in a data-urn / componentkey attribute is
+    # an id. A scheduled post is unpublished, so its row never links to itself: a /feed/update/ link in it (a link
+    # card, a reshare, a link in the text) is always ANOTHER post's and never supplies the id
+    # 1. the row's own opening tag wins over anything inside it
+    ('<li role="listitem" data-urn="urn:li:share:7001"><a href="/feed/update/urn:li:share:9/">x</a></li>',
+     "urn:li:share:7001"),
+    ('<li componentkey="urn:li:share:8"><div data-urn="urn:li:share:1">reshared</div></li>', "urn:li:share:8"),
+    ('<li class="r" data-x="1" data-urn="urn:li:ugcPost:8"><a href="/feed/update/urn:li:share:1/">r</a></li>',
+     "urn:li:ugcPost:8"),
+    ('<li data-urn="urn:li:organization:1" componentkey="urn:li:ugcPost:3"><div data-urn="urn:li:share:2"></div>'
+     '</li>', "urn:li:ugcPost:3"),
+    ('<li aria-label="a &gt; b" data-urn="urn:li:share:11"><article><a href="https://www.linkedin.com/feed/update/'
+     'urn:li:activity:7777777/">card</a></article></li>', "urn:li:share:11"),
+    ('<li data-urn="urn:li:share:14"><ul><li data-urn="urn:li:share:15">a poll</li></ul></li>', "urn:li:share:14"),
+    # 2. no own: a nested one, only when it is the ONE post URN the row shows (the author block's page URN is none)
+    ('<li><div data-urn="urn:li:organization:90001">A</div><div data-urn="urn:li:share:72">x</div></li>',
+     "urn:li:share:72"),
+    ('<li><div componentkey="urn:li:organization:90001">A</div><div componentkey="urn:li:ugcPost:5">x</div></li>',
+     "urn:li:ugcPost:5"),
+    ('<li><div data-urn="urn:li:share:1"></div><a href="/feed/update/urn:li:share:1/">same</a></li>',
+     "urn:li:share:1"),
+    ('<li><div data-urn="urn:li:share:2"></div><a href="https://example.com/a">x</a><p>no other post</p></li>',
+     "urn:li:share:2"),
+    # 2'. ...a second post URN anywhere in the row (a link card, a reshare, a link in the text, an id that only
+    # starts with it): no id, never the link's
+    ('<li><div data-urn="urn:li:share:17"><p>see</p><article><a href="https://www.linkedin.com/feed/update/'
+     'urn:li:activity:7777777/">card</a></article></div></li>', None),
+    ('<li><div componentkey="urn:li:ugcPost:4"><div class="reshare"><div data-urn="urn:li:activity:888"></div>'
+     '<a href="/feed/update/urn:li:activity:888/">orig</a></div></div></li>', None),
+    ('<li><div data-urn="urn:li:share:3"><a href="/feed/update/urn:li:share:1/">r</a>'
+     '<a href="/feed/update/urn:li:share:4?t=1">o</a></div></li>', None),
+    ('<li><p>see /feed/update/urn:li:share:5/</p><div componentkey="urn:li:share:6"></div></li>', None),
+    ('<li><div data-urn="urn:li:share:1"></div><div data-urn="urn:li:share:12"></div></li>', None),
+    ('<li><div data-urn="urn:li:share:12"></div><a href="/feed/update/urn:li:share:1/">x</a></li>', None),
+    ('<li><div data-urn="urn:li:share:2"></div><a href="/feed/update/urn%3Ali%3Aactivity%3A9/">x</a></li>', None),
+    ('<li><div data-urn="urn:li:share:2"></div><div componentkey="urn:li:share:' + "1" * 41 + '"></div></li>', None),
+    # 3. a link alone never supplies the id
+    ('<li><a href="/feed/update/urn:li:share:9?x=1">x</a></li>', None),
+    ('<li><a href="https://www.linkedin.com/feed/update/urn:li:share:9#c">x</a></li>', None),
+    ('<li><a href="/feed/update/urn:li:share:9">x</a></li>', None),
+    ('<li><div data-urn="urn:li:member:4">A</div><a href="/feed/update/urn:li:activity:6/">x</a></li>', None),
+    ('<li><a href="/feed/update/urn:li:share:1/">reshared</a><p>t</p><a href="/feed/update/urn:li:share:2/">b</a>'
+     '</li>', None),
+    # an attribute named only in text or inside another attribute's value is no attribute
+    ('<li><p> data-urn="urn:li:share:1"</p></li>', None),
+    ('<li><div title=\'x data-urn="urn:li:share:5"\'>t</div></li>', None),
+    # no post URN: no id (a layout key such as SDUI's is the same in every row, or changes every load)
+    ('<div componentkey="abc-123"><p>x</p></div>', None),
+    ('<li><div data-urn="urn:li:fsd_company:1"></div><div componentkey="zz-1">x</div></li>', None),
+    ('<li><div componentkey="com.linkedin.sdui.Card"><a href="/feed/update/k_9/">x</a></div></li>', None),
+    ('<li><div componentkey="expandable-text-box">x</div><div componentkey="auto-component-abc123"></div></li>', None),
+    ('<li><div data-urn="urn:li:organization:90001">A</div><p>no post id</p></li>', None),
+    ('<li><div data-urn="urn:li:fs_miniProfile:AbC">A</div></li>', None),
+    ('<li><a href="/feed/update/urn%3Ali%3Ashare%3A1/">x</a></li>', None),
+    ('<li><div componentkey="urn:li:share:12x"></div><a href="/feed/update/urn:li:share:1&x">x</a></li>', None),
+    ('<li><div componentkey="urn:li:share:' + "1" * 41 + '"></div></li>', None),
+    ('<li><div data-urn="urn:li:sharex:1"></div></li>', None),
+    ('<li><div data-urn="urn:li:comment:(urn:li:activity:6,7)"></div></li>', None),
+]
+
+
+def post_id_rx(name="list_scheduled_posts", sid="posts"):
+    return step(load(name), sid)["fields"]["post_id"]["regex"]
+
+
+def no_id_rx(name="list_scheduled_posts", sid="unidentified"):
+    return step(load(name), sid)["fields"]["no_id"]["regex"]
+
+
+@pytest.mark.parametrize("html, want", POST_ID_SAMPLES)
+def test_post_id_reads_the_posts_own_id(html, want):
+    m = re.search(post_id_rx(), html)
+    assert (m.group(1) if m else None) == want
+    # the id-less check is the exact complement: a row is either read with an id or seen as showing none
+    n = re.search(no_id_rx(), html)
+    assert (n is not None) == (want is None)
+    if n:
+        assert n.group(1) == "<"
+
+
+def test_every_listed_id_is_one_delete_accepts():
+    """A92: list ids are post URNs, strings delete_scheduled_post's `post_id` accepts; random row HTML never yields
+    anything else, and the id-less check sees exactly the rows that yield nothing."""
+    import random
+    rx, no_rx = post_id_rx(), no_id_rx()
+    accept = re.compile(load("delete_scheduled_post")["inputs"]["post_id"]["pattern"])
+    urn = re.compile(r"urn:li:(share|ugcPost|activity):[0-9]{1,40}")
+    ids = [w for _, w in POST_ID_SAMPLES if w]
+    rnd = random.Random(5)
+    alphabet = 'ab:_-.%+=&?#/" <>' + "urn:li:share:1" + "0123456789" * 3 + '""/?#'
+    kinds = ["share", "ugcPost", "activity", "organization", "sharex", "comment"]
+
+    def junk(n=12):
+        return "".join(rnd.choice(alphabet) for _ in range(rnd.randint(0, n)))
+
+    def rand_urn():
+        return rnd.choice([f"urn:li:{rnd.choice(kinds)}:{rnd.choice(['1', '12', '7', '1' * 41])}", junk()])
+
+    def piece():
+        return rnd.choice([f'<div data-urn="{rand_urn()}">{junk()}</div>', f'<div componentkey="{rand_urn()}"></div>',
+                           f'<a href="/feed/update/{rand_urn()}/">{junk()}</a>', f"<p>{junk()}</p>", junk(30)])
+    hits = 0
+    for _ in range(3000):
+        own = rnd.choice(["", f' data-urn="{rand_urn()}"', f' componentkey="{rand_urn()}"', f" class=x{junk()}"])
+        row = f"<li{own}>" + "".join(piece() for _ in range(rnd.randint(0, 4))) + "</li>"
+        m = re.search(rx, row)
+        assert (m is None) == (re.search(no_rx, row) is not None), row
+        if m:
+            hits += 1
+            ids.append(m.group(1))
+            # the id is the own tag's, else the one post URN the row shows
+            if not re.match(r'<li[^>]*\s(?:data-urn|componentkey)="' + re.escape(m.group(1)) + '"', row):
+                shown = set(re.findall(r'(?:data-urn="|componentkey="|/feed/update/)(urn:li:(?:share|ugcPost|activity)'
+                                       r':[0-9]+)', row))
+                assert shown == {m.group(1)}, row
+    assert hits > 300
+    for got in ids:
+        assert accept.fullmatch(got) and urn.fullmatch(got), got
+
+
+def test_rows_without_a_post_urn_never_share_an_id():
+    """B1: two different single-row pages whose rows show no post URN (only layout keys) give no id at all, never the
+    same one, so a delete can never pick the other page's (or another load's) row."""
+    a = '<li class="y6ob2"><div componentkey="expandable-text-box"><p>Post A</p></div></li>'
+    b = '<li class="y6ob2"><div componentkey="expandable-text-box"><p>Post B</p></div>' \
+        '<div data-urn="auto-component-abc123"></div></li>'
+    rx, no_rx = post_id_rx(), no_id_rx()
+    assert re.search(rx, a) is None and re.search(rx, b) is None
+    assert re.search(no_rx, a) and re.search(no_rx, b)
+
+
+def test_every_read_of_the_list_checks_for_id_less_rows():
+    """Each read of the scheduled list is followed by the same id-less check: its own `unidentified` extract (the
+    same rows, the complement of the id regex, the text and time to tell the new post) and an `absent` pick."""
+    ls, sp, dp = load("list_scheduled_posts"), load("schedule_post"), load("delete_scheduled_post")
+    want_posts = step(ls, "posts")
+    sp_v, dp_v = step(sp, "verify")["steps"], step(dp, "verify")["steps"]
+    pairs = [(want_posts, step(ls, "unidentified"), step(ls, "no_id")),
+             (next(x for x in sp_v if x["id"] == "posts"), next(x for x in sp_v if x["id"] == "unidentified"),
+              next(x for x in sp_v if x["id"] == "mine_no_id")),
+             (step(dp, "posts"), step(dp, "unidentified"), step(dp, "no_id")),
+             (next(x for x in dp_v if x["id"] == "posts_after"),
+              next(x for x in dp_v if x["id"] == "unidentified_after"),
+              next(x for x in dp_v if x["id"] == "no_id_after"))]
+    for posts, unid, check in pairs:
+        assert unid["each"] == posts["each"] and unid["max"] == posts["max"]
+        assert unid["fields"]["no_id"] == {"regex": no_id_rx(), "from": "html", "required": True}
+        assert unid["fields"]["text"] == posts["fields"]["text"]
+        assert unid["fields"]["scheduled_at"] == posts["fields"]["scheduled_at"]
+        assert check["type"] == "pick" and check["from"] == f"vars.{unid['id']}" and check["absent"] is True
+        assert check["message"].startswith("the scheduled post shows no id")
+    assert step(ls, "no_id")["where"] == {"no_id": "<"} and ls["steps"][-1]["id"] == "no_id"
+    # the new post's own row by text and time: another id-less row does not fail a schedule that committed
+    assert set(pairs[1][2]["where"]) == {"text", "scheduled_at"}
+
+
+def test_the_row_selectors_find_the_row_the_id_was_read_from():
+    """S4: the delete's row selector (one_row, menu) finds each sample's row by the id read from it; a longer id that
+    starts with it never matches; a row that links to the id is never a match (the link is another post's); a row
+    that shows the id in a nested attribute is a second match (one_row stops the delete), never the only one."""
+    import soupsieve as sv
+    from bs4 import BeautifulSoup
+    one = step(load("delete_scheduled_post"), "one_row")["hidden"]["css"].removesuffix(" >> nth=1")
+    rx = post_id_rx()
+    for html, want in POST_ID_SAMPLES:
+        if not want or not html.startswith("<li"):
+            continue
+        soup = BeautifulSoup(f'<div data-testid="scheduled-posts-list"><ul>{html}</ul></div>', "html.parser")
+        got = sv.select(one.replace("{input.post_id}", want), soup)
+        assert got == soup.select("div > ul > li"), html
+        assert sv.select(one.replace("{input.post_id}", want + "1"), soup) == [], html
+        assert re.search(rx, str(got[0])).group(1) == want
+    rows = ('<li data-urn="urn:li:share:2"><p>own</p></li>'
+            '<li data-urn="urn:li:share:3"><a href="/feed/update/urn:li:share:2/">link card</a></li>'
+            '<li data-urn="urn:li:share:4"><div data-urn="urn:li:share:2">embedded</div></li>')
+    soup = BeautifulSoup(f'<section aria-label="Scheduled posts"><ul>{rows.replace("<li", "<li role=listitem")}'
+                         '</ul></section>', "html.parser")
+    assert [e["data-urn"] for e in sv.select(one.replace("{input.post_id}", "urn:li:share:2"), soup)] == \
+        ["urn:li:share:2", "urn:li:share:4"]
+    assert len(sv.select(one.replace("{input.post_id}", "urn:li:share:3"), soup)) == 1
+
+
+def test_post_id_after_the_html_round_trip_and_on_a_large_row():
+    """The id is read from the row's outerHTML after bs4's round trip (attributes re-quoted, < and > escaped in
+    values and text): the same answers there, and a 1 MB row (many tags, attributes, links) is read in well under a
+    second by both the id regex and its complement (no catastrophic backtracking)."""
+    import time
+    from bs4 import BeautifulSoup
+    rx, no_rx = post_id_rx(), no_id_rx()
+    for html, want in POST_ID_SAMPLES:
+        row = BeautifulSoup(html, "html.parser").find()
+        m = re.search(rx, str(row))
+        assert (m.group(1) if m else None) == want, html
+        assert (re.search(no_rx, str(row)) is None) == (want is not None), html
+    big = {
+        "no id": '<li class="y6ob2">' + '<div class="a b" data-urn="urn:li:organization:1"> href= data-urn= '
+                 '/feed/update/ x</div>' * 9000 + "</li>",
+        "own id, many links": '<li data-urn="urn:li:share:9">' + '<a href="/feed/update/urn:li:share:1/">x</a>' * 22000
+                              + "</li>",
+        "nested id at the end": "<li>" + '<i a b c d e f g h="1" j=\'2\'>t</i>' * 22000 + '<div data-urn="urn:li:share:7">'
+                                "</div></li>",
+        "one huge tag": "<li " + " ".join(f'a{i}="v v"' for i in range(80000)) + "><p>t</p></li>",
+    }
+    want = {"no id": None, "own id, many links": "urn:li:share:9", "nested id at the end": "urn:li:share:7",
+            "one huge tag": None}
+    for what, row in big.items():
+        assert len(row) > 600_000, what
+        t = time.perf_counter()
+        m, n = re.search(rx, row), re.search(no_rx, row)
+        assert time.perf_counter() - t < 1.5, what
+        assert (m.group(1) if m else None) == want[what] and (n is None) == (want[what] is not None), what
+
+
 def test_list_steps_and_post_fields():
     ls = load("list_scheduled_posts")
-    assert [s["id"] for s in ls["steps"]][4:] == ["zone", "open_scheduled", "loaded", "scroll", "expand", "posts"]
+    assert [s["id"] for s in ls["steps"]][4:] == ["zone", "open_scheduled", "loaded", "scroll", "expand", "posts",
+                                                  "unidentified", "no_id"]
     assert step(ls, "zone")["type"] == "datetime" and ls["output"]["runner_utc_offset"] == {"from": "vars.zone.offset"}
     assert step(ls, "open_scheduled")["url"] == \
         "{site.base_url}/company/{vars.page_info.page_id}/admin/page-posts/scheduled/"
@@ -365,11 +665,8 @@ def test_list_steps_and_post_fields():
     f = posts["fields"]
     assert list(f) == ["post_id", "text", "scheduled_text", "scheduled_at", "author", "media", "edit_url"]
     assert f["post_id"]["required"]
-    row = ('<li role="listitem" data-urn="urn:li:share:7001"><a href="/feed/update/urn:li:share:9/">x</a></li>')
-    assert re.search(f["post_id"]["regex"], row).group(1) == "urn:li:share:7001"
-    assert re.search(f["post_id"]["regex"], '<li><a href="/feed/update/urn:li:share:9?x=1">x</a></li>').group(1) \
-        == "urn:li:share:9"
-    assert re.search(f["post_id"]["regex"], '<div componentkey="abc-123"><p>x</p></div>').group(1) == "abc-123"
+    assert f["post_id"]["from"] == "html"                    # the regex cases: test_post_id_reads_the_posts_own_id
+    assert "(urn:li:(?:share|ugcPost|activity):[0-9]{1,40})" in f["post_id"]["regex"]
     text = "Hello\nScheduled for Mon, Dec 28, 2026 at 10:00 AM\nCreated by Asha Rao\n"
     assert re.search(f["scheduled_text"]["regex"], text).group(1) == "Scheduled for Mon, Dec 28, 2026 at 10:00 AM"
     assert re.search(f["scheduled_at"]["regex"], text).group(1) == "Mon, Dec 28, 2026 at 10:00 AM"
@@ -377,6 +674,21 @@ def test_list_steps_and_post_fields():
     assert re.sub(f["text"]["drop_re"], "", "Long text …see more") == "Long text "
     assert [k["kind"] for k in f["media"]["kinds"]] == ["image", "video", "document", "link", "other"]
     assert f["media"]["default"] == "none"
+    # the edit link keeps its query (`?postUrn=…`): `url: true` would drop it and make every row's edit_url the same
+    assert f["edit_url"] == {"css": "a[href*='edit']", "attr": "href"}
+
+
+def test_every_post_list_reads_the_same_fields():
+    """The scheduled list is read the same way wherever it is read: the lookup, schedule_post's verify and both of
+    delete_scheduled_post's reads; no copy drops the edit link's query."""
+    want = step(load("list_scheduled_posts"), "posts")["fields"]
+    sp_verify = step(load("schedule_post"), "verify")["steps"]
+    dp = load("delete_scheduled_post")
+    copies = [next(s for s in sp_verify if s["id"] == "posts"), step(dp, "posts"),
+              next(s for s in step(dp, "verify")["steps"] if s["id"] == "posts_after")]
+    for c in copies:
+        assert c["fields"] == want, c["id"]
+        assert c["max"] == 100
 
 
 def test_list_admin_pages_steps():
@@ -385,12 +697,19 @@ def test_list_admin_pages_steps():
     alts = step(la, "find")["alternatives"]
     assert [[s["id"] for s in alt] for alt in alts] == [["rail", "rail_pages"], ["me", "menu", "menu_pages"],
                                                         ["none"]]
-    rail = alts[0][1]["fields"]
-    a = '<a class="x9" href="/company/90001/admin/dashboard/?trk=r"><span>SmallTech Test</span></a>'
-    assert re.search(rail["page_id"]["regex"], a).group(1) == "90001"
-    assert re.search(rail["admin_url"]["regex"], a).group(1) == "/company/90001/admin/dashboard/?trk=r"
-    assert re.search(rail["slug"]["regex"], a) is None                           # numeric admin links: no slug
-    assert re.search(rail["slug"]["regex"], '<a href="/company/smalltech/admin/">').group(1) == "smalltech"
+    rail, menu = alts[0][1], alts[1][2]
+    assert rail["each"] == ["aside a[href*='/company/'][href*='/admin']"] and rail["max"] == 50
+    assert menu["each"] == ["[role='menu'] a[href*='/company/'][href*='/admin']"] and menu["max"] == 50
+    assert rail["fields"] == menu["fields"]
+    f = rail["fields"]
+    # every field but name reads the row's own href (P5.11: admin_url `url: true`, page_id and slug by regex)
+    for k in ("admin_url", "page_id", "slug"):
+        assert f[k]["attr"] == "href", k
+    assert f["admin_url"]["url"] is True and f["page_id"]["required"] and f["name"]["required"]
+    href = "/company/90001/admin/dashboard/?trk=r&x=1"
+    assert re.search(f["page_id"]["regex"], href).group(1) == "90001"
+    assert re.search(f["slug"]["regex"], href) is None                           # numeric admin links: no slug
+    assert re.search(f["slug"]["regex"], "/company/smalltech/admin/").group(1) == "smalltech"
     assert la["output"]["pages"]["first_of"] == ["vars.rail_pages", "vars.menu_pages"]
     assert la["output"]["pages"]["default"] == [] and la["output"]["count"]["type"] == "count"
 

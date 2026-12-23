@@ -91,6 +91,32 @@ def test_the_cancel_flag_refuses_the_handshake(wworld):  # noqa: F811
     assert r.status_code == 202 and r.json()["data"]["replayed"] is False         # nothing was done: runs again
 
 
+def test_a_cancel_landing_during_the_handshake_wins_and_nothing_is_committed(wworld, monkeypatch):  # noqa: F811
+    """The cancel flag is set after the handshake read the job and before its UPDATE: the conditional UPDATE loses,
+    the answer is commit false, and neither the record nor the job's progress changed."""
+    from scraper0.services import runners
+    key, runner = wworld["acme_key"], wworld["runner"]
+    job_id = write_call(key, site=EX, key="k-race", input=post_input(), run_as=runner.email,
+                        timeout_s=0).json()["data"]["job_id"]
+    job = runner.claim()
+    real = runners._write_record
+
+    def cancel_in_between(s, j):
+        rec = real(s, j)
+        s.execute(update(Job).where(Job.id == j.id).values(cancel_requested=True)
+                  .execution_options(synchronize_session=False))      # j still says False: the race
+        return rec
+
+    monkeypatch.setattr(runners, "_write_record", cancel_in_between)
+    assert runner.commit(job["id"]) == {"cancel": True, "commit": False}
+    monkeypatch.setattr(runners, "_write_record", real)
+    assert record("k-race").submit_started is False
+    assert job_of(job_id).cancel_requested is True and job_of(job_id).status == "running"
+    assert (job_of(job_id).progress or {}).get("message") != "submitting"
+    r = runner.failed(job["id"], "cancelled", "cancelled", committed=False)
+    assert r.json()["data"]["status"] == "cancelled" and record("k-race").status == "failed"
+
+
 def test_no_commit_true_after_the_tries_is_commit_unconfirmed_and_failed(wworld):  # noqa: F811
     def run(rn, job):
         rn.failed(job["id"], "commit_unconfirmed", "the server did not confirm the commit step; nothing was clicked",

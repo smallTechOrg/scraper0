@@ -172,8 +172,9 @@ def refresh(site_id: str, name: str, request: Request, response: Response):
 
 @router.get("/sites/{site_id}/actions/{name}/versions")
 def versions(site_id: str, name: str, request: Request):
-    _viewer(request)
-    return {"data": _call(sites_svc.list_versions, site_id, name)}
+    p = _viewer(request)
+    tenant_id = p.tenant.id if p.tenant is not None else None     # its own dry runs only (P5.7)
+    return {"data": _call(sites_svc.list_versions, site_id, name, tenant_id)}
 
 
 @router.post("/sites/{site_id}/actions/{name}/versions", status_code=201)

@@ -2,16 +2,20 @@
 version, no write record and the cap untouched, the version's `preview.dry_run` after a success and after a
 failure, and `invalid_result` for a dry run whose output lacks `dry_run: true`. The runner is played over HTTP from a
 thread. Offline."""
+import json
+
 from sqlalchemy import select
 from test_local_calls import err, job_count
-from test_local_writes import (EX, LI, add_write_action, dry_call, fast, job_of, post_input, records,  # noqa: F401
+from test_local_writes import (EX, LI, WriteRunner, add_write_action, dry_call, fast, job_of,  # noqa: F401
+                               post_input, records,  # noqa: F401
                                shipped, unpace, wworld)  # noqa: F401
 from test_runners import member
 from test_v2 import H, app, settings, tenants  # noqa: F401 - fixtures
 
-from scraper0.db.models import ActionVersion, SiteAction
+from scraper0.db.models import ActionVersion, SiteAction, Tenant
 from scraper0.db.session import session_scope
 from scraper0.services import pacing
+from scraper0.services import sites as sites_svc
 
 DRY = {"dry_run": True, "stopped_at": "commit", "would_commit": "click role button \"Schedule\"",
        "shown": {"identity": "SmallTech Test", "text": "scraper0 test post, please ignore",
@@ -24,11 +28,21 @@ CAPTURE = {"step": "commit", "code": "dry_run", "message": "dry run: stopped bef
            "screenshot": {"mime": "image/jpeg", "data_b64": JPEG, "width": 1280, "height": 800}}
 
 
-def preview(site=EX, name="schedule_post", version=1):
+def raw_preview(site=EX, name="schedule_post", version=1):
     with session_scope() as s:
         a = s.scalar(select(SiteAction).where(SiteAction.site_id == site, SiteAction.name == name))
         return s.scalar(select(ActionVersion).where(ActionVersion.action_id == a.id,
                                                     ActionVersion.version == version)).preview
+
+
+def tenant_id(slug="acme") -> str:
+    with session_scope() as s:
+        return s.scalar(select(Tenant.id).where(Tenant.slug == slug))
+
+
+def preview(site=EX, name="schedule_post", version=1, slug="acme"):
+    """The version's preview as one tenant sees it (its own dry run as `dry_run`)."""
+    return sites_svc.preview_for(raw_preview(site, name, version), tenant_id(slug))
 
 
 def finish_ok(rn, job, output=DRY, capture=CAPTURE):
@@ -165,3 +179,75 @@ def test_dry_runs_count_like_reads_in_pacing(wworld):  # noqa: F811
     with session_scope() as s:
         uid = job_of(runner.claim()["id"]).runner_user_id
         assert pacing.writes_today(s, uid, LI) == 0
+
+
+# ------------------------------------------------------------------ dry-run previews are a tenant's own (P5.7)
+
+def _versions(c, site=EX):
+    r = c.get(f"/v2/sites/{site}/actions/schedule_post/versions")
+    assert r.status_code == 200, r.text
+    return r.json()["data"]
+
+
+def test_a_dry_run_preview_is_seen_only_by_its_tenant(wworld):  # noqa: F811
+    acme, zed, zed_key, runner = wworld["acme"], wworld["zed"], wworld["zed_key"], wworld["runner"]
+    runner.serve(lambda rn, job: finish_ok(rn, job))
+    r = dry_call(acme, site=EX, input={**post_input(), "text": "SECRET-DRAFT-TEXT for acme"})
+    runner.join()
+    assert r.status_code == 200, r.text
+    mine = _versions(wworld["acme_key"])[0]["preview"]["dry_run"]
+    assert mine["by"] == "a@acme.org" and mine["input"]["text"] == "SECRET-DRAFT-TEXT for acme"
+    for other in (zed_key, zed):                       # zed's API key and zed's admin in the dashboard
+        [v] = _versions(other)
+        raw = json.dumps({k: val for k, val in v.items() if k != "locked_by"})   # who locked the shared version
+        assert v["preview"] is None, raw                # nothing of acme's: no by, input, shown, capture
+        for leak in ("SECRET-DRAFT-TEXT", "a@acme.org", DRY["shown"]["identity"], "dry_run_by_tenant",
+                     "event_id", "has_screenshot"):
+            assert str(leak) not in raw
+
+    # zed dry-runs the same shared version: each tenant keeps and sees its own, neither overwrites the other
+    zrunner = WriteRunner(wworld["app"], zed).online()
+    zrunner.serve(lambda rn, job: finish_ok(rn, job, capture=None))
+    r = dry_call(zed, site=EX, input={**post_input(), "text": "zed's own draft"})
+    zrunner.join()
+    assert r.status_code == 200, r.text
+    z = _versions(zed_key)[0]["preview"]["dry_run"]
+    assert z["by"] == "a@zed.org" and z["input"]["text"] == "zed's own draft" and z["capture"] is None
+    assert "SECRET-DRAFT-TEXT" not in json.dumps(_versions(zed_key))
+    a = _versions(wworld["acme_key"])[0]["preview"]["dry_run"]
+    assert a == mine                                    # zed's dry run did not replace acme's
+    runner.serve(lambda rn, job: finish_ok(rn, job))
+    assert dry_call(acme, site=EX, input={**post_input(), "text": "acme again"}).status_code == 200
+    runner.join()
+    assert _versions(zed_key)[0]["preview"]["dry_run"] == z                     # acme's did not replace zed's
+    assert _versions(wworld["acme_key"])[0]["preview"]["dry_run"]["input"]["text"] == "acme again"
+    stored = raw_preview()
+    assert set(stored) == {"dry_run_by_tenant"} and set(stored["dry_run_by_tenant"]) == {tenant_id(), tenant_id("zed")}
+
+
+def test_an_old_shared_dry_run_preview_is_shown_to_no_tenant_and_dropped(wworld):  # noqa: F811
+    """A preview written before dry runs were kept per tenant (`preview.dry_run`, tenant unknown) is hidden from
+    every caller, and the next dry run drops it."""
+    acme, runner = wworld["acme"], wworld["runner"]
+    with session_scope() as s:
+        a = s.scalar(select(SiteAction).where(SiteAction.site_id == EX, SiteAction.name == "schedule_post"))
+        v = s.scalar(select(ActionVersion).where(ActionVersion.action_id == a.id, ActionVersion.version == 1))
+        v.preview = {"dry_run": {"ok": True, "by": "old@acme.org", "input": {"text": "OLD-SHARED-TEXT"}}}
+    for c in (wworld["acme_key"], wworld["zed_key"], wworld["admin"]):
+        [v] = _versions(c)
+        assert v["preview"] is None and "OLD-SHARED-TEXT" not in json.dumps(v)
+    runner.serve(lambda rn, job: finish_ok(rn, job))
+    assert dry_call(acme, site=EX, input=post_input()).status_code == 200
+    runner.join()
+    assert "dry_run" not in raw_preview() and "OLD-SHARED-TEXT" not in json.dumps(raw_preview())
+    assert _versions(wworld["acme_key"])[0]["preview"]["dry_run"]["by"] == "a@acme.org"
+    assert _versions(wworld["zed_key"])[0]["preview"] is None
+
+
+def test_preview_for_keeps_a_read_preview_and_hides_other_tenants():
+    items = {"items": [{"a": 1}], "count": 1, "checked_at": None}
+    assert sites_svc.preview_for(items, "t1") == items and sites_svc.preview_for(None, "t1") is None
+    p = {"dry_run_by_tenant": {"t1": {"ok": True}, "t2": {"ok": False}}}
+    assert sites_svc.preview_for(p, "t1") == {"dry_run": {"ok": True}}
+    assert sites_svc.preview_for(p, "t3") is None and sites_svc.preview_for(p, None) is None
+    assert sites_svc.preview_for({"dry_run": {"ok": True}}, "t1") is None

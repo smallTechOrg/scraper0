@@ -285,6 +285,54 @@ A93); slices W, F, A, S, L, U, E and the gate: `spec/roadmap.md` "Phase 5".
 - **Blocked live:** the account is not yet an admin of smallTech's page; every selector is fixture-proven only
   (riskiest: the admin redirect, the scheduled-posts view and its row ids, the scheduler fields).
 
+## Local runner: Phase 5 spec reconciled with the build's reviewed decisions (2026-12-23, SMA-187)
+
+Spec only; no code touched. `spec/local-runner.md` P5.1–P5.7, P5.11–P5.14, P5.16, A80, A82, A83, A88, A92 and new A94 to
+A96; `spec/roadmap.md` "Phase 5" test lists.
+- **Plans (slice L):** `edit_url` reads the href without `url: true` (it dropped the query, so every row's link was
+  the same; a relative href now stays relative, A94). `post_id` is one `from: "html"` regex over the row (one
+  field has one `attr`). `runner_utc_offset` comes from a `zone` datetime step on `{today}`. Each write's verify
+  first waits (required, 15 s) for its dialog to close, so `server_500` / `hang` end `verify_failed`;
+  `schedule_post`'s verify has no `expand` (no `click` `all` inside verify; `prefix` covers truncation). A delete's
+  dry-run `shown` is the confirm dialog's words. Files may add alternatives beyond the spec (a superset).
+  Second fix pass (P5.11, P5.14, A92): `post_id` takes the post URN (`share`/`ugcPost`/`activity`) wherever it is
+  in the row, else a delete-valid id that is not an organization/member URN or `com.linkedin.*` key (the fixture's
+  rows now open with the page's organization URN); `schedule_post` checks identity in the author element
+  (`identity_shown`, `identity`, then `identity_dialog` only when none shows) and scopes date/time to the dialog;
+  `delete_scheduled_post` refuses two rows with the id (`one_row`) before any click and ties every menu alternative
+  to that row; fixture knob `restored_draft`.
+  Third fix pass (P5.1, P5.11, P5.14, A92; replaces the second pass's id fallback and three identity steps):
+  `post_id` is ONLY a post URN, no fallback (its id order, its identity `in` scope and delete's link forms are
+  superseded by the fourth pass below). Row selectors take top-level rows only (`each` and the loaded/reloaded waits). Every
+  list read adds `unidentified` + an `absent` pick: an id-less row fails the list ("the scheduled post shows no
+  id"), stops a delete before any click (never `already_absent`; `no_id` has no `when`; also `no_id_after` before
+  `gone`), and makes `schedule_post`'s verify `verify_failed` when the new post's own row has no id (`mine_no_id`).
+  `schedule_post` identity is ONE expect (`identity_mismatch`, 15 s, no `when`), never in, inside or around the
+  editor. `delete_scheduled_post`: `one_row` refuses a second row carrying the id before any click; `menu` has four
+  alternatives (own-attribute row / `one_row` row, each control-menu then 'more'). Fixture knob `row_key`.
+  Fourth fix pass (P5.1, P5.11, P5.14, P5.16, A92; supersedes the third pass's id order, identity scope and link
+  forms): a scheduled post is unpublished, so a `/feed/update/` link in its row is always another post's and never
+  an id. `post_id` = the row's own-tag `data-urn`/`componentkey` post URN, else the first nested one only if the
+  row shows no other post URN (after `data-urn="`, `componentkey="` or `/feed/update/`, URL-encoded included, a
+  longer id starting with it counted as different), else none; attributes read token by token, so text or another
+  attribute's value is never taken; `no_id` is the exact complement `^(?=(<))(?!…)`. Identity: no `in`; three
+  `visible` CSS alternatives with exact, case-sensitive `:text-is("{name}")`: the author element itself, inside it,
+  or (only with no author element) any dialog element but editor parts and controls (button, menu, menuitem(radio),
+  listbox, option, combobox, select; being, inside or holding one); a name with `"` fails safe. `one_row`/`menu`:
+  no href forms; a row only linking to the id never matches. Fixture knob `urn_on_row` (li carries the URN); a
+  post linking a LinkedIn post shows it in its link card. Live gate adds: how rows carry their URN, which identity
+  alternative matches, and whether the list lazy-loads (delete does not scroll). Decision kept: delete's input pattern stays `^[A-Za-z0-9:_\-.]{1,200}$` (contract unchanged); a
+  non-URN id never matches a row and the id checks stop the delete before any click.
+- **Engine (slice W):** `commit_words` is the lock dialog's commit line and `would_commit`. A typed datetime var
+  needs a step reading exactly one `{input.x}`; every literal of a typed format counts toward the 20-character
+  cap. `regex` applies to what `css`/`page`/`json` read at level 3 only; below it the old meaning holds. A plan stop
+  code inside verify is `verify_failed`; a skipped commit skips verify. The image cap is enforced while downloading.
+- **Server (slice S):** dry-run previews are per tenant (`preview.dry_run_by_tenant`, A95). A write's replay is
+  answered before the scheduler window check (A96). A cancel landing during the handshake wins; handshake and
+  finalize lock job then record.
+- **Exception:** one stale assertion in `tests/test_action_plans_local.py` (Phase 3's site-id-with-port hint) was
+  updated during Phase 5.
+
 ## 2026-12-23 — Phase 3 live gate (root session)
 - `search_posts` ("looking for AI trainer", past-month, max_posts 5, 2 permalinks), `recent_activity` (a profile and a company) and `company_page_text` (microsoft) all worked first time on a real signed-in account: real posts with author, headline, time and text; 1 page load per call; no `li_at`/`JSESSIONID`/`ajax:`/csrf/`bcookie` in any stored job. The sales0-ported collector (structure anchors, not classes) held up where Phase 2's from-knowledge selectors had not.
 - Every "Copy link to post" capture was an `lnkd.in/p/…` short link. Resolving it adds `rcm=<sharer member id>` in the query: sales0 must keep the path only.

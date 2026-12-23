@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useConfirm } from "@/components/confirm";
 import { Modal } from "@/components/modal";
 import { ItemsTable, StoredItemsTable } from "@/components/items-table";
@@ -60,7 +60,7 @@ import {
   type RunOn,
   type Site,
   type WriteSummary,
-  type WriteSummaryPart,
+  writeSummaryText,
 } from "@/lib/api";
 import { formatDate, jobErrorText, timeAgo } from "@/lib/format";
 import { useAsync, type AsyncState } from "@/lib/hooks";
@@ -371,71 +371,106 @@ function isLocalWrite(action: Action): boolean {
   return action.kind === "write" && action.run_on === "local";
 }
 
-/** One part of `write_summary` in words: the server's describe() text, else its step, target and input. */
-function partText(p: WriteSummaryPart | null | undefined): string | null {
-  if (p === null || p === undefined) return null;
-  if (typeof p === "string") return p || null;
-  if (typeof p.describe === "string" && p.describe) return p.describe;
-  const bits: string[] = [];
-  if (typeof p.target === "string" && p.target) bits.push(p.target);
-  if (typeof p.input === "string" && p.input) bits.push(`from input.${p.input.replace(/^input\./, "")}`);
-  if (typeof p.kind === "string" && p.kind) bits.push(`(${p.kind})`);
-  if (bits.length === 0 && typeof p.step === "string" && p.step) bits.push(`step ${p.step}`);
-  return bits.length > 0 ? bits.join(" ") : JSON.stringify(p);
+/** A list of short lines, or "nothing". */
+function SummaryItems({ items }: { items: string[] }) {
+  if (items.length === 0) return <span className="text-subtle">nothing</span>;
+  if (items.length === 1) return <span className="break-words">{items[0]}</span>;
+  return (
+    <ul className="list-disc space-y-0.5 pl-4">
+      {items.map((t, i) => (
+        <li key={i} className="break-words">
+          {t}
+        </li>
+      ))}
+    </ul>
+  );
 }
 
-function partList(v: WriteSummaryPart | WriteSummaryPart[] | null | undefined): string[] {
-  const list = Array.isArray(v) ? v : v === null || v === undefined ? [] : [v];
-  return list.map(partText).filter((x): x is string => !!x);
-}
-
-/** What a write version commits, types, attaches and verifies (P5.13). */
-function WriteSummaryView({ summary }: { summary: WriteSummary | null | undefined }) {
+/** What a write version commits, types, attaches and verifies, and what a dry run of it does (P5.13). */
+function WriteSummaryView({ summary, plan }: { summary: WriteSummary | null | undefined; plan?: unknown }) {
   if (!summary) {
     return <p className="text-xs text-subtle">This server did not send a summary of the version&apos;s steps.</p>;
   }
-  const commit = partText(summary.commit);
-  const rows: { label: string; items: string[] }[] = [
-    { label: "Commits", items: commit ? [commit] : [] },
-    { label: "Types", items: partList(summary.types) },
-    { label: "Attaches", items: partList(summary.attach) },
-    { label: "Verifies", items: partList(summary.verify) },
-    { label: "A dry run", items: partList(summary.dry_run) },
+  const t = writeSummaryText(summary, plan);
+  const rows: { label: string; body: ReactNode }[] = [
+    { label: "Commits", body: <SummaryItems items={t.commit ? [t.commit] : []} /> },
+    { label: "Types", body: <SummaryItems items={t.types} /> },
+    { label: "Attaches", body: <SummaryItems items={t.attach} /> },
+    {
+      label: "Verifies",
+      body: t.verify ? (
+        <>
+          <span className="break-words">{t.verify.text}</span>
+          {t.verify.steps.length > 0 && (
+            <details className="mt-0.5">
+              <summary className="cursor-pointer text-xs text-subtle">
+                {t.verify.steps.length} step{t.verify.steps.length === 1 ? "" : "s"} after the click
+              </summary>
+              <ol className="mt-1 list-decimal space-y-0.5 pl-5 text-xs text-muted">
+                {t.verify.steps.map((x, i) => (
+                  <li key={i} className="break-words">
+                    {x}
+                  </li>
+                ))}
+              </ol>
+            </details>
+          )}
+        </>
+      ) : (
+        <span className="text-subtle">does not re-read the page after the click</span>
+      ),
+    },
+    {
+      label: "A dry run",
+      body: t.dryRun ? (
+        <ul className="list-disc space-y-0.5 pl-4">
+          <li className="break-words">
+            shows: {t.dryRun.show.length > 0 ? t.dryRun.show.join(", ") : <span className="text-subtle">nothing</span>}
+          </li>
+          <li className="break-words">
+            then discards:{" "}
+            {t.dryRun.discard.length === 0 ? (
+              <span className="text-subtle">nothing (leaves the page as it is)</span>
+            ) : t.dryRun.discard.length === 1 ? (
+              t.dryRun.discard[0]
+            ) : (
+              <ol className="mt-0.5 list-decimal space-y-0.5 pl-5 text-xs text-muted">
+                {t.dryRun.discard.map((x, i) => (
+                  <li key={i}>{x}</li>
+                ))}
+              </ol>
+            )}
+          </li>
+        </ul>
+      ) : (
+        <span className="text-subtle">this plan has no dry-run block</span>
+      ),
+    },
   ];
   return (
     <dl className="space-y-1.5 text-sm">
       {rows.map((r) => (
         <div key={r.label} className="grid gap-x-3 sm:grid-cols-[6rem_1fr]">
           <dt className="text-xs font-medium text-subtle sm:pt-0.5">{r.label}</dt>
-          <dd className="min-w-0 text-fg">
-            {r.items.length === 0 ? (
-              <span className="text-subtle">nothing</span>
-            ) : r.items.length === 1 ? (
-              <span className="break-words">{r.items[0]}</span>
-            ) : (
-              <ul className="list-disc space-y-0.5 pl-4">
-                {r.items.map((t, i) => (
-                  <li key={i} className="break-words">
-                    {t}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </dd>
+          <dd className="min-w-0 text-fg">{r.body}</dd>
         </div>
       ))}
     </dl>
   );
 }
 
-function shownText(v: unknown): string {
+/** A value `dry_run.show` read, as plain text: strings as-is, lists joined, objects as "key: value" pairs. */
+function shownText(v: unknown, depth = 0): string {
   if (v === null || v === undefined || v === "") return "—";
   if (typeof v === "string") return v;
-  try {
-    return JSON.stringify(v);
-  } catch {
-    return String(v);
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  if (depth > 2) return "…";
+  if (Array.isArray(v)) return v.length === 0 ? "—" : v.map((x) => shownText(x, depth + 1)).join(", ");
+  if (typeof v === "object") {
+    const entries = Object.entries(v as Record<string, unknown>);
+    return entries.length === 0 ? "—" : entries.map(([k, x]) => `${k}: ${shownText(x, depth + 1)}`).join("; ");
   }
+  return String(v);
 }
 
 /** The values `dry_run.show` read at the commit step: identity, text, scheduled line… */
@@ -616,8 +651,8 @@ function DryRunEvidence({ jobId }: { jobId: string }) {
         <img
           src={api.jobEvidenceScreenshotUrl(jobId, e.screenshot.url)}
           alt={`Screenshot of the runner's tab at step ${e.step ?? "?"}`}
-          width={e.screenshot.width}
-          height={e.screenshot.height}
+          width={e.screenshot.width ?? undefined}
+          height={e.screenshot.height ?? undefined}
           className="h-auto max-h-96 w-full rounded-md border border-border object-contain object-top"
         />
       )}
@@ -1005,7 +1040,7 @@ function VersionsCard({
                           <div className="grid gap-4 px-4 py-3 sm:px-5 lg:grid-cols-2">
                             <div>
                               <p className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-subtle">What it does</p>
-                              <WriteSummaryView summary={v.write_summary} />
+                              <WriteSummaryView summary={v.write_summary} plan={v.implementation_snapshot} />
                             </div>
                             <div>
                               <p className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-subtle">Last dry run</p>
@@ -1512,7 +1547,7 @@ export function ActionPanel({
           )}
           {localWrite && (
             <div className="mt-2 rounded-md border border-border bg-surface-2 px-3 py-2">
-              <WriteSummaryView summary={ver?.write_summary} />
+              <WriteSummaryView summary={ver?.write_summary} plan={ver?.implementation_snapshot} />
             </div>
           )}
           {localWrite && (

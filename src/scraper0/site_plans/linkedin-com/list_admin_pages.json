@@ -169,13 +169,14 @@
             "max": 50,
             "fields": {
               "admin_url": {
-                "regex": "^<a\\b[^>]*?\\shref=\"([^\"]+)\"",
-                "from": "html",
+                "css": "a[href]",
+                "attr": "href",
                 "url": true
               },
               "page_id": {
-                "regex": "^<a\\b[^>]*?\\shref=\"[^\"]*?/company/(\\d+)/admin",
-                "from": "html",
+                "css": "a[href]",
+                "attr": "href",
+                "regex": "/company/(\\d+)/admin",
                 "required": true
               },
               "name": {
@@ -185,8 +186,9 @@
                 "required": true
               },
               "slug": {
-                "regex": "^<a\\b[^>]*?\\shref=\"[^\"]*?/company/([^/\\d\"][^/?#\"]*)/",
-                "from": "html"
+                "css": "a[href]",
+                "attr": "href",
+                "regex": "/company/([^/\\d][^/?#]*)/"
               }
             }
           }
@@ -233,13 +235,14 @@
             "max": 50,
             "fields": {
               "admin_url": {
-                "regex": "^<a\\b[^>]*?\\shref=\"([^\"]+)\"",
-                "from": "html",
+                "css": "a[href]",
+                "attr": "href",
                 "url": true
               },
               "page_id": {
-                "regex": "^<a\\b[^>]*?\\shref=\"[^\"]*?/company/(\\d+)/admin",
-                "from": "html",
+                "css": "a[href]",
+                "attr": "href",
+                "regex": "/company/(\\d+)/admin",
                 "required": true
               },
               "name": {
@@ -249,8 +252,9 @@
                 "required": true
               },
               "slug": {
-                "regex": "^<a\\b[^>]*?\\shref=\"[^\"]*?/company/([^/\\d\"][^/?#\"]*)/",
-                "from": "html"
+                "css": "a[href]",
+                "attr": "href",
+                "regex": "/company/([^/\\d][^/?#]*)/"
               }
             }
           }

@@ -7,7 +7,7 @@ hrefs. Every admin page is a signed-in page of the fixture (the CSRF meta tag, t
 the composer and the delete confirm each carry a hidden `csrfToken` input, so evidence redaction is exercised.
 
 State and knobs (`FakeLinkedIn` attributes; also `POST /__control/pages` with JSON holding any of `pages`,
-`scheduled`, `admin_layout`, `admin_rail`, `tz`, `hang_s`):
+`scheduled`, `admin_layout`, `admin_rail`, `tz`, `hang_s`, `row_key`, `urn_on_row`):
 - `pages`: `{page_id: {"slug", "name", "role": "super_admin" | "content_admin" | "analyst" | None}}`, default
   `DEFAULT_PAGES` (90001 SmallTech Test, content admin; 90002 OtherCorp, no role; 90003 ViewOnly, analyst).
 - `scheduled`: `{page_id: [post, ...]}`; seeded by `reset()` (90001: an image, a video, a link card, a document, a
@@ -16,8 +16,15 @@ State and knobs (`FakeLinkedIn` attributes; also `POST /__control/pages` with JS
 - `admin_layout`: `"a"` (the first alternatives of P5.11) or `"b"` (only later alternatives); the outputs read from
   either are the same. `admin_rail`: True (pages in the feed's aside) or False (only in the Me menu). `tz`: an IANA
   zone name the pages show and read times in (default the machine's). `hang_s` (60): how long `hang` holds a request.
+- `row_key` (None): a layout key (`"expandable-text-box"`) every scheduled row's holder shows in place of its post URN
+  (a post dict's own `row_key` does the same for one row): a row that shows no post id.
+- `urn_on_row` (False): the row's own opening tag (the `li`) carries the post URN (`data-urn`, layout b
+  `componentkey`) and the inner holder carries none; by default only a nested holder does. A row whose post links to
+  a LinkedIn post (`/feed/update/…` in its text) shows that link in its link card: with the URN nested only, the row
+  shows two post URNs (no id); with `urn_on_row`, the row's own wins.
 - `fail(stage, kind)` (also `POST /__control/fail` `{"stage", "kind"}`, `{"off": true}` clears): stage
-  `"before_commit"`: `no_schedule_button`, `time_rejected`, `identity_personal`; stage `"after_commit"`:
+  `"before_commit"`: `no_schedule_button`, `time_rejected`, `identity_personal`, `restored_draft` (the editor opens
+  holding a restored draft that names the page); stage `"after_commit"`:
   `server_500`, `hang`, `hidden`, `rate_limit`. Knobs stay on until `clear_fail()` / `reset()`; before-commit knobs
   apply to pages loaded after they are set. For a delete, `hidden` answers 200 and removes the post but the list
   keeps showing it, and `hang` removes it while the list keeps it until the request is answered.
@@ -65,7 +72,7 @@ DEFAULT_PAGES = {
 PERSON = "Asha Test"                      # the signed-in member (the fixture's /voyager/api/me)
 MENTION = "Mention Person"                # what the @-typeahead inserts when Enter picks it
 LAYOUTS = ("a", "b")
-FAIL_KINDS = {"before_commit": ("no_schedule_button", "time_rejected", "identity_personal"),
+FAIL_KINDS = {"before_commit": ("no_schedule_button", "time_rejected", "identity_personal", "restored_draft"),
               "after_commit": ("server_500", "hang", "hidden", "rate_limit")}
 MIN_AHEAD_S = 3600                        # LinkedIn's scheduler: at least 1 hour ...
 MAX_AHEAD_S = 90 * 86400                  # ... and up to 3 months ahead
@@ -221,6 +228,8 @@ class AdminState:
         self.pages: dict[str, dict] = copy.deepcopy(DEFAULT_PAGES)
         self.admin_layout = "a"
         self.admin_rail = True
+        self.row_key: str | None = None   # set: every row's holder shows this layout key instead of its post URN
+        self.urn_on_row = False           # set: the row's own li carries the post URN, the inner holder none
         self.tz = machine_zone_name()
         self.hang_s = HANG_S
         self._fail: set[str] = set()
@@ -347,19 +356,26 @@ class AdminState:
         with self._lock:
             pages = copy.deepcopy(self.pages)
             knobs = {"admin_layout": self.admin_layout, "admin_rail": self.admin_rail, "tz": self.tz,
-                     "hang_s": self.hang_s, "fail": sorted(self._fail)}
+                     "hang_s": self.hang_s, "row_key": self.row_key, "urn_on_row": self.urn_on_row,
+                     "fail": sorted(self._fail)}
         return {"pages": pages, **knobs, "commits": self.commits(), "discards": self.discards(),
                 "drafts": self.drafts(), "published": self.published(),
                 "scheduled": {pid: self.scheduled_posts(pid) for pid in list(self.scheduled)}}
 
     def configure(self, spec: dict) -> None:
-        """`POST /__control/pages`: set any of `pages`, `scheduled`, `admin_layout`, `admin_rail`, `tz`, `hang_s`."""
+        """`POST /__control/pages`: set any of `pages`, `scheduled`, `admin_layout`, `admin_rail`, `tz`, `hang_s`,
+        `row_key`, `urn_on_row`."""
         if not isinstance(spec, dict):
             raise ValueError("a JSON object")
         if "admin_layout" in spec and spec["admin_layout"] not in LAYOUTS:
             raise ValueError("admin_layout is a or b")
         if "admin_rail" in spec and not isinstance(spec["admin_rail"], bool):
             raise ValueError("admin_rail is true or false")
+        if "urn_on_row" in spec and not isinstance(spec["urn_on_row"], bool):
+            raise ValueError("urn_on_row is true or false")
+        if "row_key" in spec and spec["row_key"] is not None and (
+                not isinstance(spec["row_key"], str) or not spec["row_key"]):
+            raise ValueError("row_key is a non-empty string or null")
         if "tz" in spec:
             try:
                 ZoneInfo(str(spec["tz"]))
@@ -382,7 +398,7 @@ class AdminState:
             if pages is not None:
                 self.pages = {str(k): {"slug": v.get("slug"), "name": v["name"], "role": v.get("role")}
                               for k, v in pages.items()}
-            for key in ("admin_layout", "admin_rail", "tz", "hang_s"):
+            for key in ("admin_layout", "admin_rail", "tz", "hang_s", "row_key", "urn_on_row"):
                 if key in spec:
                     setattr(self, key, spec[key])
         if sched is not None:
@@ -493,11 +509,12 @@ def _composer_template(site, pid: str, page: dict, jsession: str) -> str:
     scheduler as three views of one dialog, and a hidden CSRF input."""
     a = site.admin_layout == "a"
     who = PERSON if site.failing("identity_personal") else page["name"]
+    draft = _e(f"Draft: news from {page['name']}") if site.failing("restored_draft") else ""
     editor = ('<div class="ql-editor _q2ed" contenteditable="true" role="textbox" aria-multiline="true" '
               'aria-label="Text editor for creating content" data-placeholder="What do you want to talk about?">'
-              '</div>' if a else
+              f'{draft}</div>' if a else
               '<div class="_q2ed" contenteditable="true" role="textbox" aria-multiline="true" '
-              'data-placeholder="What do you want to talk about?"></div>')
+              f'data-placeholder="What do you want to talk about?">{draft}</div>')
     clock = ('<button type="button" class="b7lm2 _ck1" aria-label="Schedule post"><svg width="16" height="16" '
              'aria-hidden="true"></svg></button>' if a else
              '<button type="button" class="b7lm2 _ck1"><svg width="16" height="16" aria-hidden="true"></svg>'
@@ -855,7 +872,8 @@ def _lines(text: str) -> str:
 
 
 def _row(site, pid: str, post: dict) -> str:
-    """One scheduled post: the page and a "More actions" menu, the "Scheduled for …" line, the text (a long one
+    """One scheduled post: the page (an author block with the page's URN, ahead of the post's), the post's menu
+    ("More actions"; layout b: "Open control menu for post by …"), the "Scheduled for …" line, the text (a long one
     behind "…see more"), the media, "Created by …", an "Edit" link."""
     a = site.admin_layout == "a"
     base, urn = site.base_url, post["urn"]
@@ -892,12 +910,20 @@ def _row(site, pid: str, post: dict) -> str:
         m = ""
     by = f'<p class="e2mc8">Created by {_e(post["author"])}</p>' if post["author"] else ""
     edit = f"{base}/company/{pid}/admin/page-posts/scheduled/edit/?postUrn={quote(urn, safe='')}"
-    holder = f'data-urn="{_e(urn)}"' if a else f'componentkey="{_e(urn)}"'
-    li = '<li role="listitem" class="y6ob2">' if a else '<li class="y6ob2">'
+    shown = post.get("row_key") or site.row_key or urn    # a row that shows a layout key, not its post URN
+    holder = f'data-urn="{_e(shown)}"' if a else f'componentkey="{_e(shown)}"'
+    own, holder = (f" {holder}", "") if site.urn_on_row else ("", f" {holder}")   # on the li, else the inner holder
+    # the author block carries the page's own URN and comes before the post's: an id read from the first URN in
+    # the row would be the page's, the same for every row
+    org = f"urn:li:organization:{pid}"
+    org_attr = f'data-urn="{_e(org)}"' if a else f'componentkey="{_e(org)}"'
+    name = _e(site.pages.get(pid, {}).get("name", ""))
+    label = "More actions" if a else f"Open control menu for post by {name}"
+    li = f'<li role="listitem" class="y6ob2"{own}>' if a else f'<li class="y6ob2"{own}>'
     return (
-        f'{li}<div class="k3v9q _s7dq" {holder}>'
-        f'<div class="a7ct2"><span class="d9zh3">{_e(site.pages.get(pid, {}).get("name", ""))}</span>'
-        '<button type="button" class="b7lm2 _t2rg" aria-label="More actions" aria-haspopup="menu" '
+        f'{li}<div class="a7ct2 _au5" {org_attr}><span class="d9zh3">{name}</span></div>'
+        f'<div class="k3v9q _s7dq"{holder}>'
+        f'<div class="c4mn8"><button type="button" class="b7lm2 _t2rg" aria-label="{label}" aria-haspopup="menu" '
         'aria-expanded="false">\u2026</button></div>'
         f'<p class="v8sd2 _sc1">Scheduled for {_e(shown_time(post["scheduled_at"], site.zone(), post["style"]))}</p>'
         f'{text_box}{m}{by}<a class="h2kd8 _ed4" href="{_e(edit)}">Edit</a></div></li>')
@@ -911,7 +937,7 @@ LIST_JS = r"""
     return null;
   };
   document.querySelectorAll('[data-fx-more]').forEach(function (b) { b.__fxKind = 'see_more'; b.removeAttribute('data-fx-more'); });
-  document.querySelectorAll('button[aria-label="More actions"]').forEach(function (b) { b.__fxKind = 'row_menu'; });
+  document.querySelectorAll('button[aria-label="More actions"], button[aria-label^="Open control menu"]').forEach(function (b) { b.__fxKind = 'row_menu'; });
   var menu = null, box = null;
   var holder = function (el) { return el.closest('[data-urn], [componentkey]'); };
   var urnOf = function (h) { return h.getAttribute('data-urn') || h.getAttribute('componentkey'); };

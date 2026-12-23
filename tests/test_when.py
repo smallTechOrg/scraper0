@@ -247,3 +247,12 @@ def test_when_is_standard_library_only():
     mods = {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
     mods |= {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     assert mods <= {"__future__", "re", "datetime", "zoneinfo"}
+
+
+def test_literal_chars_counts_bracketed_text_spaces_and_punctuation():
+    assert when.literal_chars("MM/DD/YYYY") == 2
+    assert when.literal_chars("h:mm A") == 2
+    assert when.literal_chars("ddd, MMM D [at] h:mm A") == 9
+    assert when.literal_chars("[" + "x" * 50 + "]YYYY") == 50
+    with pytest.raises(ValueError):
+        when.literal_chars("YYYY [open")

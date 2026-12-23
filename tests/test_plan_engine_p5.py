@@ -303,9 +303,136 @@ def test_malformed_forms_are_a_plan_error(which, mutate, match):
 
 def test_a_type_value_may_use_a_datetime_step_and_20_literal_characters():
     p = schedule_plan()
-    step(p, "date")["value"] = "{vars.when.date} " + "x" * 19
+    step(p, "date")["value"] = "{vars.when.date} " + "x" * 17      # MM/DD/YYYY adds 2 literal characters: 20
     assert ap.validate(p)
     assert ap.local_write_problem(p) is None
+    step(p, "date")["value"] = "{vars.when.date} " + "x" * 18
+    with pytest.raises(PlanError, match="21 characters of literal text"):
+        ap.validate(p)
+
+
+def test_literal_text_of_a_typed_datetime_format_counts_toward_the_cap():
+    p = schedule_plan()
+    step(p, "when")["formats"]["date"] = "MM/DD/YYYY [" + "x" * 60 + "]"
+    with pytest.raises(PlanError, match=r"step date: type value has 63 characters of literal text \(at most 20\)"):
+        ap.validate(p)
+    p = schedule_plan()
+    step(p, "when")["formats"]["long"] = "[" + "y" * 90 + "]"          # not typed: only a typed format counts
+    assert ap.validate(p) and ap.local_write_problem(p) is None
+    p = schedule_plan()
+    step(p, "when")["formats"]["date"] = "[on] MM/DD/YYYY"            # "on", " ", "/", "/": 5
+    step(p, "date")["value"] = "{vars.when.date}" + "z" * 15            # 20 in all
+    assert ap.validate(p)
+    step(p, "date")["value"] = "{vars.when.date}" + "z" * 16
+    assert "21 characters of literal text" in ap.local_write_problem(p)
+    assert ap._when.literal_chars("ddd, MMM D [at] h:mm A") == 9 and ap._when.literal_chars("YYYYMMDD") == 0
+
+
+@pytest.mark.parametrize("src", ["{vars.page_info.name}", "{input.scheduled_at} UTC", "{today}T12:00:00Z",
+                                 "{input.scheduled_at}{input.text}", "{input.nope}"])
+def test_a_typed_datetime_reads_exactly_one_input_placeholder(src):
+    p = schedule_plan()
+    step(p, "when")["from"] = src
+    with pytest.raises(PlanError, match="a typed time comes from exactly one {input.<name>}"):
+        ap.validate(p)
+    assert "exactly one {input.<name>}" in ap.local_write_problem(p)
+
+
+def test_an_untyped_datetime_step_may_read_any_template():
+    p = list_plan()
+    p["steps"].insert(4, {"id": "today", "type": "datetime", "from": "{today}T12:00:00+05:30",
+                          "formats": {"date": "YYYY-MM-DD"}})
+    assert ap.validate(p) and ap.local_problem(p) is None
+
+
+def _after(p, sid, new_step):
+    i = next(k for k, st in enumerate(p["steps"]) if st.get("id") == sid)
+    p["steps"].insert(i + 1, new_step)
+
+
+STEAL = {"type": "extract", "fields": {"date": {"css": "h1"}, "time": {"css": "h2"}}}
+
+
+def _steal_extract_into(p):
+    _after(p, "when", {"id": "steal", "into": "when", **STEAL})
+
+
+def _steal_extract_each_into(p):
+    _after(p, "when", {"id": "steal", "into": "when", "each": "li", **STEAL})
+
+
+def _steal_pick_into(p):
+    _after(p, "page_info", {"id": "rows", "each": "li", **STEAL})
+    _after(p, "when", {"id": "steal", "type": "pick", "into": "when", "from": "vars.rows", "where": {"date": "x"}})
+
+
+def _steal_nested_same_id(p):
+    _after(p, "when", {"id": "maybe", "type": "any_of", "alternatives": [[{"id": "when", **STEAL}],
+                                                                         [{"type": "pace"}]]})
+
+
+def _steal_nested_datetime_same_id(p):
+    _after(p, "when", {"id": "maybe", "type": "any_of", "alternatives": [
+        [{"id": "when", "type": "datetime", "from": "{vars.page_info.name}", "formats": {"date": "MM/DD/YYYY"}}],
+        [{"type": "pace"}]]})
+
+
+def _steal_unnamed_nested(p):
+    # an unnamed nested extract runs as vars["maybe.0.0"]; a dotted datetime id is never typable (vars.<id> is one
+    # name), so this is refused by the type rule itself
+    step(p, "when")["id"] = "maybe.0.0"
+    for sid in ("date", "time"):
+        step(p, sid)["value"] = step(p, sid)["value"].replace("vars.when.", "vars.maybe.0.0.")
+    _after(p, "maybe.0.0", {"id": "maybe", "type": "any_of", "alternatives": [[dict(STEAL)], [{"type": "pace"}]]})
+
+
+def _steal_in_verify(p):
+    step(p, "verify")["steps"].insert(0, {"id": "steal", "into": "when", **STEAL})
+
+
+def _steal_verify_same_id(p):
+    step(p, "verify")["steps"].insert(0, {"id": "when", **STEAL})
+
+
+@pytest.mark.parametrize("mutate", [_steal_extract_into, _steal_extract_each_into, _steal_pick_into,
+                                    _steal_nested_same_id, _steal_nested_datetime_same_id, _steal_unnamed_nested,
+                                    _steal_in_verify, _steal_verify_same_id])
+def test_no_other_step_writes_the_var_of_a_typed_datetime(mutate):
+    """P5.3: `{vars.when.date}` types the input's time only if no other step can write vars.when (A re-audit)."""
+    p = schedule_plan()
+    assert ap.validate(p) and ap.local_write_problem(p) is None
+    mutate(p)
+    with pytest.raises(PlanError, match="never from the page"):
+        ap.validate(p)
+    assert "never from the page" in ap.local_write_problem(p)
+
+
+@pytest.mark.parametrize("mutate", [_steal_extract_into, _steal_pick_into, _steal_nested_same_id, _steal_in_verify])
+def test_the_shipped_schedule_post_refuses_a_step_writing_its_typed_datetime(mutate):
+    p = copy.deepcopy(site_plans.load("linkedin-com", "schedule_post"))
+    assert ap.local_write_problem(p) is None
+    mutate(p)
+    with pytest.raises(PlanError, match="never from the page"):
+        ap.validate(p)
+    assert "never from the page" in ap.local_write_problem(p)
+
+
+def test_a_step_may_write_the_var_of_an_untyped_datetime_or_another_name():
+    p = schedule_plan()
+    _after(p, "when", {"id": "other", "into": "elsewhere", **STEAL})
+    assert ap.validate(p) and ap.local_write_problem(p) is None
+    q = list_plan()
+    q["steps"].insert(4, {"id": "today", "type": "datetime", "from": "{input.max_posts}", "formats": {"d": "YYYY"}})
+    q["steps"].insert(5, {"id": "again", "into": "today", **STEAL})   # nothing types vars.today
+    assert ap.validate(q)
+
+
+@pytest.mark.parametrize("action,write", [("list_admin_pages", False), ("list_scheduled_posts", False),
+                                          ("schedule_post", True), ("delete_scheduled_post", True)])
+def test_the_shipped_page_plans_still_run_locally_at_level_3(action, write):
+    p = site_plans.load("linkedin-com", action)
+    assert ap.validate(copy.deepcopy(p)) and ap.plan_level(p) == 3
+    assert (ap.local_write_problem(p) if write else ap.local_problem(p)) is None
 
 
 # ------------------------------------------------------------------ local_write_problem, row by row (P5.4)
@@ -444,8 +571,6 @@ LEVEL3_LOOKUP = [
     lambda p: step(p, "rows")["fields"].update(d={"datetime": {"formats": ["MMM D"]}}),
     lambda p: step(p, "rows")["fields"].update(k={"kinds": [{"kind": "img", "css": "img"}], "default": "none"}),
     lambda p: step(p, "rows")["fields"]["t"].update(drop_re="x$"),
-    lambda p: step(p, "rows")["fields"].update(h={"css": "a", "attr": "href", "regex": "/c/(\\d+)"}),
-    lambda p: p["steps"].append({"id": "pg", "type": "extract", "fields": {"u": {"page": "url", "regex": "(\\d+)"}}}),
     lambda p: p.update(evidence={"scope": ["main"]}),
     lambda p: p["output"]["rows"].update(default=[]),
     lambda p: p["output"].update(n={"from": "vars.rows", "type": "count"}),
@@ -481,6 +606,16 @@ def test_plan_level_3_for_each_write_addition_alone(add):
     add(p)
     assert ap.validate(p)
     assert ap.plan_level(p) == 3
+
+
+@pytest.mark.parametrize("add", [
+    lambda p: step(p, "rows")["fields"].update(h={"css": "a", "attr": "href", "regex": "/c/(\\d+)"}),
+    lambda p: p["steps"].append({"id": "pg", "type": "extract", "fields": {"u": {"page": "url", "regex": "(\\d+)"}}}),
+])
+def test_regex_beside_css_or_page_does_not_by_itself_make_level_3(add):
+    p = lookup_base()
+    add(p)
+    assert ap.validate(p) and ap.plan_level(p) < 3
 
 
 @pytest.mark.parametrize("action", ["read_profile", "read_company", "search_people", "search_posts",
@@ -613,8 +748,10 @@ def test_write_summary_of_a_small_write_plan():
     s = ap.write_summary(schedule_plan())
     assert set(s) == {"commit", "types", "attach", "verify", "dry_run"}
     assert s["commit"]["step"] == "commit"
-    assert "COMMIT" in s["commit"]["describe"] and 'button "Schedule"' == s["commit"]["target"]
+    assert s["commit"]["describe"] == 'clicks button "Schedule"' and 'button "Schedule"' == s["commit"]["target"]
     assert [t["step"] for t in s["types"]] == ["type_text", "type_link", "date", "time"]
+    assert [t["target"] for t in s["types"]] == ["css [contenteditable='true'][role='textbox']"] * 2 + [
+        'field labelled "Date"', 'field labelled "Time"']
     assert s["types"][0]["inputs"] == ["text"] and s["types"][1]["inputs"] == ["link"]
     assert s["types"][2]["inputs"] == []                    # from the datetime step
     assert s["attach"] == [{"step": "attach", "kind": "image", "inputs": ["image_url"], "max_mb": 5}]
@@ -624,6 +761,48 @@ def test_write_summary_of_a_small_write_plan():
     w = ap.write_summary(write_base())
     assert w["types"] == [] and w["attach"] == [] and w["verify"] is None and w["dry_run"] is None
     assert w["commit"]["target"] == "css #go"
+
+
+def test_target_phrase_prefers_role_then_text_then_label_and_css_last():
+    assert ap.target_phrase([{"css": "button.x"}, {"label": "Go"}, {"text": "Go now"},
+                             {"role": "button", "name": "Schedule"}]) == 'button "Schedule"'
+    assert ap.target_phrase([{"css": "a"}, {"label": "Date"}, {"text": "Pick a date"}]) == 'text "Pick a date"'
+    assert ap.target_phrase([{"css": "input"}, {"label": "Date"}]) == 'field labelled "Date"'
+    assert ap.target_phrase({"css": "#go"}) == "css #go"
+    assert ap.target_phrase({"any": [{"css": "b"}, {"role": "link", "name": "Home"}]}) == 'link "Home"'
+    assert ap.target_phrase(None) == "(no target)"
+
+
+def test_long_names_and_selectors_are_ellipsized_at_a_word_boundary():
+    long_css = "div[data-testid*='schedule'] " * 5
+    got = ap.target_phrase({"css": long_css})
+    assert got.endswith("…") and len(got) <= len("css ") + ap.PHRASE_MAX
+    assert got[:-1].rstrip() + " " in "css " + " ".join(long_css.split()) + " "      # whole tokens only
+    name = "Schedule this post for the company page on the chosen day and time please"
+    got = ap.target_phrase({"role": "button", "name": name})
+    assert got.startswith('button "Schedule this post') and got.endswith('…"') and "  " not in got
+    assert ap._clip("x" * 100).endswith("…") and len(ap._clip("x" * 100)) == ap.PHRASE_MAX     # one long token
+    assert ap._clip("a b c") == "a b c"
+
+
+def test_commit_words_read_like_a_person_and_carry_the_note():
+    st = {"id": "commit", "type": "browser", "do": "click", "commit": True, "note": "Scheduling the post",
+          "target": [{"css": "button[data-testid*='schedule'][data-testid*='submit']"},
+                     {"role": "button", "name": "Schedule", "exact": True}]}
+    assert ap.commit_words(st) == 'clicks button "Schedule" (Scheduling the post)'
+    assert ap.describe_step(st) == 'commit: click button "Schedule" · COMMIT'
+    assert ap.commit_words({"type": "browser", "do": "press", "key": "Enter"}) == "presses"
+
+
+def test_write_summary_lines_of_the_shipped_linkedin_writes():
+    s = ap.write_summary(site_plans.load("linkedin-com", "schedule_post"))
+    assert s["commit"]["describe"].startswith('clicks button "Schedule"')
+    assert "{" not in s["commit"]["describe"] and "css" not in s["commit"]["describe"]
+    assert 'field labelled "Date"' in [t["target"] for t in s["types"]]
+    d = ap.write_summary(site_plans.load("linkedin-com", "delete_scheduled_post"))
+    assert d["commit"]["describe"].startswith('clicks button "Delete"')
+    for line in [s["commit"]["describe"], d["commit"]["describe"]] + [t["target"] for t in s["types"]]:
+        assert len(line) <= 2 * ap.PHRASE_MAX + 20 and '[{"' not in line
 
 
 def test_describe_lines_for_the_new_steps():

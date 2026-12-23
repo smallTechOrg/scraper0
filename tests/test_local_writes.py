@@ -7,6 +7,7 @@ Offline: no network, no browser, no AI."""
 import copy
 import json
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -292,6 +293,79 @@ def test_a_stored_success_replays_with_the_runner_offline(wworld):  # noqa: F811
     again = r.json()["data"]
     assert again["replayed"] is True and again["output"] == d["output"] and again["job_id"] == d["job_id"]
     assert job_count() == before                                             # no runner, no pacing, no job
+
+
+def test_a_replay_near_or_past_the_window_floor_answers_the_stored_outcome(wworld, monkeypatch):  # noqa: F811
+    """P5.5 step 3 before the scheduler window: a caller replaying (same key, or the same input's default key)
+    after the clock moved so the post is 50 minutes ahead, or already past, gets the stored outcome, while a NEW
+    write of that input is refused by the window."""
+    from scraper0.services import site_calls
+    key, runner = wworld["acme_key"], wworld["runner"]
+    inp = post_input(days=0.1)                                     # ~2.4 h ahead, on a quarter hour
+
+    def run(rn, job):
+        assert rn.commit(job["id"])["commit"] is True
+        assert rn.done(job["id"], schedule_output(job["input"])).status_code == 200
+
+    runner.serve(run)
+    r = write_call(key, site=EX, input=inp, run_as=runner.email, timeout_s=20)       # the default key
+    runner.join()
+    assert r.status_code == 200 and r.json()["data"]["replayed"] is False, r.text
+    first = r.json()["data"]
+    at = datetime.fromisoformat(inp["scheduled_at"].replace("Z", "+00:00"))
+    before = job_count()
+    for moved in (at - timedelta(minutes=50), at + timedelta(hours=1)):
+        monkeypatch.setattr(site_calls, "now", lambda m=moved: m)
+        r = write_call(key, site=EX, input=inp, run_as=runner.email, timeout_s=0)
+        assert r.status_code == 200, r.text
+        d = r.json()["data"]
+        assert d["replayed"] is True and d["job_id"] == first["job_id"] and d["output"] == first["output"]
+        assert d["idempotency_key"] == first["idempotency_key"]
+    monkeypatch.setattr(site_calls, "now", lambda: at - timedelta(minutes=50))
+    r = write_call(key, site=EX, key="a-new-key", input=inp, run_as=runner.email, timeout_s=0)
+    assert r.status_code == 422 and "60 minutes" in err(r)["message"]                # a new write: the window
+    r = write_call(key, site=EX, input={**inp, "scheduled_at": inp["scheduled_at"][:-1]}, run_as=runner.email)
+    assert r.status_code == 422 and "offset" in err(r)["message"]                    # still shape-checked
+    assert job_count() == before
+
+
+def test_a_same_key_call_refused_by_the_interval_answers_the_other_record(wworld, monkeypatch):  # noqa: F811
+    """On LinkedIn (20 s interval) the same-key loser of a concurrent pair reaches pacing after the winner reserved:
+    it answers the winner's record (replayed) instead of a 429, and a different input still gets the 429."""
+    from scraper0.services import pacing
+    key, runner = wworld["acme_key"], wworld["runner"]
+    inp = post_input()
+    real = pacing.reserve
+    gate, entered = threading.Event(), threading.Event()
+
+    def slow_reserve(*a, **k):                    # the winner reserves, then the loser passes its replay check
+        out = real(*a, **k)
+        if not entered.is_set():
+            entered.set()
+            assert gate.wait(10)
+        return out
+
+    monkeypatch.setattr(pacing, "reserve", slow_reserve)
+    out: dict = {}
+    t = threading.Thread(target=lambda: out.setdefault("win", write_call(key, key="same", input=inp,
+                                                                       run_as=runner.email, timeout_s=0)))
+    t.start()
+    assert entered.wait(10)
+    loser: dict = {}
+    t2 = threading.Thread(target=lambda: loser.setdefault("r", write_call(key, key="same", input=inp,
+                                                                         run_as=runner.email, timeout_s=0)))
+    t2.start()
+    time.sleep(0.15)                              # the loser is refused by the interval and looks for the record
+    gate.set()
+    t.join(30)
+    t2.join(30)
+    win, lose = out["win"], loser["r"]
+    assert win.status_code == 202 and win.json()["data"]["replayed"] is False, win.text
+    assert lose.status_code == 202, lose.text
+    assert lose.json()["data"]["replayed"] is True and lose.json()["data"]["job_id"] == win.json()["data"]["job_id"]
+    assert job_count() == 1 and len(records()) == 1
+    r = write_call(key, key="other", input=post_input("another post"), run_as=runner.email, timeout_s=0)
+    assert r.status_code == 429 and err(r)["limit"] == "interval"
 
 
 def test_run_as_and_pacing_refusals_queue_nothing(wworld):  # noqa: F811

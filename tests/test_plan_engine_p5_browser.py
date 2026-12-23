@@ -362,6 +362,45 @@ def test_verify_failing_after_the_click_is_verify_failed_with_committed_click(si
     assert site.api("clicked", 2.0) == 1
 
 
+@pytest.mark.parametrize("check", [
+    {"id": "still_admin", "type": "expect", "code": "not_page_admin", "timeout_ms": 300, "visible": {"css": "#nope"},
+     "message": "the scheduled list did not show up"},
+    {"id": "still_admin", "type": "pick", "code": "identity_mismatch", "from": "vars.none", "required": True,
+     "where": {"x": "y"}, "message": "the scheduled list did not show up"}])
+def test_a_plan_stop_code_inside_verify_is_verify_failed(site, context, check):
+    p = write([goto("open", "/commit"), COMMIT,
+               {"id": "verify", "type": "verify", "steps": [
+                   {"id": "none", "type": "extract", "target": {"css": "main"}, "each": "li.none",
+                    "fields": {"x": {"text": True}}}, check]}])
+    r = runner(p, site, on_commit=lambda: None)
+    with pytest.raises(ap.LocalStop) as ei:
+        r.run_in_context(context, only(site))
+    assert ei.value.code == "verify_failed" and ei.value.step == "still_admin"
+    assert "the scheduled list did not show up" in ei.value.message
+    assert r.committed_click is True and site.api("clicked", 2.0) == 1
+    # before the click the same check keeps its own code
+    q = write([goto("open", "/commit"), check, COMMIT])
+    with pytest.raises(ap.LocalStop) as ei:
+        runner(q, site, on_commit=lambda: None).run_in_context(context, only(site))
+    assert ei.value.code == check["code"]
+
+
+def test_verify_is_skipped_when_the_commit_step_was_skipped_by_its_when(site, context):
+    never = {"id": "verify", "type": "verify", "steps": [
+        {"id": "listed", "type": "browser", "do": "wait_for", "target": {"text": "Never there"}, "timeout_ms": 300}]}
+    p = write([goto("open", "/commit"), dict(COMMIT, when={"input": "text"}), {"id": "rest", "type": "pace"}, never],
+              output={"absent": {"value": True, "type": "bool"}})
+    calls = []
+    r = runner(p, site, {}, on_commit=lambda: calls.append(1))
+    assert r.run_in_context(context, only(site)) == {"absent": True}
+    assert r.stats.outcomes["commit"] == "skipped" and r.stats.outcomes["verify"] == "skipped"
+    assert calls == [] and r.committed_click is False and site.api("clicked", 0.3) == 0
+    # with the commit step run, the same verify runs (and fails here)
+    with pytest.raises(ap.LocalStop) as ei:
+        runner(p, site, {"text": "go"}, on_commit=lambda: None).run_in_context(context, only(site))
+    assert ei.value.code == "verify_failed"
+
+
 def test_verify_with_pick_after_the_click(site, context):
     """verify re-reads a list and picks the new row (prefix + same_minute); absent and max_rows refusals."""
     rows = {"id": "posts", "type": "extract", "target": {"css": "main"}, "each": "[role='listitem']", "max": 100,
@@ -418,7 +457,7 @@ def test_a_dry_run_reads_show_runs_discard_and_never_commits(site, context):
     r = runner(p, site, dry_run=True, on_commit=lambda: commits.append(1), on_failure=on_failure)
     out = r.run_in_context(context, only(site))
     assert out["dry_run"] is True and out["stopped_at"] == "commit"
-    assert "COMMIT" in out["would_commit"] and out["would_commit"].startswith("commit: click")
+    assert out["would_commit"] == 'clicks button "Schedule"'
     assert out["shown"] == {"identity": "Posting as SmallTech Test", "text": "Hello there",
                             "scheduled": "Scheduled for Jan 6, 2027 at 10:00 AM", "nothing": None}
     assert out["discarded"] is True
@@ -443,7 +482,7 @@ def test_a_dry_run_whose_commit_step_is_skipped_ends_with_the_plan_output(site, 
               output={"absent": {"value": True, "type": "bool"}}, dry_run=DRY)
     calls = []
     out = runner(p, site, {}, dry_run=True, on_failure=lambda *a: calls.append(a)).run_in_context(context, only(site))
-    assert out == {"dry_run": True, "stopped_at": None, "would_commit": ap.describe_step(p["steps"][1]),
+    assert out == {"dry_run": True, "stopped_at": None, "would_commit": 'clicks button "Schedule"',
                    "shown": {}, "discarded": False, "output_so_far": {"absent": True}}
     assert calls == []
 
@@ -539,14 +578,41 @@ def test_each_with_datetime_kinds_drop_re_and_a_max_input(site, context, tz, fir
     assert out["count"] == 1
 
 
+REGEX_HTML_PAGE = "/a/"        # <main><h1>Hello</h1><p id='ok'>ok</p></main>
+
+
+def test_regex_beside_css_keeps_its_old_meaning_below_level_3(site, context):
+    """Before level 3 a field's regex reads the page text, ahead of css/page (backward compatible)."""
+    fields = {"by_css": {"css": "#ok", "regex": "(Hel+o)"}, "by_page": {"page": "url", "regex": "(Hel+o)"}}
+    p = lookup([goto("open", REGEX_HTML_PAGE), {"id": "x", "type": "extract", "target": {"css": "main"},
+                                                 "fields": fields}],
+               output={"css": {"from": "vars.x.by_css"}, "page": {"from": "vars.x.by_page"}})
+    assert ap.plan_level(p) == 2                                 # pace and a `page` field: a Phase 3 plan
+    assert runner(p, site).run_in_context(context, only(site)) == {"css": "Hello", "page": "Hello"}
+
+
+def test_regex_beside_css_applies_to_what_was_read_at_level_3(site, context):
+    fields = {"by_css": {"css": "#ok", "regex": "(Hel+o)"}, "by_page": {"page": "url", "regex": r"/(a)/$"},
+              "ok": {"css": "#ok", "regex": "(o)k"}}
+    p = lookup([goto("open", REGEX_HTML_PAGE), {"id": "x", "type": "extract", "target": {"css": "main"},
+                                                 "fields": fields}],
+               output={"css": {"from": "vars.x.by_css"}, "page": {"from": "vars.x.by_page"},
+                       "ok": {"from": "vars.x.ok"}, "n": {"from": "vars.x", "type": "count"}})
+    assert ap.plan_level(p) == 3                                 # the output count makes it level 3
+    out = runner(p, site).run_in_context(context, only(site))
+    assert (out["css"], out["page"], out["ok"]) == (None, "a", "o")
+
+
 # ------------------------------------------------------------------ upload of an image (P5.3)
 
 UPLOAD = {"id": "attach", "type": "browser", "do": "upload", "target": {"css": "input[type='file']"},
           "file": {"url": "{input.image_url}", "kind": "image"}}
 
 
-def _hook(tmp_path, body: bytes, ctype: str | None, made: list):
-    def download(url):
+def _hook(tmp_path, body: bytes, ctype: str | None, made: list, caps: list | None = None):
+    def download(url, max_bytes=None):
+        if caps is not None:
+            caps.append(max_bytes)
         path = tmp_path / f"img{len(made)}.png"
         path.write_bytes(body)
         made.append(str(path))
@@ -563,6 +629,18 @@ def test_upload_of_a_png_through_an_injected_download_hook(site, context, tmp_pa
         (h for h in site.hits if h.startswith("/api/file")), None))
     assert hit is not None and f"size={len(PNG)}" in hit
     assert made and not os.path.exists(made[0])                  # the temp file is deleted when the run ends
+
+
+def test_the_download_hook_is_given_the_steps_max_mb_as_max_bytes(site, context, tmp_path):
+    made, caps = [], []
+    p = lookup([goto("open", "/upload"), dict(UPLOAD, file=dict(UPLOAD["file"], max_mb=2))],
+               inputs={"image_url": {"type": "string"}})
+    runner(p, site, {"image_url": "https://img.example/a.png"},
+           download=_hook(tmp_path, PNG, "image/png", made, caps)).run_in_context(context, only(site))
+    q = lookup([goto("open", "/upload"), UPLOAD], inputs={"image_url": {"type": "string"}})
+    runner(q, site, {"image_url": "https://img.example/a.png"},
+           download=_hook(tmp_path, PNG, "image/png", made, caps)).run_in_context(context, only(site))
+    assert caps == [2 * 1024 * 1024, ap.IMAGE_MAX_MB_DEFAULT * 1024 * 1024]
 
 
 @pytest.mark.parametrize("body,ctype,match", [

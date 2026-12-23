@@ -307,24 +307,114 @@ def _validate_input_p5(name: str, spec: dict) -> None:
             raise PlanError(f"input {name}: {e}") from None
 
 
-def _type_value_problem(value, inputs: dict, datetime_ids: set) -> str | None:
-    """P5.3: a `type` value's placeholders may be only input.* and vars.<id>.* of a datetime step, plus at most
-    20 characters of literal text (the text typed comes from the input, never from the page)."""
+_INPUT_ONLY = re.compile(r"\{input\.([\w\-]+)\}")
+
+
+def _type_value_problem(value, inputs: dict, datetime_steps: dict) -> str | None:
+    """P5.3: a `type` value's placeholders may be only input.* and vars.<id>.<format> of a datetime step whose
+    `from` is exactly one {input.<name>}, plus at most 20 characters of literal text, counting the literal text
+    of the datetime formats it types (the text typed comes from the input, never from the page)."""
     if not isinstance(value, str):
         return "type needs a value (a template of the input)"
+    literal_n = 0
     for p in _PLACEHOLDER.findall(value):
         head, _, rest = p.partition(".")
         if head == "input" and rest and "." not in rest:
             if rest not in inputs:
                 return f"type value uses {{{p}}}, which is not an input of the plan"
             continue
-        if head == "vars" and rest.partition(".")[0] in datetime_ids and rest.partition(".")[2]:
+        dt_id, _, fmt = rest.partition(".")
+        if head == "vars" and dt_id in datetime_steps and fmt:
+            dt = datetime_steps[dt_id]
+            src = dt.get("from")
+            m = _INPUT_ONLY.fullmatch(src) if isinstance(src, str) else None
+            if m is None or m.group(1) not in inputs:
+                return (f"type value uses {{{p}}}, but datetime step {dt_id} reads {src!r}: a typed time comes from "
+                        "exactly one {input.<name>} (the text typed comes from the input, never from the page)")
+            pattern = (dt.get("formats") or {}).get(fmt.partition(".")[0]) if isinstance(dt.get("formats"), dict) \
+                else None
+            if isinstance(pattern, str):
+                try:
+                    literal_n += _when.literal_chars(pattern)
+                except ValueError:
+                    pass                                 # validation reports the bad pattern itself
             continue
         return (f"type value uses {{{p}}}: a typed value may use only input.* and vars.<id>.* of a datetime step "
                 "(the text typed comes from the input, never from the page)")
-    literal = _PLACEHOLDER.sub("", value)
-    if len(literal) > TYPE_LITERAL_MAX:
-        return f"type value has {len(literal)} characters of literal text (at most {TYPE_LITERAL_MAX})"
+    literal_n += len(_PLACEHOLDER.sub("", value))
+    if literal_n > TYPE_LITERAL_MAX:
+        return f"type value has {literal_n} characters of literal text (at most {TYPE_LITERAL_MAX})"
+    return None
+
+
+_VAR_INTO_TYPES = ("extract", "collect")                # write vars[into or the step's run-time name]
+_VAR_ID_TYPES = ("datetime", "pick")                     # write vars[id or the step's run-time name]
+
+
+def _var_writers(plan: dict):
+    """(step, vars key) for every step that writes a var when it runs, with the name the runner gives it: its id,
+    else the run-time name of an unnamed step (`<parent>.<i>`, `<any_of>.<k>.<i>`, `<session>.login.<i>`,
+    `<captcha>.submit.<i>`, `dry_run.discard.<k>`), as Runner._steps does."""
+    def walk(steps, prefix):
+        for i, st in enumerate(steps if isinstance(steps, list) else []):
+            if not isinstance(st, dict):
+                continue
+            sid = st.get("id") or f"{prefix}{i}"
+            yield st, sid
+            for key, sub in (("login", "login."), ("submit", "submit.")):
+                if isinstance(st.get(key), list):
+                    yield from walk(st[key], f"{sid}.{sub}")
+            if isinstance(st.get("steps"), list):             # a verify step's steps
+                yield from walk(st["steps"], f"{sid}.")
+            for k, alt in enumerate(st.get("alternatives") or []):
+                yield from walk(alt if isinstance(alt, list) else [alt], f"{sid}.{k}.")
+    named = list(walk(plan.get("steps") or [], ""))
+    disc = (plan.get("dry_run") or {}).get("discard") if isinstance(plan.get("dry_run"), dict) else None
+    for k, st in enumerate(disc if isinstance(disc, list) else []):
+        if isinstance(st, dict):
+            named.append((st, st.get("id") or f"dry_run.discard.{k}"))
+    if isinstance(plan.get("dry_run"), dict) and isinstance(plan["dry_run"].get("show"), dict):
+        named.append(({"type": "extract", **plan["dry_run"]["show"]}, "dry_run.show"))   # read at the commit
+    for st, sid in named:
+        t = st.get("type")
+        if t in _VAR_INTO_TYPES:
+            into = st.get("into")
+            yield st, into if isinstance(into, str) and into else sid
+        elif t in _VAR_ID_TYPES:
+            yield st, sid
+
+
+def _typed_datetime_var_problem(plan: dict, all_steps: list) -> str | None:
+    """P5.3: the datetime step a type step types from is the only step that writes its var — an extract or pick
+    `into` it, a step with its id (nested, in verify, in any_of, in a login), or a second datetime step of that id
+    would put page text where the typed time is read (the text typed comes from the input, never from the page)."""
+    dt_ids = {st.get("id") for st in all_steps if st.get("type") == "datetime"}
+    typed: set = set()
+    for st in all_steps:
+        if st.get("type") == "browser" and st.get("do") == "type" and isinstance(st.get("value"), str):
+            for p in _PLACEHOLDER.findall(st["value"]):
+                head, _, rest = p.partition(".")
+                dt_id = rest.partition(".")[0]
+                if head == "vars" and dt_id in dt_ids:
+                    typed.add(dt_id)
+    if not typed:
+        return None
+    for dt_id in sorted(typed):
+        writers = [st for st, key in _var_writers(plan) if key == dt_id]
+        others = [st for st in writers if st.get("type") != "datetime"]
+        if writers and (others or len(writers) != 1):
+            bad = others[0] if others else writers[-1]
+            return (f"step {bad.get('id') or bad.get('type')} writes vars.{dt_id}, which a type step types from: only "
+                    f"the datetime step {dt_id} may write it (the text typed comes from the input, never from the page)")
+        into = [st for st in all_steps if st.get("into") == dt_id and not any(st is w for w in writers)]
+        if into:
+            return (f"step {into[0].get('id') or into[0].get('type')} has into {dt_id}, the datetime step a type step "
+                    "types from: only that datetime step may write it (the text typed comes from the input, never "
+                    "from the page)")
+        same_id = [st for st in all_steps if st.get("id") == dt_id and not any(st is w for w in writers)]
+        if same_id:
+            return (f"step {dt_id}: another step has the id of the datetime step a type step types from "
+                    "(the text typed comes from the input, never from the page)")
     return None
 
 
@@ -343,10 +433,10 @@ def _verify_inner_ok(st) -> bool:
 def _validate_p5(plan: dict, steps: list, all_steps: list, ids: set) -> None:
     """The rules that need the whole plan: type values, the verify step's place and contents."""
     inputs = plan.get("inputs") or {}
-    dt_ids = {st.get("id") for st in all_steps if st.get("type") == "datetime"}
+    dt_steps = {st.get("id"): st for st in all_steps if st.get("type") == "datetime"}
     for st in all_steps:
         if st.get("type") == "browser" and st.get("do") == "type":
-            problem = _type_value_problem(st.get("value"), inputs, dt_ids)
+            problem = _type_value_problem(st.get("value"), inputs, dt_steps)
             if problem:
                 raise PlanError(f"step {st.get('id') or 'type'}: {problem}")
         if st.get("type") == "extract" and isinstance(st.get("max"), str):
@@ -354,6 +444,9 @@ def _validate_p5(plan: dict, steps: list, all_steps: list, ids: set) -> None:
             spec = inputs.get(name)
             if not isinstance(spec, dict) or spec.get("type") != "integer":
                 raise PlanError(f"step {st.get('id')}: max {st['max']} must name an integer input")
+    problem = _typed_datetime_var_problem(plan, all_steps)
+    if problem:
+        raise PlanError(problem)
     top_verify = [i for i, st in enumerate(steps) if isinstance(st, dict) and st.get("type") == "verify"]
     if sum(1 for st in all_steps if st.get("type") == "verify") != len(top_verify):
         raise PlanError("a verify step is a top-level step")
@@ -959,12 +1052,15 @@ def local_write_problem(plan: dict) -> str | None:
     if uploads and (uploads[0].get("file") or {}).get("kind") != "image":
         return "its upload step must say file.kind \"image\" (downloaded on the runner)"
     inputs = plan.get("inputs") or {}
-    dt_ids = {st.get("id") for st in every if st.get("type") == "datetime"}
+    dt_steps = {st.get("id"): st for st in every if st.get("type") == "datetime"}
     for st in every:
         if st.get("type") == "browser" and st.get("do") == "type":
-            problem = _type_value_problem(st.get("value"), inputs, dt_ids)
+            problem = _type_value_problem(st.get("value"), inputs, dt_steps)
             if problem:
                 return problem
+    problem = _typed_datetime_var_problem(plan, every)
+    if problem:
+        return problem
     no_input = ("type", "fill", "select", "check", "upload")
     inner = [st for v in steps if v.get("type") == "verify" for st in _walk(v.get("steps") or [])]
     inner += list(_walk(((plan.get("dry_run") or {}).get("discard")) or []))
@@ -1020,8 +1116,6 @@ def _uses_level3(plan: dict) -> bool:
                 if not isinstance(f, dict):
                     continue
                 if any(k in f for k in _LEVEL3_FIELD_KEYS):
-                    return True
-                if "regex" in f and any(k in f for k in ("page", "css", "json", "text")):
                     return True
     return _output_uses_level3(plan.get("output"))
 _LEVEL2_FIELD_KEYS = ("whitespace", "max_chars", "page")
@@ -1632,6 +1726,7 @@ class ActionRunner:
     cancelled = False
     committed_click = False         # True once the commit click was started (stats.committed keeps its meaning)
     _level3 = False
+    _commit_skipped = False         # a top-level commit step skipped by its `when` (P5.4)
     capture: dict | None = None     # what on_failure returned
     dry_run = False
 
@@ -1694,6 +1789,7 @@ class ActionRunner:
             raise PlanError(str(e)) from None
         self.on_failure = on_failure
         self.committed_click = False
+        self._commit_skipped = False
         self.capture = None
         self.failure: dict | None = None        # {"step", "code", "message"} of the failure on_failure was told of
         self._failure_reported = False
@@ -1859,7 +1955,7 @@ class ActionRunner:
             return out
         commit = next((st for st in self.plan["steps"] if st.get("commit")), None)
         return {"dry_run": True, "stopped_at": None,
-                "would_commit": describe_step(commit) if commit is not None else None,
+                "would_commit": commit_words(commit) if commit is not None else None,
                 "shown": {}, "discarded": False, "output_so_far": out}
 
     def _cancel_now(self) -> bool:
@@ -1963,6 +2059,11 @@ class ActionRunner:
             raise _out_of_time()
         if "when" in st and not self._cond(st["when"], wait=False):
             self.stats.outcomes[sid] = "skipped"
+            if st.get("commit"):
+                self._commit_skipped = True
+            return
+        if st.get("type") == "verify" and self._commit_skipped:
+            self.stats.outcomes[sid] = "skipped"     # P5.4: nothing was clicked, so there is nothing to verify
             return
         if st.get("note"):
             self.progress(str(st["note"]), {"step": sid})
@@ -2549,7 +2650,7 @@ class ActionRunner:
                     log.info("action_dry_run_discard_failed", step=k, error=self._scrub(str(e))[:200])
             self.stats.failed_step = before
         self.stats.outcomes[sid] = "skipped"
-        return {"dry_run": True, "stopped_at": sid, "would_commit": describe_step(st), "shown": shown,
+        return {"dry_run": True, "stopped_at": sid, "would_commit": commit_words(st), "shown": shown,
                 "discarded": discarded, "output_so_far": output_so_far}
 
     def _tick(self) -> None:
@@ -2660,7 +2761,7 @@ class ActionRunner:
         max_bytes = int(fs.get("max_mb", IMAGE_MAX_MB_DEFAULT)) * 1024 * 1024
         loc = self._find(st["target"], scope, sid, state, t)
         if self._download is not None:
-            got = self._download(url)
+            got = self._download(url, max_bytes=max_bytes)
         else:
             got = download_image(url, allow=self._allowed, max_bytes=max_bytes)
         path, ctype = (got[0], got[1]) if isinstance(got, (tuple, list)) else (got, None)
@@ -2728,8 +2829,13 @@ class ActionRunner:
         deadline keep their own codes."""
         try:
             self._steps(st["steps"], prefix=f"{sid}.")
-        except LocalStop:
-            raise
+        except LocalStop as stop:
+            if stop.code not in PLAN_STOP_CODES:
+                raise
+            # A82: after the click a plan's own stop code (an expect / pick with `code`) is a verify that did not
+            # find the result, never "not an admin"
+            raise LocalStop("verify_failed", self._scrub(stop.message), step=stop.step or sid,
+                            evidence=stop.evidence if stop.evidence is not None else self._evidence()) from None
         except PlanError as e:
             if _is_timeout(e):
                 raise
@@ -3033,8 +3139,8 @@ class ActionRunner:
 
     def _field_value(self, f: dict, *, text, html, soup, plain, json_text, each: bool):
         """One extract field (P2.2, P3.4, P5.3). The value is read by `page`, `css` (+ `attr`), `json`, or the
-        text; `regex` then applies to what was read (a field with only `regex` reads the text, or the HTML with
-        `from: "html"`); then `url`, `drop_re`, `whitespace`/`max_chars`, and `datetime` parses it. `kinds`
+        text; in a level-3 plan `regex` then applies to what was read (a field with only `regex` reads the text, or
+        the HTML with `from: "html"`; before level 3 `regex` always reads the text or HTML, ahead of the rest); then `url`, `drop_re`, `whitespace`/`max_chars`, and `datetime` parses it. `kinds`
         answers the first kind whose selector matches, else `default`."""
         if "kinds" in f:
             root = soup()
@@ -3047,7 +3153,12 @@ class ActionRunner:
                         continue
             return f.get("default")
         regex_done = False
-        if "page" in f:
+        if "regex" in f and not self._level3:     # before level 3: regex reads the text (or HTML), ahead of the rest
+            src = html() if f.get("from") == "html" else text()
+            v, regex_done = self._regex(f, src), True
+        elif "css" in f and not self._level3:
+            v = self._css_value(soup(), f)
+        elif "page" in f:
             v = self.page.title() if f["page"] == "title" else self.page.url
         elif "css" in f:
             v = self._css_value(soup(), f, self_too=each and self._level3)
@@ -3150,11 +3261,11 @@ def describe_step(st: dict) -> str:
     if t == "browser" and st.get("do") == "scroll":
         line = f"{sid}: scroll {st['px'][0]}-{st['px'][1]} px × {st.get('times', 1)}"
     elif t == "browser" and st.get("do") == "type":
-        line = f"{sid}: type {st.get('value')!r} into {json.dumps(st.get('target'))[:70]}"
+        line = f"{sid}: type {st.get('value')!r} into {target_phrase(st.get('target'))}"
     elif t == "browser":
         line = f"{sid}: {st['do']}" + (" all" if st.get("all") else "") + (f" {st['url']}" if st.get("url") else "")
         if st.get("target") is not None:
-            line += f" {json.dumps(st['target'])[:70]}"
+            line += f" {target_phrase(st['target'])}"
     elif t == "session":
         line = (f"{sid}: session (reuse or log in, {len(st['login'])} login step(s))" if st.get("login")
                 else f"{sid}: session (signed in by hand on a local runner)")
@@ -3187,7 +3298,8 @@ def describe(plan: dict) -> list[str]:
 
 
 def _target_words(target) -> str:
-    """A target's first alternative in words: 'button "Schedule"', 'css [role='textbox']'."""
+    """A target's first alternative in words: 'button "Schedule"', 'css [role='textbox']' (write_summary's
+    commit `target`, kept as it was)."""
     alts = target.get("any") if isinstance(target, dict) and "any" in target else target
     alt = (alts[0] if isinstance(alts, list) and alts else alts) if alts else {}
     if not isinstance(alt, dict):
@@ -3198,6 +3310,76 @@ def _target_words(target) -> str:
         if k in alt:
             return f"{k} {alt[k]}"
     return json.dumps(alt)[:70]
+
+
+PHRASE_MAX = 60                                                  # characters of one name or selector in a line
+
+
+def _clip(value, n: int = PHRASE_MAX) -> str:
+    """One line of at most n characters, cut at a word boundary (never mid-token) and ellipsized."""
+    s = " ".join(str(value).split())
+    if len(s) <= n:
+        return s
+    cut = s[:n - 1]
+    sp = cut.rfind(" ")
+    if sp >= n // 2:
+        cut = cut[:sp]
+    return cut.rstrip(" ,;:([{") + "…"
+
+
+def _alt_rank(alt) -> int:
+    """Which alternative reads best for a person: a role with a name, then text, then a label, CSS last."""
+    if not isinstance(alt, dict):
+        return 9
+    if alt.get("role") and alt.get("name"):
+        return 0
+    for rank, k in enumerate(("text", "label", "placeholder", "role", "test_id", "css"), 1):
+        if k in alt:
+            return rank
+    return 8
+
+
+def _alt_phrase(alt) -> str:
+    if not isinstance(alt, dict):
+        return _clip(alt)
+    if alt.get("role") and alt.get("name"):
+        return f"{alt['role']} \"{_clip(alt['name'])}\""
+    if "text" in alt:
+        return f"text \"{_clip(alt['text'])}\""
+    if "label" in alt:
+        return f"field labelled \"{_clip(alt['label'])}\""
+    if "placeholder" in alt:
+        return f"field with placeholder \"{_clip(alt['placeholder'])}\""
+    if alt.get("role"):
+        return str(alt["role"])
+    if "test_id" in alt:
+        return f"test id \"{_clip(alt['test_id'])}\""
+    if "css" in alt:
+        css = alt["css"]
+        return "css " + _clip(css if isinstance(css, str) else " | ".join(map(str, css)))
+    return _clip(json.dumps(alt))
+
+
+def target_phrase(target) -> str:
+    """A target in words, from its most readable alternative: 'button "Schedule"', 'text "Start a post"',
+    'field labelled "Date"', 'css input[type=file]' (P5.13)."""
+    alts = target.get("any") if isinstance(target, dict) and "any" in target else target
+    alts = alts if isinstance(alts, list) else [alts] if alts else []
+    if not alts:
+        return "(no target)"
+    return _alt_phrase(min(alts, key=_alt_rank))
+
+
+def commit_words(st: dict) -> str:
+    """The commit step as a person reads it: 'clicks button "Schedule" (Scheduling the post)' (P5.13: the lock
+    dialog's commit line and a dry run's would_commit)."""
+    do = str(st.get("do") or st.get("type") or "step")
+    verb = {"click": "clicks", "press": "presses", "type": "types into", "fill": "fills",
+            "select": "selects in", "check": "checks", "upload": "uploads into"}.get(do, f"{do}s")
+    line = f"{verb} {target_phrase(st.get('target'))}" if st.get("target") is not None else verb
+    if st.get("note"):
+        line += f" ({_clip(st['note'])})"
+    return line
 
 
 def write_summary(plan: dict) -> dict:
@@ -3215,9 +3397,9 @@ def write_summary(plan: dict) -> dict:
     verify = next((st for st in steps if st.get("type") == "verify"), None)
     dr = plan.get("dry_run") if isinstance(plan, dict) and isinstance(plan.get("dry_run"), dict) else None
     return {
-        "commit": None if commit is None else {"step": commit.get("id"), "describe": describe_step(commit),
+        "commit": None if commit is None else {"step": commit.get("id"), "describe": commit_words(commit),
                                                "target": _target_words(commit.get("target"))},
-        "types": [{"step": st.get("id"), "target": _target_words(st.get("target")), "inputs": inputs_of(st.get("value")),
+        "types": [{"step": st.get("id"), "target": target_phrase(st.get("target")), "inputs": inputs_of(st.get("value")),
                    "value": st.get("value")}
                   for st in every if st.get("type") == "browser" and st.get("do") == "type"],
         "attach": [{"step": st.get("id"), "kind": (st.get("file") or {}).get("kind"),
