@@ -83,11 +83,11 @@ EVIDENCE_EVENT = "evidence"
 MAX_PREVIEW_TEXT = 500
 
 MESSAGES = {
-    "runner_offline": "the local runner is offline: start it with `scraper0 agent run`",
+    "runner_offline": "the local runner is offline: open the scraper0 runner app, or start `scraper0 agent run`",
     "runner_busy": "the local runner is busy with another job: try again when it has finished",
     "runner_lost": "the local runner stopped reporting while it ran the job",
-    "runner_outdated": "this runner's scraper0 is too old for {action}: update the checkout on that machine and "
-                       "restart `scraper0 agent run`",
+    "runner_outdated": "this runner's scraper0 is too old for {action}: the runner app updates by itself (leave it "
+                       "open), a checkout needs an update and a restart of `scraper0 agent run`",
 }
 # an unclaimed job of a runner that looks online but runs nothing (A50): it was most likely just stopped
 NOT_PICKED_UP = ("the local runner did not pick up the job: it may have just been stopped. Start it with "

@@ -3,13 +3,21 @@
   "productName": "scraper0 runner",
   "version": "0.2.0",
   "identifier": "in.smalltech.scraper0.runner",
-  "build": { "frontendDist": "../ui" },
+  "build": {
+    "frontendDist": "../ui"
+  },
   "app": {
     "withGlobalTauri": true,
     "windows": [
       {
-        "label": "main", "title": "scraper0 runner", "width": 440, "height": 640, "minWidth": 380, "minHeight": 480,
-        "visible": false, "center": true
+        "label": "main",
+        "title": "scraper0 runner",
+        "width": 440,
+        "height": 640,
+        "minWidth": 380,
+        "minHeight": 480,
+        "visible": false,
+        "center": true
       }
     ],
     "security": {
@@ -18,14 +26,44 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "app", "dmg"],
+    "targets": [
+      "nsis",
+      "app",
+      "dmg"
+    ],
     "publisher": "smallTech",
     "copyright": "smallTech",
     "category": "Productivity",
     "shortDescription": "Runs scraper0's LinkedIn jobs in your own Chrome",
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
-    "resources": { "../engine/dist/scraper0-engine/": "engine/" },
-    "windows": { "nsis": { "installMode": "currentUser" } },
-    "macOS": { "signingIdentity": "-", "minimumSystemVersion": "12.0" }
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../engine/dist/scraper0-engine/": "engine/"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
+    "macOS": {
+      "signingIdentity": "-",
+      "minimumSystemVersion": "12.0"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/smallTechOrg/scraper0/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY3M0M1QTY2MjRBQUNBNjMKUldSanlxb2tabG84OXg4aUJCdkFBaTZCRy84TmEyOW1GWnhtdWFWV0cwQXlDb2VrWDlkMG5aNlQK",
+      "windows": {
+        "installMode": "quiet"
+      }
+    }
   }
 }

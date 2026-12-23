@@ -55,8 +55,16 @@ jobs:
       - run: npm ci
         working-directory: desktop
       - name: Build the app
+        if: github.ref_type != 'tag'
         working-directory: desktop
         run: npx tauri build --bundles ${{ matrix.bundles }}
+      - name: Build the app and sign its update
+        if: github.ref_type == 'tag'
+        working-directory: desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.APP_UPDATE_SIGNING_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: npx tauri build --bundles ${{ matrix.bundles }} --config src-tauri/release.conf.json
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
@@ -64,4 +72,19 @@ jobs:
           path: |
             desktop/src-tauri/target/release/bundle/nsis/*
             desktop/src-tauri/target/release/bundle/dmg/*.dmg
+            desktop/src-tauri/target/release/bundle/macos/*.tar.gz*
             desktop/src-tauri/Cargo.lock
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: built }
+      - run: python3 desktop/release_files.py built release "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY"
+      - name: Publish the release
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release create "$GITHUB_REF_NAME" release/* --verify-tag --title "scraper0 runner ${GITHUB_REF_NAME#app-v}" --notes-file desktop/release_notes.md

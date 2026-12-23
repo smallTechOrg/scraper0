@@ -182,6 +182,7 @@ def test_a_signed_out_site_asks_for_the_person_until_they_sign_in(h, monkeypatch
     h.app.on_job(plan_job(site_id="linkedin-com"))
     h.app.on_done("runner_needs_login", "sign in again", None, {"page_loads": 1})
     assert h.state["attention"] == {"kind": "sign_in", "site": "linkedin-com"}
+    assert h.state["recent"][0]["error"] == "LinkedIn needs you to sign in."
     seen = []
 
     def login(args, done=None):

@@ -1856,7 +1856,7 @@ def state(s, user_id: str, at=None) -> dict      # {site_id: {"page_loads_today"
 ```
 POST /v1/runner/claim  {"wait_s", "agent_version", "protocol": 1, "plan_level": 2}      // plan_level: missing or not an integer >= 1 counts as 1
      A queued plan job whose local.plan_level is above the claim's is not handed out: the claim fails it at once
-     (runner_outdated, "this runner's scraper0 is too old for {action}: update the checkout on that machine and
+     (runner_outdated, "this runner's scraper0 is too old for {action}: the runner app updates by itself (leave it open), a checkout needs an update and a
      restart `scraper0 agent run`"), refunds its page loads, and goes on to the next job.
 RunnerJob (plan) gains "budget": {"page_loads": n}; "options": {"timeout_s": <run_timeout_s>}
 POST /v1/runner/jobs/{id}/complete  {"result", "duration_ms", "usage"?: {"page_loads", "scrolls", "expands", "menus"}}
@@ -2804,7 +2804,7 @@ create and manage posts; nothing is published, ever):
 
 > **Assumed (A13):** Any tenant member (not a read-only viewer) can pair their own runner; every member sees the tenant's runners; the owner, a tenant admin or a platform admin revokes. A platform admin acting in a tenant through `X-Tenant` can pair and use their own runner there without a membership row, as they can do everything else in that tenant. As for all shared actions today, any tenant admin can create and lock a render action.
 
-> **Assumed (A14):** The agent ships inside this Python package and is run from a checkout (`uv run scraper0 agent …`) or `uv tool install`; macOS, Linux and Windows are supported (CI runs the agent's tests on Windows). A slim installer or tray app comes later.
+> **Assumed (A14):** The agent ships inside this Python package and is run from a checkout (`uv run scraper0 agent …`) or `uv tool install`; macOS, Linux and Windows are supported (CI runs the agent's tests on Windows). The installable app (`desktop/`, docs/runner-app.md) packages the same agent.
 
 > **Assumed (A15):** The runner drives the installed Google Chrome (Playwright channel `chrome`) with a visible window, falls back to Playwright's Chromium, and runs one job at a time.
 
@@ -2985,3 +2985,13 @@ P5.4, P5.6, P5.11 and P5.13).
 > **Assumed (A95):** Versions are a shared catalogue, so a dry run's preview is stored **per tenant** (`action_versions.preview.dry_run_by_tenant[<tenant_id>]`) and each caller sees only its own tenant's entry, as `preview.dry_run`: a dry run holds a tenant's own data (who ran it, the post text, what the page showed, the evidence summary). Another tenant's dry run never shows, overwrites or removes it; an old shared `preview.dry_run` (tenant unknown) is shown to no one. No migration: it is the same JSON column.
 
 > **Assumed (A96):** A local write's replay is answered **before** the scheduler window is checked: the key comes from the input checked for shape (offset, seconds 0, quarter hour, made canonical UTC) without the window's clock, and the window (60 minutes to 90 days) applies only before a new job is queued. A caller that lost its 202 and replays after `scheduled_at` has come close or passed still gets the stored outcome instead of a 422 that would hide whether the post was scheduled.
+
+## The desktop app
+
+`scraper0 agent app` is the agent as the desktop app's engine (`agent/app.py`; the shell is `desktop/`, see docs/runner-app.md). One JSON object per line:
+
+- **Commands (stdin):** `{"id", "cmd"}` with `cmd` one of `state`, `pair` (`code`), `unpair`, `pause`, `resume`, `sign_in` (`site`), `sign_in_done`, `watch`, `quit`. The end of stdin is `quit`.
+- **Answers (stdout):** `{"type": "reply", "id", "ok", "error"?}`, and `{"type": "state", …}` whenever the state changes: `phase` (`starting`, `unpaired`, `ready`, `working`, `paused`, `signing_in`, `offline`, `chrome_missing`, `update_required`, `revoked`, `error`), `runner`, `job`, `recent`, `sites`, `attention`, `paused`. The runner token is in neither.
+- **Pairing, unpairing and signing in happen between jobs**, with the runner's Chrome closed: a running job is finished first. **Pause** also finishes the running job, and lasts until `resume`, over restarts.
+- **Quit** stops the running job, reports it as `plan_failed` ("the runner was stopped on the person's computer…") and closes Chrome.
+- `GET /v1/runner/me` also answers the runner's `sessions` and `pacing`, which the app shows.

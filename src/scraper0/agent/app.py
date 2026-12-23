@@ -181,7 +181,10 @@ class RunnerApp:
             if job is None:
                 return
             row = {k: job[k] for k in ("id", "title", "site", "started_at")}
-            row.update(ok=code is None, error=_clip(message, 240) if code else None, items=items, finished_at=_now())
+            error = _clip(message, 240) if code else None
+            if code in NEEDS_SIGN_IN:                    # the runner's own text names a terminal command
+                error = f"{DEFAULT_SITES.get(job['site'], job['site'])} needs you to sign in."
+            row.update(ok=code is None, error=error, items=items, finished_at=_now())
             recent = [row, *self.state["recent"]][:MAX_RECENT]
             sites = dict(self.state["sites"])
             site = job.get("site")
