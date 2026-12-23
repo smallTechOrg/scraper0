@@ -37,8 +37,14 @@ def _client(server_url: str, token: str | None = None) -> AgentClient:
 DEBUG_ENV = "SCRAPER0_AGENT_DEBUG"           # set to 1: an unexpected error raises with its traceback
 
 
+on_error = None           # the desktop app (agent/app.py): also told each error line, to show it
+
+
 def _err(message: str) -> None:
-    print(GENERIC.text(str(message)) or "", file=sys.stderr, flush=True)
+    text = GENERIC.text(str(message)) or ""
+    print(text, file=sys.stderr, flush=True)
+    if on_error is not None:
+        on_error(text)
 
 
 def _redact_event(_logger, _method, event_dict):
@@ -54,7 +60,7 @@ class _RedactingFormatter(logging.Formatter):
 
 def _utf8_output() -> None:
     """Windows gives a redirected stdout the machine's code page, where printing a name or a page title can raise."""
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, ValueError, OSError):      # not a text file (tests), or closed
@@ -313,9 +319,29 @@ def _profile_in_use(message: str) -> bool:
     return any(k in low for k in ("singletonlock", "processsingleton", "already in use", "profile in use"))
 
 
-def cmd_login(args) -> int:
+def _wait_for_sign_in(proc, timeout_s: float, done: threading.Event | None) -> None:
+    """Wait until the person closed the sign-in window, or said they are done (`done`, the desktop app's button);
+    after `timeout_s` too, the window is closed for them."""
+    import subprocess
+    import time
+
+    from scraper0.agent.app import close_window
+    deadline = time.monotonic() + timeout_s
+    while proc.poll() is None and time.monotonic() < deadline and not (done is not None and done.is_set()):
+        time.sleep(0.25)
+    if proc.poll() is not None:
+        return
+    close_window(proc)
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def cmd_login(args, done: threading.Event | None = None) -> int:
     """`agent login <site_id>` (P2.4): sign the runner's Chrome profile in to a site by hand. Only the site id and
-    "ok" are ever sent; nothing of the window is."""
+    "ok" are ever sent; nothing of the window is. `done`: set when the person says they have signed in."""
     import subprocess
 
     from scraper0.agent.browser import (LocalBrowser, RenderError, check_job_url, guard_allows, parse_allow_host,
@@ -416,15 +442,7 @@ def cmd_login(args) -> int:
                       f"{quit_hint} (waiting up to {minutes} min)…", flush=True)
                 proc = subprocess.Popen([*plain, sign_in_url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL)
-                try:
-                    proc.wait(timeout=float(args.timeout))
-                except subprocess.TimeoutExpired:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
+                _wait_for_sign_in(proc, float(args.timeout), done)
                 ok = signed_in(0, None)
         if ok is not True and ok is not False:
             return ok
@@ -447,6 +465,21 @@ def cmd_login(args) -> int:
         return EXIT_OK
     finally:
         client.close()
+
+
+def cmd_app(args) -> int:
+    """The desktop app's engine: JSON lines on stdin and stdout (agent/app.py)."""
+    from scraper0.agent import app
+    try:
+        server = check_server_url(args.server or os.environ.get(SERVER_ENV) or DEFAULT_SERVER)
+    except ValueError as e:
+        _err(str(e))
+        return 1
+    protocol, sys.stdout = sys.stdout, sys.stderr          # nothing else may print between the JSON lines
+    try:
+        return app.serve(args.home, server, stdout=protocol)
+    finally:
+        sys.stdout = protocol
 
 
 def cmd_demo_page(args) -> int:
@@ -509,6 +542,9 @@ def build_parser() -> argparse.ArgumentParser:
     lg.add_argument("--allow-host", action="append", metavar="HOST:PORT",
                     help="let this exact local address through the SSRF guard (testing only; repeatable)")
     lg.set_defaults(fn=cmd_login)
+    a = sub.add_parser("app", parents=[common], help="the desktop app's engine (JSON lines; not for the terminal)")
+    a.add_argument("--server", metavar="URL", default=None, help=f"scraper0's address (default: {DEFAULT_SERVER})")
+    a.set_defaults(fn=cmd_app)
     d = sub.add_parser("demo-page", parents=[common], help="serve a harmless local test page")
     d.add_argument("--port", type=int, default=8765)
     d.set_defaults(fn=cmd_demo_page)

@@ -215,7 +215,7 @@ class FakeRunnerServer:
         if (method, path) == ("GET", "/v1/runner/me"):
             return httpx.Response(200, json={"data": {
                 "runner_id": "r1", "name": "Asha's MacBook", "status": "online", "tenant": TENANT, "account": ACCOUNT,
-                "settings": SETTINGS, "server_time": "2026-12-22T10:00:00+00:00"}})
+                "sessions": self.sessions, "settings": SETTINGS, "server_time": "2026-12-22T10:00:00+00:00"}})
         if (method, path) == ("DELETE", "/v1/runner/me"):
             self.revoked = True
             return httpx.Response(204)

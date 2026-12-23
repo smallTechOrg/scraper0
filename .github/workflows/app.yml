@@ -1,0 +1,67 @@
+# The desktop app (desktop/): packages the runner, drives the package in the machine's own Google Chrome, and builds
+# the installers for Windows and Mac. On a pull request the installers are kept as artifacts of the run. A tag
+# app-v<version> publishes them as a release, which is also where installed apps look for updates (docs/runner-app.md).
+name: app
+on:
+  pull_request:
+    paths:
+      - desktop/**
+      - src/scraper0/agent/**
+      - src/scraper0/core/**
+      - pyproject.toml
+      - uv.lock
+      - .github/workflows/app.yml
+  push:
+    tags: ["app-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows, os: windows-latest, bundles: nsis }
+          - { name: mac-apple-silicon, os: macos-15, bundles: "app,dmg" }
+          - { name: mac-intel, os: macos-15-intel, bundles: "app,dmg" }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with: { version: "0.9.7" }
+      - run: uv python install 3.12
+      - run: uv sync --frozen
+      - run: uv run python desktop/check_version.py "${{ github.ref_type == 'tag' && github.ref_name || '' }}"
+      - name: Package the runner
+        run: >-
+          uv run --with pyinstaller==6.16.0 pyinstaller --noconfirm --distpath desktop/engine/dist
+          --workpath desktop/engine/build desktop/engine/engine.spec
+      - name: Drive the packaged runner in Google Chrome
+        run: |
+          engine=desktop/engine/dist/scraper0-engine/scraper0-engine
+          [ "$RUNNER_OS" = Windows ] && engine="$engine.exe"
+          uv run python desktop/engine/smoke.py "$engine"
+      - uses: actions/setup-node@v4
+        with: { node-version: "22.16.0" }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: desktop/src-tauri }
+      - run: npm ci
+        working-directory: desktop
+      - name: Build the app
+        working-directory: desktop
+        run: npx tauri build --bundles ${{ matrix.bundles }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          if-no-files-found: error
+          path: |
+            desktop/src-tauri/target/release/bundle/nsis/*
+            desktop/src-tauri/target/release/bundle/dmg/*.dmg
+            desktop/src-tauri/Cargo.lock

@@ -467,6 +467,13 @@ _CHROME_BINARIES = {
 }
 
 
+def chrome_binary() -> str | None:
+    """Installed Google Chrome's program file, or None."""
+    import sys
+    key = "linux" if sys.platform.startswith("linux") else sys.platform
+    return next((b for b in _CHROME_BINARIES.get(key, []) if b and os.path.isfile(b)), None)
+
+
 def plain_chrome_command(profile_dir) -> list[str] | None:
     """The command that opens installed Google Chrome on the runner's profile with NO automation attached, or None
     when Chrome is not installed. Used by `agent login` only: Google (and so "Continue with Google" on LinkedIn)
@@ -475,9 +482,7 @@ def plain_chrome_command(profile_dir) -> list[str] | None:
     The keychain/password-store switches match the ones Playwright passes, so cookies written here are encrypted
     with the same key the runner's own (automated) Chrome reads them with; without them the runner would find the
     profile signed out."""
-    import sys
-    key = "linux" if sys.platform.startswith("linux") else sys.platform
-    binary = next((b for b in _CHROME_BINARIES.get(key, []) if b and os.path.isfile(b)), None)
+    binary = chrome_binary()
     if binary is None:
         return None
     return [binary, f"--user-data-dir={Path(profile_dir)}", "--no-first-run", "--no-default-browser-check",
@@ -500,6 +505,7 @@ class _Worker:
         self.blocked_nav: list[str] = []
         self.tab = None                   # the runner's own tab, reused by every job (see _GuardedContext)
         self.tab_busy = False
+        self.show = threading.Event()     # the person asked to see the window (LocalBrowser.show)
 
 
 _IDLE_HTML = ("<!doctype html><title>scraper0 runner · idle</title><body style=\"font:15px system-ui;margin:3em;"
@@ -800,6 +806,36 @@ class LocalBrowser:
                 return True
             if state == "closed":
                 return False
+
+    def show(self) -> None:
+        """Bring the window to the front, from any thread and without waiting. Only the browser's own thread may talk
+        to it: a running plan does it at its next check (at most 250 ms away), an idle browser at once, and a page
+        render, which has no checks, when it ends."""
+        w = self._w
+        if w is None or w.thread is None or not w.thread.is_alive():
+            return
+        w.show.set()
+        w.q.put((self._show_if_asked, {}, threading.Event()))
+
+    def _show_if_asked(self, w: _Worker) -> None:
+        if not w.show.is_set():
+            return
+        w.show.clear()
+        page = w.tab
+        if page is None or w.ctx is None or w.closed or w.abandoned:
+            return
+        try:
+            cdp = w.ctx.new_cdp_session(page)
+            try:
+                window = cdp.send("Browser.getWindowForTarget")
+                if (window.get("bounds") or {}).get("windowState") == "minimized":
+                    cdp.send("Browser.setWindowBounds", {"windowId": window["windowId"],
+                                                         "bounds": {"windowState": "normal"}})
+            finally:
+                cdp.detach()
+            page.bring_to_front()
+        except Exception:  # noqa: BLE001 — the window is gone, or a page is in the way: nothing to show
+            pass
 
     def close(self) -> None:
         """Close the window and stop the worker; a worker that does not stop by itself is killed."""
@@ -1255,7 +1291,10 @@ class LocalBrowser:
         before, routed = [], None
         try:
             before = list(ctx.pages)
-            runner_cls = _stoppable(ActionRunner, should_stop) if should_stop is not None else ActionRunner
+            def check():                          # called on this thread at every check the engine makes
+                self._show_if_asked(w)
+                return should_stop() if should_stop is not None else False
+            runner_cls = _stoppable(ActionRunner, check)
             extra: dict = {}
             if self.tz:
                 from zoneinfo import ZoneInfo

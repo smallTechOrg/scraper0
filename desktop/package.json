@@ -1,0 +1,6 @@
+{
+  "name": "scraper0-runner",
+  "private": true,
+  "scripts": { "tauri": "tauri" },
+  "devDependencies": { "@tauri-apps/cli": "2.9.6" }
+}

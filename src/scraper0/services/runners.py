@@ -303,6 +303,8 @@ def identity(s, r: Runner) -> dict:
     return {"runner_id": r.id, "name": r.name, "status": status_of(r),
             "tenant": {"id": t.id, "slug": t.slug, "name": t.name},
             "account": {"email": u.email, "name": u.name},
+            "sessions": r.sessions or {},
+            "pacing": _pacing().state(s, r.user_id, sites=tuple((r.sessions or {}).keys())),
             "settings": settings_public(), "server_time": now().isoformat()}
 
 
