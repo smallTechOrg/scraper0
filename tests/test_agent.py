@@ -803,7 +803,7 @@ def test_agent_sources_import_no_ai_client_and_no_server_module():
 
     import scraper0.agent
     files = sorted(pathlib.Path(scraper0.agent.__file__).parent.glob("*.py"))
-    assert {f.name for f in files} == {"__init__.py", "browser.py", "cli.py", "client.py", "demo.py", "evidence.py",
+    assert {f.name for f in files} == {"__init__.py", "app.py", "browser.py", "cli.py", "client.py", "demo.py", "evidence.py",
                                        "loop.py", "plans.py", "store.py", "wire.py"}
     for path in files:
         for node in ast.walk(ast.parse(path.read_text())):

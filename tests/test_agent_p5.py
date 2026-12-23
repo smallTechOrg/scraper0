@@ -707,3 +707,17 @@ def test_download_image_is_guarded_typed_capped_and_kept_under_home_tmp(images, 
     for url in ("file:///etc/passwd", "http://user:pw@" + images.host + "/a.png", images.url + "/a b.png"):
         with pytest.raises(PlanError):
             b.download_image(url)
+
+
+def test_a_screenshot_timeout_is_said_even_when_it_fires_before_the_deadline():
+    """Playwright's timer may fire some ms before our clock reaches the deadline (Windows' clock is coarse)."""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+    from scraper0.agent import evidence
+
+    def page(error):
+        def screenshot(**_kw):
+            raise error
+        return types.SimpleNamespace(screenshot=screenshot)
+    assert evidence._screenshot(page(PlaywrightTimeout("Timeout 4990ms exceeded")), [], lambda: 7, 1000) == (None, "timeout")
+    assert evidence._screenshot(page(RuntimeError("the tab closed")), [], lambda: 7, 1000) == (None, "failed")

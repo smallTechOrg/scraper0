@@ -368,7 +368,7 @@ def fake_plain_chrome(monkeypatch, tmp_path, signs_in=True, checks=None):
             calls["popen"].append(cmd)
             state["signed_in"] = signs_in            # the person signed in, then quit Chrome
 
-        def wait(self, timeout=None):
+        def poll(self):
             return 0
 
     monkeypatch.setattr(browser_mod, "LocalBrowser", CheckBrowser)

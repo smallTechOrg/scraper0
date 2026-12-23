@@ -1,0 +1,5 @@
+node_modules/
+engine/dist/
+engine/build/
+src-tauri/target/
+src-tauri/gen/
