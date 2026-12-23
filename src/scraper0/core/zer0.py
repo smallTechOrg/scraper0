@@ -1,4 +1,5 @@
-"""Zer0 identity (contract v1, part B): OIDC discovery, the authorization-code exchange, and ID-token verification.
+"""Zer0 identity (contract v1): OIDC discovery, the authorization-code exchange, ID-token verification (part B), and
+the ``X-Zer0-Identity`` header Zer0 sends on MCP calls (part A, ``verify_identity_header``).
 
 Same rules as the other Zer0 agents (sales0 ``integrations/zer0.py``):
 
@@ -8,6 +9,8 @@ Same rules as the other Zer0 agents (sales0 ``integrations/zer0.py``):
 * The code is redeemed with ``client_secret_basic`` and the PKCE ``code_verifier``.
 * The ID token: RS256 against the JWKS, ``iss`` (exact), ``aud`` = client id, ``exp`` / ``iat`` / ``nbf`` with 60 s skew,
   a lifetime of at most 10 minutes, ``nonce``, and ``tenant`` = this deployment's Zer0 tenant.
+* The MCP identity header: the same checks without ``nonce``, plus ``typ`` = ``zer0-identity`` and a lifetime of at most
+  5 minutes.
 * Tokens are never logged; only ``sub``, ``tenant`` and the decision are.
 
 Only ``cryptography`` is used (no JWT library). ``HTTP_FACTORY`` is the test seam (an ``httpx.MockTransport`` issuer).
@@ -35,6 +38,9 @@ log = structlog.get_logger("scraper0.zer0")
 ROLE_ORDER = {"viewer": 1, "editor": 2, "admin": 3}
 SKEW_S = 60
 ID_TOKEN_MAX_LIFETIME_S = 600
+IDENTITY_MAX_LIFETIME_S = 300
+IDENTITY_TYP = "zer0-identity"
+AGENT_NAME = "scraper0"
 CACHE_TTL_S = 3600
 UNKNOWN_KID_REFETCH_S = 30
 HTTP_TIMEOUT_S = 10.0
@@ -225,8 +231,9 @@ class Zer0Client:
             raise Zer0Error("exchange", "Zer0 returned no ID token. Try again.")
         return id_token
 
-    def verify(self, token: str, *, audience: str, tenant: str, nonce: str,
-               max_lifetime_s: int = ID_TOKEN_MAX_LIFETIME_S) -> Identity:
+    def verify(self, token: str, *, audience: str, tenant: str, nonce: str | None,
+               max_lifetime_s: int = ID_TOKEN_MAX_LIFETIME_S, typ: str | None = None) -> Identity:
+        """An ID token (``nonce`` given) or an MCP identity header (``nonce=None``, ``typ`` given)."""
         header, claims, signing_input, signature = _parse(token)
         if header.get("alg") != "RS256":
             raise Zer0Error("alg", "The token is not signed with RS256.")
@@ -253,9 +260,14 @@ class Zer0Client:
             raise Zer0Error("not_yet_valid", "The token is not valid yet (check the clocks).")
         if exp - iat > max_lifetime_s:
             raise Zer0Error("lifetime", "The token lives longer than Zer0 tokens may.")
-        got = claims.get("nonce")
-        if not isinstance(got, str) or not hmac.compare_digest(got.encode(), nonce.encode()):
-            raise Zer0Error("nonce", "The sign-in answer does not belong to this sign-in (nonce mismatch).")
+        if typ is not None and claims.get("typ") != typ:
+            raise Zer0Error("typ", "The token is not a Zer0 identity token.")
+        if nonce is not None:
+            got = claims.get("nonce")
+            if not isinstance(got, str) or not hmac.compare_digest(got.encode(), nonce.encode()):
+                raise Zer0Error("nonce", "The sign-in answer does not belong to this sign-in (nonce mismatch).")
+        elif typ is None:
+            raise Zer0Error("claims", "Neither a nonce nor a token type to check.")
         sub = claims.get("sub")
         if not isinstance(sub, str) or not sub:
             raise Zer0Error("claims", "The token has no subject.")
@@ -281,6 +293,12 @@ def get_client(issuer: str) -> Zer0Client:
         if client is None:
             client = _CLIENTS[issuer] = Zer0Client(issuer)
         return client
+
+
+def verify_identity_header(token: str, *, issuer: str, tenant: str) -> Identity:
+    """Contract A: the ``X-Zer0-Identity`` on an MCP call, for scraper0 in this deployment's tenant."""
+    return get_client(issuer).verify(token, audience=AGENT_NAME, tenant=tenant, nonce=None,
+                                     max_lifetime_s=IDENTITY_MAX_LIFETIME_S, typ=IDENTITY_TYP)
 
 
 def reset_clients() -> None:

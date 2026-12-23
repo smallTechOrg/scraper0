@@ -45,7 +45,7 @@ Action = Callable[[dict, ConnectorContext], dict]
 
 @dataclass
 class Connector:
-    name: str                               # portal id, e.g. "TEAMEVEREST" (matches the legacy API's "portal")
+    name: str                               # portal id, e.g. "SOMEPORTAL" (matches the legacy API's "portal")
     source: str                             # "EVENT_PORTAL" | "GOV_ISSUE_PORTAL"
     description: str
     actions: dict[str, Action] = field(default_factory=dict)   # e.g. "FETCH_EVENTS"

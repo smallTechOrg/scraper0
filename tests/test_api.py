@@ -1,7 +1,7 @@
 """End-to-end over HTTP (FastAPI TestClient): auth, tenancy, AI metering, jobs, sources, items."""
 import json
 import re
-from datetime import date, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,13 +10,16 @@ from zer0_fake import sign_in
 from scraper0.config import get_settings
 from scraper0.core.llm import LLMResult
 
-
-def _ahead(days: int) -> str:
-    """An event start `days` ahead of today (IST): past events are dropped, so fixtures must stay in the future."""
-    return f"{(date.today() + timedelta(days=days)).isoformat()}T07:00:00+05:30"
-
 H = {"X-Requested-With": "scraper0"}
 ADMIN = "root@example.com"
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def days_ahead(n: int) -> str:
+    """7 am IST, n days from today. Event dates in these tests move with the calendar: scraper0 drops events that
+    ended before yesterday, so a fixed date turns a passing test into a failing one the day it goes by."""
+    d = datetime.now(IST).replace(hour=7, minute=0, second=0, microsecond=0) + timedelta(days=n)
+    return d.isoformat(timespec="seconds")
 
 
 @pytest.fixture
@@ -80,8 +83,8 @@ def event_page(name, date):
 @pytest.fixture
 def site(monkeypatch):
     pages = {"https://ex.org/events": '<html><body><a href="/events/a">a</a><a href="/events/b">b</a></body></html>',
-             "https://ex.org/events/a": event_page("Lake Cleanup", _ahead(7)),
-             "https://ex.org/events/b": event_page("Tree Planting", _ahead(14))}
+             "https://ex.org/events/a": event_page("Lake Cleanup", days_ahead(3)),
+             "https://ex.org/events/b": event_page("Tree Planting", days_ahead(10))}
     monkeypatch.setattr("scraper0.jobs.execute._fetcher", lambda: FakeFetcher(pages))
     return pages
 
@@ -237,7 +240,7 @@ def test_refresh_items_and_change_feed(app, site, fake_llm):
     cursor = feed["next_cursor"]
     assert refresh_ex(ann)["status"] == "succeeded"
     assert ann.get(f"/v1/items/changes?cursor={cursor}").json()["data"] == []        # nothing new
-    site["https://ex.org/events/b"] = event_page("Tree Planting", _ahead(21))   # date moved
+    site["https://ex.org/events/b"] = event_page("Tree Planting", days_ahead(17))   # date moved
     refresh_ex(ann)
     ch = ann.get(f"/v1/items/changes?cursor={cursor}").json()["data"]
     assert len(ch) == 1 and ch[0]["change"] == "updated" and ch[0]["item"]["data"]["name"] == "Tree Planting"
@@ -267,7 +270,7 @@ def test_ad_hoc_jobs_and_uploads_are_gone(app):
     admin = login(app)
     ann, _ = onboard(app, admin)
     for b in ({"kind": "crawl", "input": {"urls": ["https://x.org"]}}, {"kind": "connector",
-              "input": {"connector": "TEAMEVEREST", "action": "FETCH_EVENTS"}}, {"kind": "ingest", "input": {}},
+              "input": {"connector": "ANY", "action": "FETCH_EVENTS"}}, {"kind": "ingest", "input": {}},
               {"kind": "nope"}, {}):
         r = ann.post("/v1/jobs", json=b, headers=H)
         assert r.status_code == 422 and "/v2/sites" in r.json()["error"]["message"], b

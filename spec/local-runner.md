@@ -92,7 +92,7 @@ Who enforces the deadlines, given that Cloud Run has CPU only inside a request:
 
 Each is one conditional `UPDATE … WHERE status = …`, so a job reaches exactly one final state.
 
-## Data model (migration `0005_local_runners`, revises `0004`)
+## Data model (migration `0009_local_runners`, revises `0004`)
 
 New table `runners`:
 
@@ -133,7 +133,7 @@ New column on `site_actions`: `run_on` String(8) NOT NULL, default and server de
 
 `site_actions.implementation` gains the value `render` (the column already fits it). No change to `action_versions`,
 `write_records`, `items` or `sites` in Phase 1. Phase 2's migration `0006` is under
-[Migration 0006](#p26-migration-0006_local_plans-revises-0005).
+[Migration 0006](#p26-migration-0010_local_plans-revises-0005).
 
 The migration uses `op.batch_alter_table` for the added columns (SQLite), has a working `downgrade`, and
 `uv run alembic check` reports no drift against `db/models.py`.
@@ -1141,7 +1141,7 @@ def reserve(user_id: str, site_id: str, limits: Limits, at: datetime | None = No
 
 `routes_v2` sets the `Retry-After` header from `retry_after_s` on a 429.
 
-### P2.6 Migration `0006_local_plans` (revises `0005`)
+### P2.6 Migration `0010_local_plans` (revises `0005`)
 
 New columns on `sites` (via `op.batch_alter_table`, SQLite):
 
@@ -1914,7 +1914,7 @@ scraper0 agent run … [--pace-scale X]     # 0.01–1; honoured only for --allo
   until it fits; only an output still over 6 MB then is `result_too_large`. The server's 10 MB body limit stays.
 - No screenshot, no page HTML other than each card's own capped and redacted `outer_html`, no captured call.
 
-### P3.10 Migration `0007_page_budget` (revises `0006`)
+### P3.10 Migration `0011_page_budget` (revises `0006`)
 
 | Table | Column | Type | Notes |
 |---|---|---|---|
@@ -2933,7 +2933,7 @@ company page text and keeps the Phase 2 reads; "the runner caps page loads"; pos
 
 > **Assumed (A73):** `GET /v1/runners` shows each runner's page loads today and any active cool-down per site (`Runner.pacing`), visible to every member and API key of the tenant like `sessions` (A27): it shows how much a person's account was used, not what was read.
 
-> **Assumed (A74):** No new cloud resource: page budgets, cool-downs and streaks are columns of `runner_pacing` (migration `0007_page_budget`), outputs live in `jobs.result` as before.
+> **Assumed (A74):** No new cloud resource: page budgets, cool-downs and streaks are columns of `runner_pacing` (migration `0011_page_budget`), outputs live in `jobs.result` as before.
 
 Phase 5 (A75 on). The user decided (2026-12-23): list, then schedule, then delete scheduled posts of a configurable
 company page; smallTech's page first; no personal posting; publishing now secondary. The account is not yet an

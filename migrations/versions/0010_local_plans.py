@@ -4,14 +4,14 @@
   `cloud`), and pace_min_interval_s / pace_daily_cap (NULL = the built-in pacing of services/pacing.py);
 - new table `runner_pacing`: one row per (person, site) with the last local job queued and the day's count.
 
-Revision ID: 0006
-Revises: 0005
+Revision ID: 0010
+Revises: 0009
 """
 import sqlalchemy as sa
 from alembic import op
 
-revision = '0006'
-down_revision = '0005'
+revision = '0010'
+down_revision = '0009'
 branch_labels = None
 depends_on = None
 

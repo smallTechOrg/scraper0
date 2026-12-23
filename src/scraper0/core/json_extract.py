@@ -3,8 +3,10 @@
 Find the arrays in a JSON response that could hold the entity, map their keys to the entity's fields (name
 heuristics first — free; the AI only when those aren't enough), measure how well a mapping works, infer link
 templates and lookups. A mapping value is a dotted path ("location.address", "media_urls.0"), a list of paths
-joined with a space (date + time in separate keys), {"first_of": [paths]} (first with a value), or
-{"template": "https://cdn/{image_path}"}.
+joined with a space (date + time in separate keys), {"first_of": [paths]} (first with a value),
+{"template": "https://cdn/{image_path}"} (a link: it is resolved against the page URL), or
+{"join": [path | {"first_of": [paths]}, ...], "sep": ", "} (the parts that have a value, joined: an address kept in
+separate keys for street, district and pincode, any of which may be empty or 0).
 """
 from __future__ import annotations
 
@@ -285,6 +287,22 @@ def llm_mapping(spec: EntitySpec, items: list[dict], llm: Callable[[str], str]) 
 def apply_mapping(spec: EntitySpec, item: dict, mapping: dict, base: str) -> dict:
     out = {}
     for fname, path in mapping.items():
+        if isinstance(path, dict) and "join" in path:         # {"join": [path | {"first_of": [...]}], "sep": ", "}
+            parts = []
+            for p in path.get("join") or []:
+                if isinstance(p, dict):
+                    p = next((q for q in p.get("first_of", []) if get_path(item, q) not in (None, "", [])), None)
+                v = get_path(item, p) if isinstance(p, str) else None
+                if isinstance(v, str):
+                    v = v.strip()
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0:
+                    v = None                      # a pincode of 0 is "none" (online events carry one)
+                if v not in (None, "", [], {}) and not isinstance(v, (dict, list)):
+                    parts.append(str(v))
+            val = spec.coerce(fname, str(path.get("sep", ", ")).join(parts), base) if parts else None
+            if val not in (None, ""):
+                out[fname] = val
+            continue
         if isinstance(path, dict) and "template" in path:     # {"template": "https://cdn/x/{image_path}"}
             filled = _link(path["template"], item, base)
             val = spec.coerce(fname, filled, base) if filled else None

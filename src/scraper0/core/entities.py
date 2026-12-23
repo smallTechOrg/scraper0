@@ -110,7 +110,7 @@ class EntitySpec:
         if f.type == "bool":
             if isinstance(value, bool):
                 return value
-            return str(value).strip().lower() in {"true", "yes", "1", "y"}
+            return str(value).strip().lower() in {"true", "yes", "1", "y", "online", "virtual"}   # a source's "LocationType: Virtual"
         if f.type == "enum":
             v = str(value).strip().upper().replace(" ", "_")
             return v if v in f.choices else None

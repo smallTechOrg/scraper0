@@ -167,13 +167,13 @@ def test_seeding_twice_is_idempotent(app):  # noqa: F811
         before = (s.scalar(select(func.count()).select_from(Site)), s.scalar(select(func.count()).select_from(SiteAction)))
         bases = [site.base_url for site in s.scalars(select(Site))]
     seed()
-    assert sites.seed_plan_actions() == 0 and sites.seed_code_actions() == 0
+    assert sites.seed_plan_actions() == 0                  # code connectors are gone (main #35): only plans seed
     with session_scope() as s:
         after = (s.scalar(select(func.count()).select_from(Site)), s.scalar(select(func.count()).select_from(SiteAction)))
     assert after == before
     for base in bases:
         assert parse_base_url(base)[1] == base
-    for base, *_ in sites.PLAN_ACTIONS + sites.CODE_ACTIONS:
+    for base, *_ in sites.PLAN_ACTIONS:
         parse_base_url(base)
 
 

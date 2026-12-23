@@ -4,14 +4,14 @@
 - `runner_pacing` gains day_page_loads (page loads counted on `day`), cooldown_until / cooldown_kind (the pause
   after a LinkedIn safety stop or an error streak) and error_streak (consecutive site_http_error / job_timeout).
 
-Revision ID: 0007
-Revises: 0006
+Revision ID: 0011
+Revises: 0010
 """
 import sqlalchemy as sa
 from alembic import op
 
-revision = '0007'
-down_revision = '0006'
+revision = '0011'
+down_revision = '0010'
 branch_labels = None
 depends_on = None
 

@@ -41,7 +41,7 @@ def counts(db: Path) -> tuple[int, int, int]:
 
 def test_downgrade_0006_and_upgrade_again_keep_sites_actions_and_versions(tmp_path):
     db = tmp_path / "scratch.db"
-    alembic(db, "upgrade", "0005")
+    alembic(db, "upgrade", "0009")
     before = counts(db)
     con = sqlite3.connect(db)
     insert(con, "sites", {"site_id": "keep-example-com", "base_url": "https://keep.example.com", "name": "keep"})
@@ -54,7 +54,7 @@ def test_downgrade_0006_and_upgrade_again_keep_sites_actions_and_versions(tmp_pa
 
     alembic(db, "upgrade", "head")
     assert counts(db) == seeded
-    alembic(db, "downgrade", "0005")
+    alembic(db, "downgrade", "0009")
     assert counts(db) == seeded
     con = sqlite3.connect(db)
     try:
@@ -96,7 +96,7 @@ def test_0007_downgrade_to_0006_and_upgrade_again_keep_rows(tmp_path):
     con.close()
     seeded = counts(db)
 
-    alembic(db, "downgrade", "0006")
+    alembic(db, "downgrade", "0010")
     assert counts(db) == seeded
     assert "pace_daily_page_loads" not in columns(db, "sites")
     assert not {"day_page_loads", "cooldown_until", "cooldown_kind", "error_streak"} & set(columns(db, "runner_pacing"))

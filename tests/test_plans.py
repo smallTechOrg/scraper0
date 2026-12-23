@@ -101,6 +101,87 @@ def test_page_mode_fewer_than_and_max_pages_and_ignored_param():
     assert len(items) == 10 and st.pages == 1                                   # same page again: param ignored, stop
 
 
+def _api_failing_after_first_page(status):
+    allev = [ev(i) for i in range(30)]
+
+    def h(q, body, headers):
+        off = int(q.get("offset", 0))
+        if off >= 10:
+            return status, "error"
+        return 200, json.dumps({"total": 30, "data": allev[off:off + 10]})
+    return FakeHTTP({("GET", "https://api.x/events"): h})
+
+
+def test_a_transient_failure_on_a_later_page_marks_the_run_incomplete():
+    plan = page_plan(mode="offset", start=0, step=10, stop={"total_path": "total"})
+    for status in (503, 429):
+        items, st = plans.run_plan(plan, _api_failing_after_first_page(status), EVENT_SPEC, "https://x/")
+        assert len(items) == 10 and [t["cap"] for t in st.truncated] == ["page_failed"]
+
+
+def test_fewer_items_than_the_apis_total_is_incomplete_whatever_ended_the_paging():
+    plan = page_plan(mode="offset", start=0, step=10, stop={"total_path": "total"})
+    for status in (403, 404, 401):
+        items, st = plans.run_plan(plan, _api_failing_after_first_page(status), EVENT_SPEC, "https://x/")
+        assert len(items) == 10 and [(t["cap"], t["items"], t["total"]) for t in st.truncated] == [("short_of_total", 10, 30)]
+    items, st = plans.run_plan(plan, offset_api(total=25), EVENT_SPEC, "https://x/")        # all read: complete
+    assert len(items) == 25 and st.truncated == []
+
+    allev = [ev(i) for i in range(30)]
+    del allev[17]                                    # a live list drifted by one item while it was paged
+    drift = FakeHTTP({("GET", "https://api.x/events"): lambda q, b, h: (200, json.dumps(
+        {"total": 30, "data": allev[int(q.get("offset", 0)):int(q.get("offset", 0)) + 10]}))})
+    items, st = plans.run_plan(plan, drift, EVENT_SPEC, "https://x/")
+    assert len(items) == 29 and st.truncated == []                                          # tolerated, not a failure
+    items, st = plans.run_plan(page_plan(mode="offset", start=0, step=10, max_pages=2, stop={"total_path": "total"}),
+                               offset_api(total=100), EVENT_SPEC, "https://x/")
+    assert [t["cap"] for t in st.truncated] == ["max_pages"]                                # a cap is not a short read
+
+
+def test_an_empty_first_page_that_still_reports_a_total_is_incomplete_not_an_empty_site():
+    """records renamed, or the data moved: the API still says total=30 but the items path finds none."""
+    plan = page_plan(mode="offset", start=0, step=10, stop={"total_path": "total"})
+    changed = FakeHTTP({("GET", "https://api.x/events"): lambda q, b, h: (200, json.dumps({"total": 30, "rows": []}))})
+    items, st = plans.run_plan(plan, changed, EVENT_SPEC, "https://x/")
+    assert items == [] and [(t["cap"], t["items"], t["total"]) for t in st.truncated] == [("short_of_total", 0, 30)]
+    empty = FakeHTTP({("GET", "https://api.x/events"): lambda q, b, h: (200, json.dumps({"total": 0, "data": []}))})
+    items, st = plans.run_plan(plan, empty, EVENT_SPEC, "https://x/")                     # a real empty site: total 0
+    assert items == [] and st.truncated == []
+
+
+def test_a_4xx_after_the_last_page_is_how_some_apis_end_the_list():
+    plan = page_plan(mode="offset", start=0, step=10)
+    items, st = plans.run_plan(plan, _api_failing_after_first_page(404), EVENT_SPEC, "https://x/")
+    assert len(items) == 10 and st.truncated == []
+
+
+def _image_api(rows):
+    return FakeHTTP({("GET", "https://api.x/events"): lambda q, b, h: (200, json.dumps({"data": rows}))})
+
+
+def _image_plan(**extra):
+    return {"plan_version": 1, "steps": [{"id": "list", "type": "request", "url": "https://api.x/events", "items": {"json": "data"}}],
+            "mapping": {"name": "title", "start_time": "date", "image": "img"}, **extra}
+
+
+def test_a_default_fills_a_field_the_item_has_none_of_after_stand_in_images_are_dropped():
+    logo = "https://cdn.x/site-logo.png"
+    rows = [{"title": "A", "date": "2099-01-01", "img": "https://cdn.x/a.jpg"},
+            {"title": "B", "date": "2099-01-02", "img": ""},
+            {"title": "C", "date": "2099-01-03"},
+            {"title": "D", "date": "2099-01-04", "img": "https://cdn.x/Square-logo.png"}]     # named like a stand-in: dropped
+    items, _ = plans.run_plan(_image_plan(defaults={"image": logo}), _image_api(rows), EVENT_SPEC, "https://x/")
+    assert [i["image"] for i in items] == ["https://cdn.x/a.jpg", logo, logo, logo]
+    items, _ = plans.run_plan(_image_plan(), _image_api(rows), EVENT_SPEC, "https://x/")      # without it: stays empty
+    assert [i.get("image") for i in items] == ["https://cdn.x/a.jpg", None, None, None]
+
+
+@pytest.mark.parametrize("bad", [5, ["x"], {"image": ""}, {"image": 3}])
+def test_defaults_must_be_field_names_with_text_values(bad):
+    with pytest.raises(plans.PlanError, match="defaults"):
+        plans.validate(_image_plan(defaults=bad))
+
+
 def test_cursor_paging():
     pages = {"": ("c2", [ev(1), ev(2)]), "c2": ("c3", [ev(3)]), "c3": (None, [ev(4)])}
 

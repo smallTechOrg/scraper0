@@ -63,6 +63,8 @@ MAX_REQUESTS = 300        # per plan run
 MAX_PAGES = 200           # per paginated step
 MAX_ITEMS = 5000          # per step
 MAX_FOR_EACH = 120        # detail requests per for_each step
+SHORT_TOLERANCE_ITEMS = 2     # a paged live list drifts by an item or two between pages ...
+SHORT_TOLERANCE_SHARE = 0.1   # ... or up to this share of a long one: reading fewer than the API's total by more fails
 MAX_SWEEPS = 3            # passes over a paged list whose order is unstable (paginate.unstable_order)
 
 
@@ -94,6 +96,9 @@ def validate(plan: dict) -> dict:
     steps = plan.get("steps")
     if not isinstance(steps, list) or not steps:
         raise PlanError("a plan needs at least one step")
+    d = plan.get("defaults")
+    if d is not None and (not isinstance(d, dict) or not all(isinstance(k, str) and isinstance(v, str) and v for k, v in d.items())):
+        raise PlanError("defaults must be an object of field name to a non-empty text value")
     ids: list[str] = []
     gotos: list[tuple[str, str]] = []
     for i, st in enumerate(steps):
@@ -481,16 +486,23 @@ class Runner:
                     if mode == "cursor" and n > 0:
                         break
                     raise
-                except PlanError:
+                except PlanError as e:
                     if n == 0 and sweep == 0:
                         raise
                     if self.stats.requests >= max_requests:
                         self._truncated(step, "max_requests", len(out), total)
+                    elif re.search(r"no response|HTTP (429|5\d\d)", str(e)):
+                        # a transient failure: the list is incomplete. (A 4xx past the last page is how some APIs end.)
+                        self._truncated(step, "page_failed", len(out), total)
                     log.info("plan_page_failed", step=step["id"], page=n + 1)
                     break
                 if n == 0 and sweep == 0:
                     self._capture(step, res, ctx)
                 got, data = self._items(step, url, res)
+                if not got and stop.get("total_path") and isinstance(data, (dict, list)):
+                    t = lookup_path(data, stop["total_path"])      # an empty page that still reports a total: the
+                    if isinstance(t, (int, float, str)) and str(t).isdigit():     # response changed shape, not "no events"
+                        total = int(t)
                 keys = {json.dumps(r.raw, sort_keys=True, default=str)[:400] for r in got}
                 if not got or (prev_keys is not None and keys == prev_keys):     # empty, or the param was ignored
                     break
@@ -535,6 +547,12 @@ class Runner:
             if sweeps > 1 and (total is None or len(out) >= total or (sweep > 0 and len(out) == before)
                                or len(out) >= max_items):
                 break
+        if (total is not None and total - len(out) > max(SHORT_TOLERANCE_ITEMS, SHORT_TOLERANCE_SHARE * total)
+                and not any(t["step"] == step["id"] for t in self.stats.truncated)):
+            # the API said how many there are and clearly fewer were read, whatever ended the paging (a 403, a 404, an
+            # empty page): the list is incomplete. A live list drifts by an item or two while it is paged, so a small
+            # shortfall is not this. (A cap that was hit is already recorded above and is not this either.)
+            self._truncated(step, "short_of_total", len(out), total)
         if pg.get("unstable_order"):
             self.stats.paging[step["id"]] = {"unique": len(out), "total": total, "sweeps": used}
         return out[:max_items]
@@ -691,7 +709,12 @@ class Runner:
             raise failed
         self.stats.items = len(records)
         from scraper0.core.json_extract import drop_placeholder_images
-        return drop_placeholder_images(self._entities(plan, spec, records, tables, seed), plan.get("placeholders"))
+        items = drop_placeholder_images(self._entities(plan, spec, records, tables, seed), plan.get("placeholders"))
+        for name, value in (plan.get("defaults") or {}).items():      # after the stand-ins went: an item with none gets this
+            for item in items:
+                if item.get(name) in (None, ""):
+                    item[name] = value
+        return items
 
     def _run_steps(self, plan: dict, ctx: dict) -> tuple[list[Record], dict]:
         steps = plan["steps"]

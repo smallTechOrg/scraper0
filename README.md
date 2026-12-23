@@ -2,7 +2,7 @@
 
 Turn the websites you rely on into structured data. scraper0 is a multi-tenant scraping service built around
 **onboarded sites and locked actions**: an admin onboards a site, scraper0 learns an action on it once (with AI only
-where it must) or runs a reviewed code connector, the admin checks the preview and locks it, and every read after that
+where it must), the admin checks the preview and locks it, and every read after that
 runs the locked version's **plan**, a recipe stored as data, without AI. hashtaglocal is the first tenant.
 
 ## What it does
@@ -14,7 +14,7 @@ runs the locked version's **plan**, a recipe stored as data, without AI. hashtag
 | **JavaScript and search-API sites** | Pages that are empty until scripts run are rendered in headless Chromium, and every call the page makes (GET or POST, any host) is captured. The one holding the entity is mapped, replayed without the browser, and its paging, tokens and date filters are confirmed by replay. |
 | **Plans** | What was learned is stored as a plan ([spec/recipes.md](spec/recipes.md)): request, paging, detail pages, lookups, retries, expectations, fallbacks. A locked plan runs with no browser and no AI. AI can run only in steps that declare it, and is counted per step. |
 | **Sites and actions** | Onboard a site (shared by every tenant), learn or attach an action, lock a version: that is the contract callers use (`POST /v2/sites/{site}/actions/{action}/read`). Three failed refreshes mark an action broken; repair learns a new draft to lock. |
-| **Code connectors** | TEAMEVEREST, MYBHARATGOVIN, IVOLUNTEERIN (events), seeded as locked code actions. |
+| **Shipped event recipes** | teameverest.ngo, mybharat.gov.in and ivolunteer.in (events) ship as learned recipes in `site_plans/`, locked at startup. No code connector stands behind them. |
 | **Action plans** | Lookups and writes as data, run in a browser: login with session reuse, AI-read captcha, forms, one commit step, verify. SmartOne BLR (BBMP complaints: `track_issue`, `report_issue`) ships as plans, seeded as drafts for an admin to lock. |
 | **Local runner** | For sites that cannot be reached or acted on from the cloud: a person pairs their machine (`scraper0 agent`), and a locked local action called with `run_as` renders in a dedicated Chrome profile there. No AI runs on the machine, and its cookies never leave it ([spec/local-runner.md](spec/local-runner.md)). |
 | **Jobs** | History of every learn, refresh and write, with live progress over SSE and cancel; Cloud Tasks on Cloud Run. |
@@ -209,7 +209,7 @@ src/scraper0/
   core/         plans (schema + runner), plan_learn, crawler (learning only), recipes (layout rules),
                 json_extract (JSON mapping), fetch (SSRF/robots), render (headless Chromium), llm, signed_urls
   events/       event engine, extractors, classify, dedupe
-  connectors/   site connectors (base.py = the contract)
+  connectors/   the connector contract (base.py); no site connector remains
   db/           SQLAlchemy models + session (capped pool)
 migrations/     Alembic (one baseline)
 frontend/       Next.js dashboard + landing page

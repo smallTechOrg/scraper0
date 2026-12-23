@@ -1,0 +1,336 @@
+{
+  "action": {
+    "entity": "event",
+    "input_schema": {
+      "properties": {
+        "freshness_hours": {
+          "default": 48,
+          "type": "number"
+        },
+        "options": {
+          "properties": {
+            "categories": {
+              "description": "the caller's category list",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "category_filter": {
+              "description": "extra context for the filter",
+              "type": "string"
+            },
+            "event_filter": {
+              "description": "AI relevance filter",
+              "type": "string"
+            },
+            "from": {
+              "description": "default: today (Asia/Kolkata)",
+              "format": "date",
+              "type": "string"
+            },
+            "include_online": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "timeout_s": {
+          "default": 60,
+          "maximum": 300,
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "kind": "read",
+    "mode": "list",
+    "name": "fetch_events",
+    "output_schema": {
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "ai_error": {
+          "type": "string"
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "health": {
+          "enum": [
+            "ok",
+            "broken"
+          ]
+        },
+        "items": {
+          "items": {
+            "properties": {
+              "data": {
+                "properties": {
+                  "address": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "category": {
+                    "description": "one of the caller's categories; null when none were sent",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "description": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "end_time": {
+                    "description": "ISO-8601 UTC",
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "image": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "is_online": {
+                    "type": "boolean"
+                  },
+                  "latitude": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "link": {
+                    "type": "string"
+                  },
+                  "longitude": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "organisation": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "price": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "source_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "start_time": {
+                    "description": "ISO-8601 UTC",
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "name",
+                  "start_time",
+                  "link"
+                ],
+                "type": "object"
+              },
+              "id": {
+                "pattern": "^itm_[0-9a-f]{24}$",
+                "type": "string"
+              },
+              "updated_at": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "refresh_job_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scraped_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "site_id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "seed_urls": [
+      "https://mybharat.gov.in"
+    ]
+  },
+  "format": "scraper0.recipe/1",
+  "implementation": {
+    "entity": "event",
+    "implementation": "learned",
+    "plans": [
+      {
+        "plan": {
+          "entity": "event",
+          "entry": {
+            "direct": "https://mybharat.gov.in/pages/events",
+            "navigate": [
+              {
+                "link": {
+                  "href_contains": [
+                    "/pages/events"
+                  ],
+                  "text": [
+                    "Volunteer for Bharat"
+                  ]
+                }
+              }
+            ],
+            "root": "https://mybharat.gov.in/"
+          },
+          "learned_by": "heuristic",
+          "link_base": "https://mybharat.gov.in/pages/events",
+          "link_template": "{event_link}",
+          "mapping": {
+            "address": {
+              "join": [
+                {
+                  "first_of": [
+                    "event_address",
+                    "event_address_1"
+                  ]
+                },
+                "district",
+                "state",
+                "nyf_event_pincode"
+              ],
+              "sep": ", "
+            },
+            "description": "description",
+            "end_time": [
+              "event_to_date",
+              "event_end_time"
+            ],
+            "image": {
+              "template": "https://cdn-prod.mybharats.in/events/{image_path}"
+            },
+            "name": "event_name",
+            "organisation": {
+              "first_of": [
+                "org_name",
+                "eventorganizer.0.name"
+              ]
+            },
+            "start_time": [
+              "event_from_date",
+              "event_start_time"
+            ]
+          },
+          "output": "list",
+          "plan_version": 1,
+          "steps": [
+            {
+              "body": {
+                "json": {
+                  "limit": 50,
+                  "page": "{page.value}",
+                  "query": {
+                    "bool": {
+                      "must": [
+                        {
+                          "term": {
+                            "type": "vo"
+                          }
+                        },
+                        {
+                          "range": {
+                            "event_from_date": {
+                              "gt": "{today}"
+                            }
+                          }
+                        }
+                      ],
+                      "should": []
+                    }
+                  },
+                  "sort": [
+                    {
+                      "event_from_date": {
+                        "order": "asc"
+                      }
+                    }
+                  ]
+                }
+              },
+              "headers": {
+                "accept": "application/json, text/plain, */*",
+                "accept-language": "en-IN",
+                "content-type": "application/json",
+                "origin": "https://mybharat.gov.in",
+                "referer": "https://mybharat.gov.in/"
+              },
+              "id": "list",
+              "items": {
+                "json": "records.*._source"
+              },
+              "method": "POST",
+              "paginate": {
+                "mode": "page",
+                "start": 1,
+                "stop": {
+                  "fewer_than": 50,
+                  "total_path": "total"
+                },
+                "type": "int"
+              },
+              "type": "request",
+              "url": "https://search-api-prod.mybharats.in/events"
+            }
+          ]
+        },
+        "seed": "https://mybharat.gov.in"
+      }
+    ],
+    "seed_urls": [
+      "https://mybharat.gov.in"
+    ]
+  },
+  "locked_at": null,
+  "locked_by": null,
+  "site": {
+    "base_url": "https://mybharat.gov.in",
+    "name": "mybharat.gov.in",
+    "site_id": "mybharat-gov-in"
+  },
+  "version": null
+}

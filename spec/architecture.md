@@ -13,9 +13,8 @@
                                                                             │ core/     plans · plan_learn · crawler · fetch ·│
                                                                             │           render · json_extract · llm           │
                                                                             │ events/   event engine, extractors, dedupe      │
-                                                                            │ connectors/ TEAMEVEREST MYBHARATGOVIN           │
-                                                                            │            IVOLUNTEERIN                         │
-                                                                            │ site_plans/ SmartOne BLR (action plans)         │
+                                                                            │ connectors/ the contract (no site connector)    │
+                                                                            │ site_plans/ event recipes, SmartOne BLR         │
                                                                             └──────────────┬─────────────────────────────────┘
                                                                                            │ ≤ 3 connections
                                                                        Cloud SQL (shared instance) · database `scraper0_<stage>`
@@ -65,7 +64,7 @@ Learning uses AI where it must. Running a locked plan doesn't; see [recipes.md](
    link patterns.
 4. **Run each plan cold,** with no browser and no AI. Its output is the version's preview.
 
-**Running:** a refresh runs the locked version's plans (`services/site_runs.py`), or its code connector. The
+**Running:** a refresh runs the locked version's plans (`services/site_runs.py`), or its code connector, if it has one. The
 results are upserted into `items`. Failures keep the stored items and count toward broken.
 
 ## AI

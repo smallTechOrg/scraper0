@@ -3,6 +3,8 @@ are the people with the Zer0 role admin for scraper0 (services/zer0_login.py); t
 Every step is idempotent."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import structlog
 from sqlalchemy import select
 
@@ -30,6 +32,26 @@ def migrate() -> None:
         command.upgrade(cfg, "head")
 
 
+SHIPPED_RECIPES_LOCK = 735002        # migrate() holds 735001
+
+
+@contextmanager
+def one_instance_at_a_time(key: int):
+    """On PostgreSQL hold an advisory lock, so that instances which start together run the step one after the other:
+    the second then finds the work done. (Without it, both read "still a code action" and each locks a version.)"""
+    engine = get_engine()
+    if engine.dialect.name != "postgresql":
+        yield
+        return
+    with engine.connect() as c:
+        c.exec_driver_sql(f"SELECT pg_advisory_lock({key})")
+        try:
+            yield
+        finally:
+            c.exec_driver_sql(f"SELECT pg_advisory_unlock({key})")
+            c.commit()
+
+
 def seed() -> None:
     from scraper0.services import ai as ai_svc
     st = get_settings()
@@ -40,8 +62,9 @@ def seed() -> None:
                                              "vision_model": st.bootstrap_router0_model, "api_key": key,
                                              "is_default": True})
             log.info("bootstrap_router0_provider_created")
-    from scraper0.services.sites import seed_code_actions
-    seed_code_actions()          # v2: connector actions as locked version 1
+    from scraper0.services.recipe_export import seed_shipped_recipes
+    with one_instance_at_a_time(SHIPPED_RECIPES_LOCK):
+        seed_shipped_recipes()   # the event sites as locked learned recipes (a leftover code connector is converted)
     from scraper0.services.sites import seed_plan_actions
     seed_plan_actions()          # shipped action plans as draft actions (an admin locks them)
 

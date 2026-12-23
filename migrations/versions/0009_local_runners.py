@@ -5,14 +5,14 @@
   existing rows and for cloud jobs, and the index ix_jobs_runner_queue the claim query uses;
 - `site_actions` gains run_on (`cloud` | `local`); every existing action is `cloud`.
 
-Revision ID: 0005
-Revises: 0004
+Revision ID: 0009
+Revises: 0008
 """
 import sqlalchemy as sa
 from alembic import op
 
-revision = '0005'
-down_revision = '0004'
+revision = '0009'
+down_revision = '0008'
 branch_labels = None
 depends_on = None
 

@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from scraper0 import __version__
-from scraper0.api import (routes_admin, routes_auth, routes_jobs, routes_public, routes_runner, routes_tenant,
+from scraper0.api import (mcp, routes_admin, routes_auth, routes_jobs, routes_public, routes_runner, routes_tenant,
                           routes_v2)
 from scraper0.api.deps import APIError, error_response, require_internal
 from scraper0.config import get_settings
@@ -55,7 +55,7 @@ def create_app(run_startup: bool = True) -> FastAPI:
         # that hand out a job (runner_claimed). A claim that is refused or crashes is logged like any request.
         claim_poll = (request.method == "POST" and request.url.path == "/v1/runner/claim"
                       and resp.status_code == 200)
-        if request.url.path != "/api/health" and not claim_poll:
+        if request.url.path not in ("/api/health", "/health") and not claim_poll:
             log.info("http", method=request.method, path=request.url.path, status=resp.status_code,
                      ms=int((time.monotonic() - t) * 1000), request_id=rid)
         resp.headers["x-request-id"] = rid
@@ -79,7 +79,7 @@ def create_app(run_startup: bool = True) -> FastAPI:
         log.exception("unhandled", path=request.url.path)
         return error_response(500, "internal_error", "internal error")
 
-    for r in (routes_public, routes_auth, routes_tenant, routes_jobs, routes_admin, routes_v2, routes_runner):
+    for r in (routes_public, routes_auth, routes_tenant, routes_jobs, routes_admin, routes_v2, routes_runner, mcp):
         app.include_router(r.router)
 
     @app.post("/internal/jobs/{job_id}/run")

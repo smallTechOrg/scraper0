@@ -5,7 +5,7 @@ Working notes on how the current system behaves and why. The contracts are in `s
 ## Model
 
 - **Onboarding is the only way in.** Sites → actions → versions → lock. Callers use `site_id` + action only.
-  Learned actions are reads of the built-in `event` entity. Writes are code connectors (BBMP).
+  Learned actions are reads of the built-in `event` entity. The event sites (teameverest.ngo, mybharat.gov.in, ivolunteer.in) ship as learned recipes in `site_plans/`; no site runs as code.
 - **One recipe format: plans** ([spec/recipes.md](spec/recipes.md)), frozen into each version. Learning uses a crawler
   with in-memory scratch knowledge for that run only: layout rules, link hints, page cache. Nothing learned outlives
   the run except the plan.
@@ -21,8 +21,13 @@ Working notes on how the current system behaves and why. The contracts are in `s
 
 - **The preview is a cold run.** A learn ends by running its plans with no browser and no AI. The preview is that
   output, so a draft shows exactly what refreshes will produce. If that run yields nothing, the version is `broken`.
-- **Failures:** a failed refresh (a step error, a failed `expect`, 0 items after a run that had items) keeps the
-  stored items and counts toward `consecutive_failures`. After 3 the action is `broken`, and a repair learns a
+- **Failures:** a failed refresh (a step error, a failed `expect`) keeps the
+  stored items and counts toward `consecutive_failures`. A run whose events have all ended, or that finds nothing usable after the
+  list step passed, is a success: the stored items it no longer sees drop out of reads. A recipe whose list step
+  has `expect.min_items` fails when the list itself is empty; the three shipped event recipes do not have it, so a
+  site with no events is an empty success for them. A paged list
+  that ends short of the API's reported total (a 403, an empty page) fails as incomplete, unless it is within an item
+  or two (or 10%), which a live list drifts by while it is paged. After 3 the action is `broken`, and a repair learns a
   new draft for an admin to lock.
 - **Server-rendered sites:** the plan's link patterns come from the detail pages that produced items while learning.
   `entry.navigate` records the home-page link to the list page, so a moved list page is found again (the run stats
@@ -35,9 +40,26 @@ Working notes on how the current system behaves and why. The contracts are in `s
   the job already claimed. Background jobs therefore get about 60 min.
 - **Captcha:** the vision AI reads it (`core/captcha.py`); a plan's captcha step sets the prompt, the image cleanup
   and which characters to keep. EasyOCR was removed with the BBMP connector (2026-12-03): it was never enabled.
-- **Code connectors** still contain their own optional AI filter (`event_filter`/`category_filter` in connector input).
-  v2 reads never pass a filter to them (filtering happens per tenant at read time), so a code action's refresh makes no
-  AI calls.
+- **Shipped event recipes (SMA-227).** The three event sites were code connectors; their `fetch_events` is now a recipe
+  scraper0 learned itself (staging, 2026-11-28, checked by an admin), kept in `site_plans/<site>/fetch_events.json`.
+  `seed_shipped_recipes` locks it on a fresh database and converts a leftover code action in place (same action row, so
+  item ids hold), once; after that the action is the admins'. Migration `0006` deletes the experimental
+  `fetch_events_learned` actions. The recipes are slower than the connectors were (the first refresh of teameverest.ngo
+  takes about a minute: it reads up to 60 event pages, one second apart). Differences from the connectors, checked on
+  staging 2026-12-17 (same minute, same site data):
+  - MyBharat: 102 to 113 events against 104 for the connector (the numbers move with the day). The recipe asks only for
+    Upcoming events (`event_from_date > today`); the connector also read the Ongoing tab. A default read returns events
+    starting today or later, so Ongoing events that started earlier never reached callers with either; events starting
+    *today* are the one case not proven equal. Addresses are built like the old code (address or address_1, district,
+    state, pincode). The old fallbacks for a missing organiser or link are not needed on today's data (0 of 135 records).
+  - iVolunteer: 20 against 20. The recipe reads the first result page only (50 of 55 events), has no `end_time` (the
+    endpoint it learned does not send `endDate`). An event without an image of its own gets the site's logo, as the
+    connector gave it: the engine drops an image repeated across items as a stand-in, so the recipe carries
+    `"defaults": {"image": <the logo>}`, applied after that (migration `0007` adds it to an action that had already
+    converted). It stores no coordinates, like
+    the connector: the learned mapping read the single `"lat,lon"` string into both fields and stored a wrong number in
+    each, so the mapping was removed. `LocationType: Virtual` now means online (a boolean field reads "virtual" and
+    "online" as true).
 
 ## Schema
 
@@ -52,7 +74,13 @@ verified against Zer0's JWKS, then scraper0's own `s0_session`. No passwords, no
 platform admins are the people with the Zer0 role `admin` for scraper0 (synced at every sign-in), `editor` keeps the
 person's scraper0 tenant memberships, `viewer` is read-only. Migration `0003_zer0_sign_in` cleared every password hash,
 ended every session and turned pending invites into memberships; users are linked to Zer0 by verified email at their
-first sign-in. Unlike the other agents, scraper0 has no MCP server for Zer0 yet.
+first sign-in. Migration `0005_drop_password_hash` dropped the unused `users.password_hash` column.
+
+## MCP for Zer0
+
+`POST /mcp` (api/mcp.py, tools in services/mcp_tools.py; spec/api.md "MCP for Zer0"): bearer `SCRAPER0_MCP_TOKEN` plus a
+verified `X-Zer0-Identity` on every tool call, read tools only. Job inputs are never returned: they can hold encrypted
+portal logins and complaint payloads.
 
 ## AI: router0 only
 
@@ -250,7 +278,7 @@ slices, gate and human test: `spec/roadmap.md` "Phase 3"; sales0's contract: `sp
 - **Short links:** LinkedIn's "Copy link to post" now copies `lnkd.in/p/…`; the runner never follows it (no
   off-site request from the person's machine) and returns it in `raw_card.copied_url` for sales0 to resolve.
 - **Old agents** are refused level-2 plans at claim (`runner_outdated`), so no checkout can run a LinkedIn plan
-  while ignoring its pace and safety rules. Migration `0007_page_budget`.
+  while ignoring its pace and safety rules. Migration `0011_page_budget`.
 
 ## Local runner: Phase 5 (content0) re-scoped to scheduled posts (2026-12-23, SMA-187)
 
@@ -337,3 +365,7 @@ A96; `spec/roadmap.md` "Phase 5" test lists.
 - `search_posts` ("looking for AI trainer", past-month, max_posts 5, 2 permalinks), `recent_activity` (a profile and a company) and `company_page_text` (microsoft) all worked first time on a real signed-in account: real posts with author, headline, time and text; 1 page load per call; no `li_at`/`JSESSIONID`/`ajax:`/csrf/`bcookie` in any stored job. The sales0-ported collector (structure anchors, not classes) held up where Phase 2's from-knowledge selectors had not.
 - Every "Copy link to post" capture was an `lnkd.in/p/…` short link. Resolving it adds `rcm=<sharer member id>` in the query: sales0 must keep the path only.
 - `recent_activity` on a company page includes reposts by others (e.g. an executive's post); sales0's own-posts filter handles that, as documented.
+
+## 2026-12-23 — merge of main into the runner branch (root session)
+- main had moved on (#33 MCP server, #35 learned-recipes-only event sites, #36 calendar-relative test dates, #37 iVolunteer logo) and added its own migrations 0005–0008 while this branch had 0005–0007. Revision ids collided, so this branch's migrations were renumbered **0009_local_runners → 0010_local_plans → 0011_page_budget**, chained after main's 0008 (production is at 0008). Spec references were renamed; older text that says "revises 0004/0005/0006" means the previous migration in this chain.
+- Conflicts: `api/app.py` (both the MCP router + `/health` and the runner routes + claim-poll logging kept) and `tests/test_api.py` (main's calendar-relative dates taken).
