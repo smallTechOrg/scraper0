@@ -23,6 +23,13 @@ from scraper0.agent.client import AgentAuthError, AgentClient, AgentError, JobGo
 from scraper0.core.render import CapturedRequest, RenderResult
 
 
+# Windows has no mode bits: a folder in the person's profile is private by its access list
+posix_only = pytest.mark.skipif(os.name != "posix", reason="file modes")
+FILE_MODE, DIR_MODE = (0o600, 0o700) if os.name == "posix" else (0o666, 0o777)
+# the venv's python.exe starts the real one as a child, which would count twice in the process tests
+PYTHON = getattr(sys, "_base_executable", sys.executable)
+
+
 def assert_running(pid: int) -> None:
     from scraper0.agent import browser as browser_mod        # not os.kill(pid, 0): on Windows that sends Ctrl-C
     assert pid in {row[0] for row in browser_mod._processes()}
@@ -94,16 +101,17 @@ def test_store_writes_private_files_and_reads_them_back(home):
     assert store.load(home) is None                                   # not paired: no file, and nothing created
     cfg = {"server_url": BASE_URL, "runner_id": "r1", "token": TOKEN, "name": "m"}
     path = store.save(home, cfg)
-    assert path == home / "config.json" and mode(path) == 0o600 and mode(home) == 0o700
+    assert path == home / "config.json" and mode(path) == FILE_MODE and mode(home) == DIR_MODE
     assert store.load(home) == cfg
-    assert mode(store.profile_dir(home)) == 0o700 and store.profile_dir(home) == home / "chrome-profile"
+    assert mode(store.profile_dir(home)) == DIR_MODE and store.profile_dir(home) == home / "chrome-profile"
     store.save(home, dict(cfg, name="renamed"))                       # replaced through a temp file: none left behind
-    assert store.load(home)["name"] == "renamed" and mode(path) == 0o600
+    assert store.load(home)["name"] == "renamed" and mode(path) == FILE_MODE
     assert sorted(p.name for p in home.iterdir()) == ["chrome-profile", "config.json"]
     assert store.delete(home) is True and store.delete(home) is False and store.load(home) is None
     assert (home / "chrome-profile").is_dir()                         # the profile is kept
 
 
+@posix_only
 def test_store_never_changes_a_directory_it_did_not_create(home):
     home.mkdir()
     for loose in (0o755, 0o750, 0o705, 0o777):
@@ -128,6 +136,7 @@ def test_store_never_changes_a_directory_it_did_not_create(home):
     assert not (home / "not-there").exists()
 
 
+@posix_only
 def test_a_created_home_is_private_whatever_the_umask(tmp_path):
     old = os.umask(0o002)
     try:
@@ -137,6 +146,7 @@ def test_a_created_home_is_private_whatever_the_umask(tmp_path):
     assert mode(made) == 0o700 and mode(made.parent) == 0o700
 
 
+@posix_only
 def test_pair_and_run_refuse_a_loose_existing_home_before_anything_is_sent(cli, server, home):
     home.mkdir()
     os.chmod(home, 0o755)
@@ -153,6 +163,7 @@ def test_pair_and_run_refuse_a_loose_existing_home_before_anything_is_sent(cli, 
     assert mode(home) == 0o755 and not (home / "chrome-profile").exists()
 
 
+@posix_only
 def test_store_refuses_a_readable_token(home):
     path = store.save(home, {"server_url": BASE_URL, "token": TOKEN})
     assert mode(home) == 0o700
@@ -188,7 +199,7 @@ def test_pair_writes_the_config_and_prints_who_it_is_paired_as(cli, server, home
     code, out, err = cli("pair", "k7m2q-9xptd", "--server", BASE_URL + "/", "--name", "Asha's MacBook")
     assert code == 0, err
     cfg = json.loads((home / "config.json").read_text())
-    assert mode(home / "config.json") == 0o600 and mode(home) == 0o700
+    assert mode(home / "config.json") == FILE_MODE and mode(home) == DIR_MODE
     assert cfg["server_url"] == BASE_URL and cfg["token"] == TOKEN and cfg["runner_id"] == "r1"
     assert cfg["name"] == "Asha's MacBook" and cfg["tenant"] == runner_fake.TENANT and cfg["account"] == ACCOUNT
     assert datetime.fromisoformat(cfg["paired_at"]).tzinfo is not None
@@ -262,9 +273,10 @@ def test_status_exit_codes(cli, server, home):
     code, _, err = cli("status")
     assert code == 2 and "invalid_runner_token" in err and TOKEN not in err
 
-    os.chmod(home / "config.json", 0o644)
-    code, _, err = cli("status")
-    assert code == 1 and "chmod 600" in err
+    if os.name == "posix":
+        os.chmod(home / "config.json", 0o644)
+        code, _, err = cli("status")
+        assert code == 1 and "chmod 600" in err
 
 
 def test_unpair_revokes_on_the_server_and_keeps_the_profile(cli, server, home):
@@ -1126,8 +1138,8 @@ def test_only_this_process_s_browsers_on_the_profile_are_killed_and_a_stale_lock
     profile.mkdir()
     other.mkdir()
     sleeper = "import time; time.sleep(60)"
-    ours = subprocess.Popen([sys.executable, "-c", sleeper, f"--user-data-dir={profile}", "--other-flag"])
-    near = subprocess.Popen([sys.executable, "-c", sleeper, f"--user-data-dir={other}"])       # another profile
+    ours = subprocess.Popen([PYTHON, "-c", sleeper, f"--user-data-dir={profile}", "--other-flag"])
+    near = subprocess.Popen([PYTHON, "-c", sleeper, f"--user-data-dir={other}"])       # another profile
     os.symlink("host-12345", profile / "SingletonLock")               # dangling, as a killed Chrome leaves it
     (profile / "SingletonCookie").write_text("x")
     (profile / "Default").mkdir()
@@ -1154,12 +1166,12 @@ def test_the_driver_is_killed_only_while_it_is_still_this_process_s_playwright_c
     """The driver's pid is recorded at launch; by the time of the kill it can belong to another process."""
     from scraper0.agent import browser as browser_mod
     sleeper = "import time; time.sleep(60)"
-    driver = subprocess.Popen([sys.executable, "-c", sleeper, "/x/playwright/driver/node", "run-driver"])
-    plain = subprocess.Popen([sys.executable, "-c", sleeper, "something-else"])       # our child, not a driver
+    driver = subprocess.Popen([PYTHON, "-c", sleeper, "/x/playwright/driver/node", "run-driver"])
+    plain = subprocess.Popen([PYTHON, "-c", sleeper, "something-else"])       # our child, not a driver
     # a driver-looking process that is not our child: started by an intermediate process that exits at once
     spawn = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', "
              "'/x/playwright/driver/node'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)")
-    foreign = int(subprocess.run([sys.executable, "-c", spawn], capture_output=True, text=True, timeout=30).stdout)
+    foreign = int(subprocess.run([PYTHON, "-c", spawn], capture_output=True, text=True, timeout=30).stdout)
     try:
         deadline = time.monotonic() + 10
         while not browser_mod.is_own_driver(driver.pid) and time.monotonic() < deadline:
@@ -1194,8 +1206,8 @@ def test_a_browser_another_process_started_on_the_profile_is_left_alone(tmp_path
     profile.mkdir()
     # started by an intermediate process that exits at once: not a descendant of this one any more
     spawn = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', "
-             f"'--user-data-dir={profile}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)")
-    pid = int(subprocess.run([sys.executable, "-c", spawn], capture_output=True, text=True, timeout=30).stdout)
+             f"{f'--user-data-dir={profile}'!r}], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid)")
+    pid = int(subprocess.run([PYTHON, "-c", spawn], capture_output=True, text=True, timeout=30).stdout)
     try:
         deadline = time.monotonic() + 10
         while pid not in browser_mod.profile_pids(profile) and time.monotonic() < deadline:
