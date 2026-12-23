@@ -4,6 +4,7 @@ Offline: the real agent loop against `runner_fake` with a fake browser that call
 handshake) and then "clicks"; the client's handshake and reports; `check_plan_job` for `site_write` jobs;
 `evidence.scrub_capture` and `evidence.capture` on a fake page; and `LocalBrowser._run_plan` with a fake
 `ActionRunner` (no Chrome is started). Never a real website."""
+import os
 import base64
 import copy
 import json
@@ -685,7 +686,8 @@ def test_download_image_is_guarded_typed_capped_and_kept_under_home_tmp(images, 
     path, ctype = b.download_image(images.url + "/hop")
     assert ctype == "image/png"
     assert path.startswith(str(tmp_path / "home" / "tmp")) and path.endswith(".png")
-    assert (tmp_path / "home" / "tmp").stat().st_mode & 0o777 == 0o700
+    if os.name == "posix":
+        assert (tmp_path / "home" / "tmp").stat().st_mode & 0o777 == 0o700
     assert open(path, "rb").read().startswith(b"\x89PNG")
     assert all("cookie" not in {k.lower() for k in h} and "authorization" not in {k.lower() for k in h}
                for h in images.seen)
@@ -696,7 +698,7 @@ def test_download_image_is_guarded_typed_capped_and_kept_under_home_tmp(images, 
     with pytest.raises(PlanError) as e:
         b.download_image(images.url + "/big.png", max_bytes=1000)
     assert "over" in str(e.value)
-    assert sorted(p.name for p in (tmp_path / "home" / "tmp").iterdir()) == [path.rsplit("/", 1)[1]]
+    assert sorted(p.name for p in (tmp_path / "home" / "tmp").iterdir()) == [os.path.basename(path)]
     b._forget_downloads()                           # the run's end
     assert list((tmp_path / "home" / "tmp").iterdir()) == []
     blocked = LocalBrowser(tmp_path / "home2" / "profile", allow=lambda _u: False)     # no --allow-host

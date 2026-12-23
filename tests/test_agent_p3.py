@@ -745,6 +745,7 @@ def test_a_real_run_stops_on_should_stop_during_a_collector_that_emits_no_note(t
     def collect(env):                     # one note-less wait, like the content wait or the permalink phase
         env.publish({"posts": [{"text": "read before the cancel"}]})
         seen["t0"] = time.monotonic()
+        timer.start()                     # from here: a cold browser start may take longer than the timer
         while time.monotonic() - seen["t0"] < 30:
             env.wait_ms(200)
             env.latch()
@@ -762,21 +763,19 @@ def test_a_real_run_stops_on_should_stop_during_a_collector_that_emits_no_note(t
                        "selectors": {}}],
             "output": {"posts": {"from": "vars.feed.posts", "type": "list"},
                        "loads": {"from": "usage.page_loads", "type": "int"}}}
+    timer = threading.Timer(1.5, stop.set)            # the heartbeat thread learns of the cancel
     try:
-        timer = threading.Timer(1.5, stop.set)        # the heartbeat thread learns of the cancel
-        timer.start()
-        t0 = time.monotonic()
         with pytest.raises(RenderError) as e:
             b.run_plan(plan, {}, pages.url, timeout_s=60, progress=lambda m, d=None: notes.append(m),
                        should_stop=stop.is_set)
-        took = time.monotonic() - t0
+        took = time.monotonic() - seen["t0"]
     finally:
         timer.cancel()
         collectors.unregister("test_silent")
         b.close()
         pages.stop()
     assert e.value.code == "cancelled"
-    assert took < 8 and time.monotonic() - seen["t0"] < 30
+    assert took < 8
     assert e.value.partial == {"posts": [{"text": "read before the cancel"}], "loads": 1}
     assert e.value.usage["page_loads"] == 1
     assert notes == []                                # the collector sent no note: should_stop alone stopped it

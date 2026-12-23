@@ -520,8 +520,8 @@ belongs to the thread that started it, so `LocalBrowser` runs it on its own work
      at all is running on the profile;
   4. the next `start` or `render` call starts a fresh worker and a new window on the same profile.
 
-  `close()` asks the worker to stop, waits 8 s, then takes the same path. Process discovery uses `ps`; where it
-  is missing (Windows, best effort) nothing is killed and no lock file is removed.
+  `close()` asks the worker to stop, waits 8 s, then takes the same path. Process discovery uses `ps`, and
+  `psutil` on Windows; when neither answers, nothing is killed and no lock file is removed.
 - **A dropped connection is a missed beat, not a failed job.** The first `progress` call after a claim
   ("rendering …") and every heartbeat are beats: when one fails with a network error or any error answer other
   than the two below, the agent goes on. For the first call it prints `agent_retry at=progress` and renders
@@ -2804,7 +2804,7 @@ create and manage posts; nothing is published, ever):
 
 > **Assumed (A13):** Any tenant member (not a read-only viewer) can pair their own runner; every member sees the tenant's runners; the owner, a tenant admin or a platform admin revokes. A platform admin acting in a tenant through `X-Tenant` can pair and use their own runner there without a membership row, as they can do everything else in that tenant. As for all shared actions today, any tenant admin can create and lock a render action.
 
-> **Assumed (A14):** The agent ships inside this Python package and is run from a checkout (`uv run scraper0 agent …`) or `uv tool install`; macOS and Linux are supported, Windows is best effort. A slim installer or tray app comes later.
+> **Assumed (A14):** The agent ships inside this Python package and is run from a checkout (`uv run scraper0 agent …`) or `uv tool install`; macOS, Linux and Windows are supported (CI runs the agent's tests on Windows). A slim installer or tray app comes later.
 
 > **Assumed (A15):** The runner drives the installed Google Chrome (Playwright channel `chrome`) with a visible window, falls back to Playwright's Chromium, and runs one job at a time.
 

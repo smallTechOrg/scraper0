@@ -1,0 +1,34 @@
+# The local runner (scraper0 agent) on Windows: its unit tests, then its browser tests in a real Chromium.
+# ci.yml covers Linux. Separate from ci.yml, which the deploys wait for: the server never runs on Windows.
+name: runner
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - src/scraper0/agent/**
+      - src/scraper0/core/**
+      - src/scraper0/site_plans/**
+      - tests/**
+      - pyproject.toml
+      - uv.lock
+      - .github/workflows/runner.yml
+  pull_request:
+    paths: *paths
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with: { version: "0.9.7" }
+      - run: uv python install 3.12
+      - run: uv sync --frozen
+      - run: uv run playwright install chromium
+      - run: uv run pytest -q tests/test_agent*.py tests/test_local_*.py
+      - if: success() || failure()
+        run: >-
+          uv run pytest -q -m browser tests/test_agent*.py tests/test_local_*browser.py
+          tests/test_feed_posts_browser.py tests/test_linkedin_*browser.py

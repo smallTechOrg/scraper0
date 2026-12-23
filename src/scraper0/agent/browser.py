@@ -314,7 +314,9 @@ def _host_port(url: str) -> str:
 # ------------------------------------------------------------------ processes (the kill path)
 
 def _processes() -> list[tuple[int, int, str]]:
-    """(pid, parent pid, command line) of every process, or [] where `ps` is not there (Windows: best effort)."""
+    """(pid, parent pid, command line) of every process, or [] when they cannot be listed."""
+    if os.name == "nt":
+        return _windows_processes()
     try:
         out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True,
                              timeout=10, check=False).stdout
@@ -325,6 +327,26 @@ def _processes() -> list[tuple[int, int, str]]:
         parts = line.split(None, 2)
         if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
             rows.append((int(parts[0]), int(parts[1]), parts[2]))
+    return rows
+
+
+def _windows_processes() -> list[tuple[int, int, str]]:
+    """`_processes` on Windows, which has no `ps`. A process keeps its parent's pid there after the parent ended, and
+    Windows gives pids out again: a "parent" that started after its child is another process, so that row gets
+    parent 0 and the kill path never takes a stranger for one of ours. A process of another user has no readable
+    command line: it is listed with an empty one."""
+    try:
+        import psutil
+        found = {}
+        for proc in psutil.process_iter(["pid", "ppid", "cmdline", "create_time"]):
+            i = proc.info
+            found[i["pid"]] = (i["ppid"] or 0, " ".join(i["cmdline"] or []), i["create_time"] or 0.0)
+    except Exception:  # noqa: BLE001
+        return []
+    rows = []
+    for pid, (ppid, cmd, born) in found.items():
+        parent = found.get(ppid)
+        rows.append((pid, ppid if parent is not None and parent[2] <= born else 0, cmd))
     return rows
 
 
@@ -348,7 +370,14 @@ _PRIVATE_ALIASES = ("/tmp", "/var", "/etc")
 
 def _spellings(path: str) -> set[str]:
     """The ways a command line can name the directory `path`: as written, resolved, and with or without macOS's
-    `/private` prefix."""
+    `/private` prefix. On Windows, where case and the slash's direction do not matter, in one normal form."""
+    if os.name == "nt":
+        out = {os.path.normcase(os.path.normpath(path))}
+        try:
+            out.add(os.path.normcase(os.path.realpath(path)))       # also turns an 8.3 name into the long one
+        except (OSError, ValueError):
+            pass
+        return out
     out = {path.rstrip("/") or "/"}
     try:
         out.add(os.path.realpath(path))
