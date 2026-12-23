@@ -21,10 +21,18 @@ new IntersectionObserver(es => { if (es[0].isIntersecting && n < 40) setTimeout(
 def _state(b: LocalBrowser) -> str:
     def look(w):
         cdp = w.ctx.new_cdp_session(w.tab or w.ctx.pages[0])
-        state = cdp.send("Browser.getWindowForTarget")["bounds"]["windowState"]
+        bounds = cdp.send("Browser.getWindowForTarget")["bounds"]
         cdp.detach()
-        return state
+        return "hidden" if bounds["windowState"] == "minimized" or bounds["left"] < -5000 else "shown"
     return b._call(look, 10, "x", "x")
+
+
+def _in_front():
+    """Windows: the window that has the keyboard. Elsewhere nothing is compared."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    return ctypes.WinDLL("user32").GetForegroundWindow()
 
 
 def _until(b: LocalBrowser, state: str) -> None:
@@ -44,6 +52,7 @@ def test_the_window_stays_hidden_while_pages_load_and_shows_when_asked(tmp_path)
 
         def log_message(self, *_a):
             pass
+    foreground = _in_front()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     host = f"127.0.0.1:{server.server_address[1]}"
@@ -65,16 +74,18 @@ def test_the_window_stays_hidden_while_pages_load_and_shows_when_asked(tmp_path)
         first.close()
     try:
         b.start()
-        _until(b, "minimized")
+        _until(b, "hidden")
         page, shot = b._call(read, 40, "x", "x")
-        assert page["n"] == 40 and page["frames"] > 30 and shot.startswith(b"\xff\xd8\xff")
-        assert _state(b) == "minimized"
+        print("page:", page)
+        assert page["n"] == 40 and page["frames"] > 60 and shot.startswith(b"\xff\xd8\xff")
+        assert _state(b) == "hidden"
+        assert _in_front() == foreground                             # the keyboard is where it was
         b._call(another_tab, 20, "x", "x")
-        _until(b, "minimized")
+        _until(b, "hidden")
         b.show()
-        _until(b, "normal")
+        _until(b, "shown")
         b.hide()
-        _until(b, "minimized")
+        _until(b, "hidden")
     finally:
         b.close()
         server.shutdown()

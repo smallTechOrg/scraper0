@@ -623,6 +623,29 @@ def _mac_app_hidden(pids, hidden: bool) -> None:
         pass
 
 
+OFF_SCREEN = -20000     # left of any monitor (Windows itself parks minimised windows at -32000)
+
+
+def _windows_keyboard_back(pids) -> None:
+    """Windows: when the runner's Chrome is the window in use, hand the keyboard to the one behind it. Only the
+    program in use may choose the next one, but minimising a window always does it; it is then restored where it was,
+    without being activated. Best effort."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32")
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        window, pid = user32.GetForegroundWindow(), wintypes.DWORD()
+        user32.GetWindowThreadProcessId(wintypes.HWND(window), ctypes.byref(pid))
+        if pid.value in pids:
+            user32.ShowWindow(wintypes.HWND(window), 6)      # SW_MINIMIZE: activates the next window
+            user32.ShowWindow(wintypes.HWND(window), 4)      # SW_SHOWNOACTIVATE
+    except Exception:  # noqa: BLE001 — the window is out of sight all the same
+        pass
+
+
 class _GuardedContext:
     """What render_in_context gets as its context: every tab it opens has the guards in place before it navigates
     anywhere."""
@@ -660,7 +683,7 @@ class _GuardedContext:
             page.close()                     # never navigate a tab the guard is not on
             raise
         if self._owner.hidden:
-            self._owner._place_window(w)     # a new tab restores a minimised window
+            self._owner._place_window(w)     # a new tab brings a minimised window back
         if w.tab is None:                    # it becomes the runner tab
             w.tab, w.tab_busy = page, True
             return _ReusedTab(w, page)
@@ -672,7 +695,7 @@ class LocalBrowser:
                  allow=None, pace_scale: float = 1.0, tz: str | None = None, tmp_dir=None, hidden: bool = False):
         """`tz` (tests only, P5.2): an IANA zone set as Chrome's `timezone_id` and as the plan engine's conversion
         zone; None (the runner) leaves both to the machine's own zone. `tmp_dir`: where an upload's image is
-        downloaded (default `<home>/tmp/`, beside the profile). `hidden`: keep the window minimised until `show()`;
+        downloaded (default `<home>/tmp/`, beside the profile). `hidden`: keep the window out of sight until `show()`;
         pages load, scroll and draw in it as in a visible one."""
         if browser not in ("auto", "chrome", "chromium"):
             raise ValueError("browser must be auto, chrome or chromium")
@@ -843,7 +866,7 @@ class LocalBrowser:
         self._ask_window(hidden=False)
 
     def hide(self) -> None:
-        """Minimise the window and keep it so (a window opened later too), until `show()`. Called like `show()`."""
+        """Put the window out of sight and keep it so (one opened later too), until `show()`. Called like `show()`."""
         self._ask_window(hidden=True)
 
     def _ask_window(self, hidden: bool) -> None:
@@ -860,23 +883,39 @@ class LocalBrowser:
             self._place_window(w)
 
     def _place_window(self, w: _Worker) -> None:
-        """Minimise the window when it is to be hidden, else restore it and bring it to the front."""
+        """Put the window away when it is to be hidden, else bring it back and to the front. Away is minimised, but on
+        Windows it is beyond the edge of the screen: Chrome hardly draws a minimised window there, so pages that load
+        more as they are scrolled stop doing it (half the posts were missing). On a Mac it draws as before."""
         if self.headless or w.ctx is None or w.closed or w.abandoned:
             return
         try:
             page = w.tab or w.ctx.pages[0]
-            wanted = "minimized" if self.hidden else "normal"
             cdp = w.ctx.new_cdp_session(page)
             try:
                 window = cdp.send("Browser.getWindowForTarget")
-                state = (window.get("bounds") or {}).get("windowState")
-                if (state == "minimized") != self.hidden:
-                    cdp.send("Browser.setWindowBounds", {"windowId": window["windowId"],
-                                                         "bounds": {"windowState": wanted}})
+                bounds = window.get("bounds") or {}
+
+                def place(**to):
+                    cdp.send("Browser.setWindowBounds", {"windowId": window["windowId"], "bounds": to})
+                away = bounds.get("windowState") == "minimized" or bounds.get("left", 0) <= OFF_SCREEN / 2
+                if self.hidden and not away:
+                    if os.name == "nt":
+                        if bounds.get("windowState") != "normal":       # only a normal window can be moved
+                            place(windowState="normal")
+                        place(left=OFF_SCREEN, top=0, width=1280, height=900)
+                    else:
+                        place(windowState="minimized")
+                elif not self.hidden and away:
+                    if bounds.get("windowState") == "minimized":
+                        place(windowState="normal")
+                    if bounds.get("left", 0) <= OFF_SCREEN / 2:
+                        place(left=60, top=40, width=1280, height=900)
             finally:
                 cdp.detach()
             _mac_app_hidden(w.browser_pids, self.hidden)
-            if not self.hidden:
+            if self.hidden:
+                _windows_keyboard_back(w.browser_pids)
+            else:
                 page.bring_to_front()
         except Exception:  # noqa: BLE001 — the window is gone, or a page is in the way: nothing to show or hide
             pass
@@ -1039,7 +1078,7 @@ class LocalBrowser:
             w.ctx.on("close", lambda *_: setattr(w, "closed", True))
             w.tab, w.tab_busy = None, False
             self._adopt_first_tab(w)
-            if self.hidden:
+            if self.hidden or os.name == "nt":      # (Chrome may reopen where it was closed: out of sight)
                 self._place_window(w)
             return w.ctx
         self._shutdown(w)
