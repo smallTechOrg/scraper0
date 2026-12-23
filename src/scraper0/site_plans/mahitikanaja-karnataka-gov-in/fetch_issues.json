@@ -1,0 +1,1444 @@
+{
+  "plan_version": 1,
+  "kind": "action",
+  "mode": "lookup",
+  "name": "BBMP Sahaaya 2.0: complaints of one day (Mahiti Kanaja)",
+  "inputs": {
+    "date": {
+      "type": "string",
+      "required": true,
+      "pattern": "\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])",
+      "example": "2026-12-21",
+      "description": "the day to read, YYYY-MM-DD (one day per call)"
+    }
+  },
+  "steps": [
+    {
+      "id": "open",
+      "type": "browser",
+      "do": "goto",
+      "url": "https://mahitikanaja.karnataka.gov.in/Bbmp/Sahaya?ServiceId=4338&Type=TABLE&DepartmentId=2091",
+      "note": "Opening the Sahaaya report"
+    },
+    {
+      "id": "from",
+      "type": "browser",
+      "do": "fill",
+      "target": {
+        "css": "#dateFrom"
+      },
+      "value": "{input.date}"
+    },
+    {
+      "id": "to",
+      "type": "browser",
+      "do": "fill",
+      "target": {
+        "css": "#dateTo"
+      },
+      "value": "{input.date}"
+    },
+    {
+      "id": "submit",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#btnsignup"
+      }
+    },
+    {
+      "id": "table",
+      "type": "browser",
+      "do": "wait_for",
+      "target": [
+        {
+          "css": "#tblDetailsList tbody td:nth-child(10)"
+        },
+        {
+          "css": "#tblDetailsList td.dataTables_empty"
+        }
+      ],
+      "message": "The portal did not show the list of complaints: it may be down or slow"
+    },
+    {
+      "id": "columns",
+      "type": "expect",
+      "visible": {
+        "css": ".dataTables_scrollHead tr:has(th:nth-child(1):text-is('Grievance Number')):has(th:nth-child(2):text-is('Date')):has(th:nth-child(3):text-is('Category')):has(th:nth-child(4):text-is('Subcategory')):has(th:nth-child(5):text-is('WardName Number')):has(th:nth-child(6):text-is('Zone Name')):has(th:nth-child(8):text-is('Grievance Description')):has(th:nth-child(10):text-is('Status'))"
+      },
+      "message": "The columns of the portal's table have changed: nothing was read, so that no personal data is returned by mistake"
+    },
+    {
+      "id": "page_size",
+      "type": "browser",
+      "do": "select",
+      "target": {
+        "css": "select[name='tblDetailsList_length']"
+      },
+      "value": "100"
+    },
+    {
+      "id": "at_1",
+      "type": "expect",
+      "any": [
+        {
+          "visible": {
+            "css": "#tblDetailsList td.dataTables_empty"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('1')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 1: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_1",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('1')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_2",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_2",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('2')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 2: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_2",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('2')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_3",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_3",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('3')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 3: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_3",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('3')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_4",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_4",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('4')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 4: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_4",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('4')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_5",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_5",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('5')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 5: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_5",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('5')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_6",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_6",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('6')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 6: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_6",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('6')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_7",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_7",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('7')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 7: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_7",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('7')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_8",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_8",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('8')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 8: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_8",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('8')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_9",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_9",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('9')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 9: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_9",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('9')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_10",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_10",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('10')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 10: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_10",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('10')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_11",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_11",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('11')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 11: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_11",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('11')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_12",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_12",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('12')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 12: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_12",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('12')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_13",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_13",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('13')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 13: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_13",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('13')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_14",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_14",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('14')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 14: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_14",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('14')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_15",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_15",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('15')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 15: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_15",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('15')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_16",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_16",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('16')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 16: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_16",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('16')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_17",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_17",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('17')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 17: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_17",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('17')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_18",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_18",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('18')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 18: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_18",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('18')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_19",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_19",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('19')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 19: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_19",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('19')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "next_20",
+      "type": "browser",
+      "do": "click",
+      "target": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "when": {
+        "visible": {
+          "css": "#tblDetailsList_next:not(.disabled)"
+        }
+      }
+    },
+    {
+      "id": "at_20",
+      "type": "expect",
+      "any": [
+        {
+          "hidden": {
+            "css": "#tblDetailsList_next:not(.disabled)"
+          },
+          "timeout_ms": 0
+        },
+        {
+          "visible": {
+            "css": "#tblDetailsList_paginate .paginate_button.current:text-is('20')"
+          }
+        }
+      ],
+      "message": "The portal's table did not show page 20: nothing is returned, so that no rows are missed"
+    },
+    {
+      "id": "page_20",
+      "type": "extract",
+      "target": {
+        "css": "#divgridData"
+      },
+      "each": "#tblDetailsList_wrapper:has(.paginate_button.current:-soup-contains('20')) #tblDetailsList tbody tr:has(td:nth-child(10))",
+      "max": 100,
+      "fields": {
+        "tracking_id": {
+          "css": "td:nth-child(1)",
+          "required": true
+        },
+        "created_at": {
+          "css": "td:nth-child(2)"
+        },
+        "category": {
+          "css": "td:nth-child(3)"
+        },
+        "sub_category": {
+          "css": "td:nth-child(4)"
+        },
+        "ward": {
+          "css": "td:nth-child(5)"
+        },
+        "zone": {
+          "css": "td:nth-child(6)"
+        },
+        "description": {
+          "css": "td:nth-child(8)"
+        },
+        "status": {
+          "css": "td:nth-child(10)"
+        }
+      }
+    },
+    {
+      "id": "all_read",
+      "type": "expect",
+      "hidden": {
+        "css": "#tblDetailsList_next:not(.disabled)"
+      },
+      "message": "The day has more than 2000 rows, the most this action reads"
+    }
+  ],
+  "output": {
+    "pages": {
+      "template": [
+        "{vars.page_1}",
+        "{vars.page_2}",
+        "{vars.page_3}",
+        "{vars.page_4}",
+        "{vars.page_5}",
+        "{vars.page_6}",
+        "{vars.page_7}",
+        "{vars.page_8}",
+        "{vars.page_9}",
+        "{vars.page_10}",
+        "{vars.page_11}",
+        "{vars.page_12}",
+        "{vars.page_13}",
+        "{vars.page_14}",
+        "{vars.page_15}",
+        "{vars.page_16}",
+        "{vars.page_17}",
+        "{vars.page_18}",
+        "{vars.page_19}",
+        "{vars.page_20}"
+      ],
+      "type": "list",
+      "required": true
+    }
+  }
+}

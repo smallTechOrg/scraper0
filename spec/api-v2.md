@@ -135,6 +135,30 @@ POST /v2/sites/smartoneblr-com/actions/track_issue/read
 → 422 {"error": {"code": "action_failed", "message": "…"}}
 ```
 
+**BBMP Sahaaya 2.0 complaints of one day** (`mahitikanaja-karnataka-gov-in`, `fetch_issues`; made-up values):
+
+```
+POST /v2/sites/mahitikanaja-karnataka-gov-in/actions/fetch_issues/read
+{"input": {"date": "2026-12-21"}, "timeout_s": 60}
+→ 200 {"data": {"site_id", "action", "version", "output": {"pages": [
+         [{"tracking_id": "10000001", "created_at": "21/12/2026", "category": "Electrical",
+           "sub_category": "Street Light Not Working", "ward": "Example Ward/1", "zone": "Example Zone",
+           "description": "Street light is off", "status": "REGISTERED"}, …],      // at most 100 rows
+         [], …]}}}                                                                  // always 20 pages, unused ones empty
+```
+
+- **Input:** `date` (required, `YYYY-MM-DD`), one day per call.
+- **Output:** `output.pages` is a list of 20 lists of rows: the pages of the portal's table, in order. A row has exactly
+  the eight fields above, all strings as the portal shows them (`created_at` is `DD/MM/YYYY`; outer spaces trimmed),
+  or null when blank.
+- **The caller** joins the pages, drops repeated `tracking_id`s and drops rows of another date: the portal repeats
+  complaints and can add a few rows of the day before.
+- **Personal data:** the portal's table also shows the complainant's name and the employee's designation. They are never
+  returned, and the call fails if the table's columns change. `description` is the citizen's own text, as given.
+- **Limits:** a day of more than 2,000 rows is 422 `action_failed`, never a partial list. A day of about 900 rows takes
+  8 to 13 s.
+- A day without complaints is 200 with 20 empty pages.
+
 ## Write actions (idempotent)
 
 ```
@@ -342,5 +366,5 @@ POST …/versions/{n}/lock        as for any action; the action's input and outp
   (`site_plans/smartoneblr-com/`), seeded as draft version 1 and not callable until an admin locks a version. When a
   release changes a shipped plan, startup adds it as the next draft version (once); the locked version keeps serving
   until an admin locks the new one. Migration 0004 turned the former `*_plan` actions into these two and removed the
-  code actions they replaced.
+  code actions they replaced. `mahitikanaja-karnataka-gov-in`'s `fetch_issues` is shipped the same way.
 

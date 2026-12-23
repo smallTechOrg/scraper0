@@ -174,6 +174,7 @@ def list_output_schema(entity_schema: dict) -> dict:
 PLAN_ACTIONS = [
     ("https://www.smartoneblr.com", "track_issue", "issue_status", "track_issue", "cloud"),
     ("https://www.smartoneblr.com", "report_issue", "issue", "report_issue", "cloud"),
+    ("https://mahitikanaja.karnataka.gov.in", "fetch_issues", "issue", "fetch_issues", "cloud"),
     ("https://www.linkedin.com", "read_profile", "profile", "read_profile", "local"),
     ("https://www.linkedin.com", "read_company", "company", "read_company", "local"),
     ("https://www.linkedin.com", "search_people", "person", "search_people", "local"),

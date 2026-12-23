@@ -77,6 +77,37 @@ For each enabled source:
 hashtaglocal's old web-scraper clients (`ScrapeApiClient`, and the old parts of `PortalIssueScrapeClient` and
 `PortalComplaintReportingService`) are replaced; scraper0 has no `/api/v1/scrape` endpoint.
 
+### BBMP Sahaaya 2.0 complaints (Mahiti Kanaja)
+Sahaaya 2.0 has no public list of its own; the public list is the "Sahaya Reports" page of Mahiti Kanaja. Once a day, per
+day to import:
+
+`POST /v2/sites/mahitikanaja-karnataka-gov-in/actions/fetch_issues/read` with
+`{"input": {"date": "2026-12-21"}, "timeout_s": 60}`. It is an action plan
+(`site_plans/mahitikanaja-karnataka-gov-in/`), callable once an admin has locked it. The answer (made-up values):
+
+```json
+{"data": {"site_id": "mahitikanaja-karnataka-gov-in", "action": "fetch_issues", "version": 1, "output": {"pages": [
+  [{"tracking_id": "10000001", "created_at": "21/12/2026", "category": "Electrical",
+    "sub_category": "Street Light Not Working", "ward": "Example Ward/1", "zone": "Example Zone",
+    "description": "Street light is off", "status": "REGISTERED"}],
+  []
+]}}}
+```
+
+(shortened: `pages` always has 20 lists of at most 100 rows, the unused ones empty). Every value is a string as the portal
+shows it, or null when blank. The backend then:
+1. joins the pages into one list;
+2. keeps one row per `tracking_id` (50 to 120 rows a day are repeats);
+3. drops rows whose `created_at` is not the asked day (a few are of the day before);
+4. converts `created_at` from `DD/MM/YYYY`, and maps `status`. Seen so far: `REGISTERED`, `CLOSED`, `REOPEN`,
+   `IN PROGRESS`, `NON RELEVANT`, `LONG TERM SOLUTION`, `LONGTERM(Pending)`; expect others.
+
+- **Personal data:** the complainant's name and number, the address and the employee's designation are never returned.
+  `description` is the citizen's own text and may contain personal details.
+- **Errors:** 202 → still running, read `GET /v1/jobs/{job_id}`. 422 `action_failed` → the portal was down, its table
+  changed, or the day has over 2,000 rows; nothing partial is returned. Twenty empty pages mean that the portal listed no
+  complaints for that day.
+
 ## hashtaglocal-frontend-web: Ops → Event sources (`/ops/event-sources`)
 
 - **List:** name, site, enabled toggle, last run (time, status badge, items and imported counts, error on hover), and Edit / Test / Delete.
