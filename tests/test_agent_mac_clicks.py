@@ -2,6 +2,7 @@
 make_way, _give_clicks_back). Offline: `lsappinfo` and Chrome are stand-ins; tests/test_hidden_window.py does it for real."""
 import subprocess
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -96,5 +97,5 @@ def test_a_click_that_arrives_here_opens_the_persons_own_chrome(mac, monkeypatch
     monkeypatch.setattr(browser_mod.time, "sleep", look)
     look()
     b._give_clicks_back(b._w)
-    assert ran == [["/usr/bin/open", "-n", "-a", "/Applications/Google Chrome.app"]] * opens
+    assert ran == [["/usr/bin/open", "-n", "-a", str(Path("/Applications/Google Chrome.app"))]] * opens
     assert all(away) and (away or not opens)
