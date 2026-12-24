@@ -9,6 +9,7 @@ from test_action_plans import renderer  # noqa: F401 - fixture
 
 from scraper0 import site_plans
 from scraper0.core import action_plans as ap
+from scraper0.core.plans import PlanError
 
 PORTAL = "https://www.smartoneblr.com"
 PHOTO, STAFF_PHOTO = "https://portal.test/ProjectImages/1.jpg", "https://portal.test/ProjectImages/staff.jpg"
@@ -66,6 +67,25 @@ def test_a_value_split_over_lines_or_tags_keeps_its_words_apart(value, expected)
     assert ap.ActionRunner._labels(spec, html) == {"Description": expected}
 
 
+@pytest.mark.parametrize("shown", ["-", "--", " -- ", ""])
+def test_a_portal_placeholder_is_null_but_a_dash_inside_a_value_stays(shown):
+    plan = site_plans.load("smartoneblr-com", "track_issue")
+    [spec] = [s["labels"] for s in plan["steps"] if s["id"] == "applicant"]
+    html = panel("Applicant Details", [("Address", shown), ("Description", shown), ("Ward Name", "Example - Ward")])
+    out = ap.build_output({"a": plan["output"]["applicant_details"]},
+                          {"vars": {"applicant": ap.ActionRunner._labels(spec, html)}})["a"]
+    assert out["address"] is None and out["description"] is None and out["ward"] == "Example - Ward"
+
+
+@pytest.mark.parametrize("bad", ["--", [], [1]])
+def test_labels_missing_must_be_a_list_of_texts(bad):
+    plan = site_plans.load("smartoneblr-com", "track_issue")
+    [spec] = [s["labels"] for s in plan["steps"] if s["id"] == "applicant"]
+    spec["missing"] = bad
+    with pytest.raises(PlanError, match="labels.missing"):
+        ap.validate(plan)
+
+
 @pytest.mark.browser
 def test_track_issue_returns_applicant_and_staff_details(track, renderer):  # noqa: F811
     plan, page = track
@@ -83,7 +103,7 @@ def test_track_issue_returns_applicant_and_staff_details(track, renderer):  # no
 @pytest.mark.browser
 def test_a_complaint_without_a_photo_never_gets_the_staff_photo(track, renderer):  # noqa: F811
     plan, page = track
-    page["applicant"] = [r for r in APPLICANT if r[0] != "Address"] + [("Image", "--")]
+    page["applicant"] = [(k, "--" if k == "Address" else v) for k, v in APPLICANT] + [("Image", "--")]
     out, _ = ap.run_action_plan(plan, renderer, {"tracking_id": "10000001"}, timeout_s=60)
     assert out["status"] == "OPEN"
     assert out["applicant_details"]["image_url"] is None and out["applicant_details"]["address"] is None

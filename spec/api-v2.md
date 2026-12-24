@@ -140,9 +140,10 @@ POST /v2/sites/smartoneblr-com/actions/track_issue/read
 ```
 
 `applicant_details` is the portal's "Applicant Details" panel, all strings as the portal shows them, or null when
-missing: `created_at` is `DD/MM/YYYY HH:MM`, `image_url` is the citizen's photo link as the portal gives it (currently
-an Amazon S3 address, not smartoneblr.com; the host may change). `address` and `description` come from the citizen and
-may contain personal details. `meta_data` is the "Staff Details" panel.
+missing (blank, `-` or `--` on the portal): `created_at` is `DD/MM/YYYY HH:MM`, `image_url` is the citizen's photo link
+as the portal gives it (the host varies: Amazon S3, CloudFront and BBMP's own server have been seen). `address`
+and `description` come from the citizen and may contain personal details; the portal cuts a long `description` at about
+255 characters and ends it with `...`. `meta_data` is the "Staff Details" panel.
 
 ## Write actions (idempotent)
 

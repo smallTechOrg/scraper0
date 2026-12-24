@@ -98,7 +98,11 @@
         "container": "div.panel.panel-primary",
         "group": "div.form-group",
         "label": "label",
-        "value_tag": "div"
+        "value_tag": "div",
+        "missing": [
+          "-",
+          "--"
+        ]
       },
       "fields": {
         "image_url": {
