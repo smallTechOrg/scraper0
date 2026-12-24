@@ -126,6 +126,7 @@ def test_the_person_reaches_their_own_chrome(tmp_path, monkeypatch):
         [theirs] = set(pids()) - set(ours)
         wait(lambda: dict(_mac_chromes())[theirs])                   # and it is the one in front
         _until(b, "hidden")
+        wait(lambda: dict(_mac_chromes())[theirs])                   # putting ours away took nothing from it
         b.make_way()
         assert pids() == [theirs]                                    # from now on every click is theirs
         b.start()

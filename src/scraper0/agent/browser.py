@@ -971,7 +971,8 @@ class LocalBrowser:
                 back += 1
                 binary = chrome_binary()
                 if back == 2 and binary:                      # one look can be a tab that is just being opened
-                    _mac_app_hidden(w.browser_pids, True)
+                    _mac_app_hidden(w.browser_pids, True)     # at once; hide() waits for the browser's own thread
+                    self.hide()                               # the click also restored the minimised window
                     subprocess.run(["/usr/bin/open", "-n", "-a", str(Path(binary).parents[2])], capture_output=True,
                                    check=False)
             time.sleep(1 if first else 10)
