@@ -1,12 +1,16 @@
 """The runner's window, hidden and shown, in installed Google Chrome. CI only (app.yml): it opens real windows."""
 import http.server
 import os
+import signal
+import subprocess
+import sys
 import threading
 import time
 
 import pytest
 
-from scraper0.agent.browser import LocalBrowser, _GuardedContext
+from scraper0.agent import browser as agent_browser
+from scraper0.agent.browser import LocalBrowser, _GuardedContext, _mac_chromes
 
 pytestmark = [pytest.mark.browser, pytest.mark.skipif(not os.environ.get("WINDOW_TESTS"), reason="opens real windows")]
 
@@ -86,6 +90,50 @@ def test_the_window_stays_hidden_while_pages_load_and_shows_when_asked(tmp_path)
         _until(b, "shown")
         b.hide()
         _until(b, "hidden")
+        if sys.platform == "darwin":
+            time.sleep(4)
+            print("Chromes:", _mac_chromes(), "ours:", b._w.browser_pids)
+            assert len(_mac_chromes()) == 1                          # nothing above was taken for a click
     finally:
         b.close()
         server.shutdown()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS gives clicks to the Chrome that started first")
+def test_the_person_reaches_their_own_chrome(tmp_path, monkeypatch):
+    """After a restart the runner's Chrome is the first one open, so a click on Chrome's icon arrives there."""
+    monkeypatch.setattr(agent_browser, "LINGER_S", 0)
+    b = LocalBrowser(tmp_path / "p", browser="chrome", hidden=True)
+
+    def pids():
+        return [pid for pid, _ in _mac_chromes()]
+
+    def wait(check):
+        end = time.monotonic() + 30
+        while not check():
+            assert time.monotonic() < end, f"never happened: {_mac_chromes()}, ours {b._w and b._w.browser_pids}"
+            time.sleep(0.3)
+    theirs = None
+    try:
+        assert pids() == [] and b.in_the_way()
+        b.start()
+        ours = pids()
+        assert len(ours) == 1 and set(ours) <= b._w.browser_pids and b.in_the_way()
+        time.sleep(5)
+        assert pids() == ours                                        # its own start is not taken for a click
+        subprocess.run(["open", "-a", "Google Chrome"], check=True)  # what a click on the icon does
+        wait(lambda: len(pids()) == 2)                               # their own Chrome opened
+        [theirs] = set(pids()) - set(ours)
+        wait(lambda: dict(_mac_chromes())[theirs])                   # and it is the one in front
+        _until(b, "hidden")
+        wait(lambda: dict(_mac_chromes())[theirs])                   # putting ours away took nothing from it
+        b.make_way()
+        assert pids() == [theirs]                                    # from now on every click is theirs
+        b.start()
+        assert pids()[0] == theirs and not b.in_the_way()
+        b.make_way()
+        assert len(pids()) == 2                                      # and the runner's stays open
+    finally:
+        b.close()
+        if theirs:
+            os.kill(theirs, signal.SIGKILL)

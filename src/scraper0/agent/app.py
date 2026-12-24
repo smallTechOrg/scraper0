@@ -169,6 +169,12 @@ class RunnerApp:
         self.update(phase="working", detail=None, job={
             "id": job.get("id"), "title": job_title(job), "site": job.get("site_id"), "note": None,
             "started_at": _now()})
+        from scraper0.agent.browser import RenderError
+        try:
+            if self._browser is not None:
+                self._browser.start()        # it may be closed between jobs, and the job's redactor reads its cookies
+        except RenderError:                  # the job itself says so
+            pass
 
     def on_note(self, message: str) -> None:
         with self._lock:
@@ -356,7 +362,8 @@ class RunnerApp:
                 return None
             self._browser = self._browser_factory()
             try:
-                self._browser.start()
+                if not self._browser.in_the_way():           # else it opens for its first job
+                    self._browser.start()
             except RenderError as e:
                 self.update(phase="error", detail=_clip(e.message, 300))
                 return RETRY_S
@@ -479,6 +486,7 @@ class _LoopStop:
                 app._refresh(self._client)
             except (AgentError, httpx.HTTPError):       # the loop's next claim says what is wrong
                 app.update(phase="offline")
+        app._browser.make_way()
         return app._stop_run.wait(timeout)
 
 

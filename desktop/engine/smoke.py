@@ -71,7 +71,9 @@ def main(engine: str) -> None:
         until("starts unpaired", lambda s: s.get("phase") == "unpaired")
         send(id=1, cmd="pair", code=CODE)
         until("pairs and opens Chrome", lambda s: s.get("phase") == "ready")
-        assert profile_pids(home / "chrome-profile"), "Chrome is not running on the runner's profile"
+        # on a Mac where the person has no Chrome open, it opens for the first job only
+        mac = sys.platform == "darwin"
+        assert bool(profile_pids(home / "chrome-profile")) != mac, "Chrome is not as expected on the runner's profile"
         fake.add_job(render_job("page1", url=f"{SITE}/"))
         until("runs a page job", lambda s: s.get("recent") and s["recent"][0]["id"] == "page1")
         assert fake.jobs["page1"]["status"] == "succeeded", fake.jobs["page1"]

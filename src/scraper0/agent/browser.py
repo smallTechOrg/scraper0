@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unicodedata
 from pathlib import Path
 from typing import Callable
@@ -49,6 +50,7 @@ SIGN_IN_FIRST_MS = 15_000         # how long the first check (on check_url) wait
 NEEDS_LOGIN = ("{site_id}: this runner's Chrome profile is not signed in. Sign in in the runner's window, or stop the "
                "runner and run: uv run scraper0 agent login {site_id}")
 CLOSE_WAIT_S = 8                  # how long close() waits for the window to close by itself before it is killed
+LINGER_S = 20                     # macOS: how long after a job a window that is in the way stays open for the next one
 KILL_WAIT_S = 5                   # how long a kill waits for the abandoned worker thread to notice
 _PROFILE_LOCKS = ("SingletonLock", "SingletonCookie", "SingletonSocket")      # what a killed Chrome leaves behind
 _TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
@@ -507,6 +509,7 @@ class _Worker:
         self.tab = None                   # the runner's own tab, reused by every job (see _GuardedContext)
         self.tab_busy = False
         self.window = threading.Event()   # the person asked to see or hide the window (LocalBrowser.show, hide)
+        self.placed = 0.0                 # when the window was last put away or shown (time.monotonic)
 
 
 _IDLE_HTML = ("<!doctype html><title>scraper0 runner · idle</title><body style=\"font:15px system-ui;margin:3em;"
@@ -623,6 +626,22 @@ def _mac_app_hidden(pids, hidden: bool) -> None:
         pass
 
 
+def _mac_chromes() -> list[tuple[int, bool]]:
+    """macOS: every open Google Chrome as (pid, whether it is in front), the one that started first at the top. That
+    one gets every click on Chrome's icon and every link the person opens, whatever profile it runs on."""
+    try:
+        out = subprocess.run(["/usr/bin/lsappinfo", "list"], capture_output=True, text=True, timeout=10,
+                             check=False).stdout
+    except Exception:  # noqa: BLE001
+        return []
+    found = []
+    for app in re.split(r"(?m)^\s*\d+\) ", out):              # listed in the order they started
+        pid = re.search(r"(?m)^\s*pid = (\d+)", app)
+        if pid and '\n    bundleID="com.google.Chrome"\n' in app:
+            found.append((int(pid.group(1)), "(in front)" in app.split("\n", 1)[0]))
+    return found
+
+
 OFF_SCREEN = -20000     # left of any monitor (Windows itself parks minimised windows at -32000)
 
 
@@ -715,6 +734,7 @@ class LocalBrowser:
         self.restarts = 0                         # how many times a wedged browser was killed
         self._lock = threading.Lock()
         self._w: _Worker | None = None
+        self._used = 0.0                          # when the last call ended (time.monotonic)
         self._host_ok: dict[str, bool] = {}
         self._cookie_cache: dict[str, list[str]] = {}     # site host → its session cookie values (in memory only)
         self._downloads: list[str] = []                   # the images an upload step downloaded during this run
@@ -845,7 +865,6 @@ class LocalBrowser:
             return True
         if on_wait is not None:
             on_wait()
-        import time
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         while True:
             left = deadline - time.monotonic()
@@ -873,6 +892,8 @@ class LocalBrowser:
         self.hidden = hidden
         w = self._w
         if w is None or w.thread is None or not w.thread.is_alive():
+            if not hidden:
+                self._post(self._ensure_ctx)      # closed between two jobs (make_way): open it to be seen
             return
         w.window.set()
         w.q.put((self._window_if_asked, {}, threading.Event()))
@@ -913,12 +934,48 @@ class LocalBrowser:
             finally:
                 cdp.detach()
             _mac_app_hidden(w.browser_pids, self.hidden)
+            w.placed = time.monotonic()
             if self.hidden:
                 _windows_keyboard_back(w.browser_pids)
             else:
                 page.bring_to_front()
         except Exception:  # noqa: BLE001 — the window is gone, or a page is in the way: nothing to show or hide
             pass
+
+    def in_the_way(self) -> bool:
+        """macOS: whether the runner's hidden Chrome gets, or would get if it opened now, the clicks on Chrome's icon
+        and the links the person opens. macOS gives them to the Chrome that started first, so when that is the
+        runner's the person cannot reach their own (after a restart the runner is always first)."""
+        if sys.platform != "darwin" or self.headless or not self.hidden:
+            return False
+        chromes, w = _mac_chromes(), self._w
+        return not chromes or (w is not None and chromes[0][0] in w.browser_pids)
+
+    def make_way(self) -> None:
+        """Between jobs: close a window that is in the way. The next job opens it again."""
+        if self._w is not None and time.monotonic() - self._used >= LINGER_S and self.in_the_way():
+            self.close()
+
+    def _give_clicks_back(self, w: _Worker) -> None:
+        """macOS, on its own thread while the window is open: when the runner's hidden Chrome comes back to the front,
+        the person clicked Chrome's icon or a link. Put it away again and open their own Chrome."""
+        left, back = None, 0        # the time it was put away, once it was seen to leave the front; looks it is back
+        while not (w.closed or w.abandoned or w.ctx is None):
+            chromes = _mac_chromes()
+            first = bool(chromes) and chromes[0][0] in w.browser_pids
+            if not (first and chromes[0][1] and self.hidden):
+                left, back = w.placed, 0
+            elif left != w.placed:                            # it starts in front, and may stay there a while
+                _mac_app_hidden(w.browser_pids, True)
+            else:
+                back += 1
+                binary = chrome_binary()
+                if back == 2 and binary:                      # one look can be a tab that is just being opened
+                    _mac_app_hidden(w.browser_pids, True)     # at once; hide() waits for the browser's own thread
+                    self.hide()                               # the click also restored the minimised window
+                    subprocess.run(["/usr/bin/open", "-n", "-a", str(Path(binary).parents[2])], capture_output=True,
+                                   check=False)
+            time.sleep(1 if first else 10)
 
     def close(self) -> None:
         """Close the window and stop the worker; a worker that does not stop by itself is killed."""
@@ -953,6 +1010,18 @@ class LocalBrowser:
     def _call(self, fn, timeout_s: float, timeout_code: str, timeout_message: str, evidence: dict | None = None):
         """Run `fn(worker)` on the worker thread and wait for it. Past `timeout_s` the browser is taken for dead:
         it is killed from this thread and the worker abandoned, so one wedged page cannot hold every later job."""
+        w, box, done = self._post(fn)
+        in_time = done.wait(timeout_s)
+        self._used = time.monotonic()
+        if not in_time:
+            self._kill(w)
+            raise RenderError(timeout_code, timeout_message, evidence)
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+    def _post(self, fn) -> tuple[_Worker, dict, threading.Event]:
+        """Give `fn(worker)` to the worker thread, a new one when there is none. → (worker, answer, done)."""
         box: dict = {}
         done = threading.Event()
         with self._lock:
@@ -962,12 +1031,7 @@ class LocalBrowser:
                 w.thread = threading.Thread(target=self._run, args=(w,), name="agent-browser", daemon=True)
                 w.thread.start()
             w.q.put((fn, box, done))
-        if not done.wait(timeout_s):
-            self._kill(w)
-            raise RenderError(timeout_code, timeout_message, evidence)
-        if "error" in box:
-            raise box["error"]
-        return box.get("result")
+        return w, box, done
 
     def _run(self, w: _Worker):
         try:
@@ -1080,6 +1144,8 @@ class LocalBrowser:
             self._adopt_first_tab(w)
             if self.hidden or os.name == "nt":      # (Chrome may reopen where it was closed: out of sight)
                 self._place_window(w)
+            if sys.platform == "darwin" and not self.headless:
+                threading.Thread(target=self._give_clicks_back, args=(w,), name="agent-clicks", daemon=True).start()
             return w.ctx
         self._shutdown(w)
         raise RenderError("browser_unavailable",
@@ -1145,6 +1211,8 @@ class LocalBrowser:
             return
         try:
             self._guard(w, page)
+            if self.hidden and page.opener() is not None:
+                self._place_window(w)        # a new tab brings a minimised window back
         except Exception:  # noqa: BLE001 — it closed at once
             pass
 
