@@ -90,6 +90,10 @@ def test_the_window_stays_hidden_while_pages_load_and_shows_when_asked(tmp_path)
         _until(b, "shown")
         b.hide()
         _until(b, "hidden")
+        if sys.platform == "darwin":
+            time.sleep(4)
+            print("Chromes:", _mac_chromes(), "ours:", b._w.browser_pids)
+            assert len(_mac_chromes()) == 1                          # nothing above was taken for a click
     finally:
         b.close()
         server.shutdown()

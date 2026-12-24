@@ -957,17 +957,23 @@ class LocalBrowser:
             self.close()
 
     def _give_clicks_back(self, w: _Worker) -> None:
-        """macOS, on its own thread while the window is open: when the runner's hidden Chrome comes to the front, the
-        person clicked Chrome's icon or a link. Put it away again and open their own Chrome."""
+        """macOS, on its own thread while the window is open: when the runner's hidden Chrome comes back to the front,
+        the person clicked Chrome's icon or a link. Put it away again and open their own Chrome."""
+        left, back = None, 0        # the time it was put away, once it was seen to leave the front; looks it is back
         while not (w.closed or w.abandoned or w.ctx is None):
             chromes = _mac_chromes()
             first = bool(chromes) and chromes[0][0] in w.browser_pids
-            settled = time.monotonic() - w.placed > 2         # opening a tab brings it to the front for a moment
-            binary = chrome_binary()
-            if first and chromes[0][1] and self.hidden and settled and binary:
+            if not (first and chromes[0][1] and self.hidden):
+                left, back = w.placed, 0
+            elif left != w.placed:                            # it starts in front, and may stay there a while
                 _mac_app_hidden(w.browser_pids, True)
-                subprocess.run(["/usr/bin/open", "-n", "-a", str(Path(binary).parents[2])], capture_output=True,
-                               check=False)
+            else:
+                back += 1
+                binary = chrome_binary()
+                if back == 2 and binary:                      # one look can be a tab that is just being opened
+                    _mac_app_hidden(w.browser_pids, True)
+                    subprocess.run(["/usr/bin/open", "-n", "-a", str(Path(binary).parents[2])], capture_output=True,
+                                   check=False)
             time.sleep(1 if first else 10)
 
     def close(self) -> None:
@@ -1138,7 +1144,6 @@ class LocalBrowser:
             if self.hidden or os.name == "nt":      # (Chrome may reopen where it was closed: out of sight)
                 self._place_window(w)
             if sys.platform == "darwin" and not self.headless:
-                w.placed = time.monotonic()         # its own start is not taken for a click
                 threading.Thread(target=self._give_clicks_back, args=(w,), name="agent-clicks", daemon=True).start()
             return w.ctx
         self._shutdown(w)

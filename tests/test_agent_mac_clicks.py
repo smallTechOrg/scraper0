@@ -74,18 +74,27 @@ def test_it_makes_way_only_when_idle(mac, monkeypatch):
     assert closed == [1]
 
 
-@pytest.mark.parametrize("hidden, placed_ago, front, opens", [(True, 60, True, True), (False, 60, True, False),
-                                                              (True, 0, True, False), (True, 60, False, False)])
-def test_a_click_that_arrives_here_opens_the_persons_own_chrome(mac, monkeypatch, hidden, placed_ago, front, opens):
+# each look: (is it in front, when it was last put away); True = in front
+@pytest.mark.parametrize("hidden, looks, opens", [
+    (True, [(True, 1), (False, 1), (True, 1), (True, 1), (True, 1)], 1),       # hidden, then clicked: once
+    (True, [(True, 1), (True, 1), (True, 1), (True, 1)], 0),                   # its own start, slow to leave the front
+    (True, [(False, 1), (True, 1), (False, 2), (True, 2), (False, 3)], 0),     # tabs it opens itself
+    (True, [(False, 1), (True, 2), (True, 2), (True, 2)], 0),                  # put away again, slow to leave
+    (False, [(False, 1), (True, 1), (True, 1), (True, 1)], 0)])                # Watch live
+def test_a_click_that_arrives_here_opens_the_persons_own_chrome(mac, monkeypatch, hidden, looks, opens):
     b, chromes = mac
-    ran, away = [], []
-    chromes[:] = [(900, front)]
-    b.hidden, b._w.placed = hidden, time.monotonic() - placed_ago
+    ran, away, looks, b.hidden = [], [], iter(looks), hidden
+
+    def look(_seconds=None):
+        front, b._w.placed = next(looks, (None, 0.0))
+        chromes[:] = [(900, bool(front))]
+        b._w.closed = front is None
     monkeypatch.setattr(browser_mod, "chrome_binary",
                         lambda: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     monkeypatch.setattr(browser_mod, "_mac_app_hidden", lambda pids, hide: away.append(hide))
     monkeypatch.setattr(browser_mod.subprocess, "run", lambda cmd, **k: ran.append(cmd))
-    monkeypatch.setattr(browser_mod.time, "sleep", lambda s: setattr(b._w, "closed", True))      # one look
+    monkeypatch.setattr(browser_mod.time, "sleep", look)
+    look()
     b._give_clicks_back(b._w)
-    assert ran == ([["/usr/bin/open", "-n", "-a", "/Applications/Google Chrome.app"]] if opens else [])
-    assert away == ([True] if opens else [])
+    assert ran == [["/usr/bin/open", "-n", "-a", "/Applications/Google Chrome.app"]] * opens
+    assert all(away) and (away or not opens)
