@@ -233,6 +233,7 @@ fn show_on_tray(app: &AppHandle, state: &Value) {
         let _ = menu.pause.set_text(if state["paused"] == true { "Resume" } else { "Pause" });
         let _ = menu.pause.set_enabled(paired);
         let _ = menu.sign_in.set_enabled(paired && state["phase"] != "signing_in");
+        let _ = menu.watch.set_text(if state["window"] == "shown" { "Hide browser" } else { "Watch live" });
         let _ = menu.watch.set_enabled(state["phase"] == "working" || state["phase"] == "ready");
     }
 }
@@ -275,7 +276,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_window(app),
             "watch" => {
-                let _ = watch(app);
+                let shown = app.state::<Shared>().state.lock().unwrap()["window"] == "shown";
+                let _ = if shown { send(app, &json!({"cmd": "hide"})) } else { watch(app) };
             }
             "pause" => {
                 let paused = app.state::<Shared>().state.lock().unwrap()["paused"] == true;

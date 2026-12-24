@@ -76,6 +76,9 @@ def main(engine: str) -> None:
         until("runs a page job", lambda s: s.get("recent") and s["recent"][0]["id"] == "page1")
         assert fake.jobs["page1"]["status"] == "succeeded", fake.jobs["page1"]
         send(id=2, cmd="watch")
+        until("shows Chrome when asked", lambda s: s["window"] == "shown")
+        send(id=6, cmd="hide")
+        until("hides Chrome again", lambda s: s["window"] == "hidden")
         fake.add_job(plan_job("plan1", plan=PLAN, base_url=SITE, input={}, site_id="scraper0"))
         until("runs a plan job", lambda s: s["recent"][0]["id"] == "plan1")
         assert fake.jobs["plan1"]["status"] == "succeeded", fake.jobs["plan1"]

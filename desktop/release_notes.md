@@ -4,4 +4,6 @@ The scraper0 runner: runs your workspace's LinkedIn jobs in Google Chrome on you
 - **Mac (Apple silicon, 2020 or newer):** `scraper0-runner-mac-apple-silicon.dmg`
 - **Mac (Intel):** `scraper0-runner-mac-intel.dmg`. On either Mac, open the app once; when macOS blocks it, go to **System Settings, Privacy & Security** and choose **Open Anyway**.
 
+The runner's Chrome stays out of sight while it works; **Watch live** shows it and **Hide browser** puts it away again.
+
 Google Chrome must be installed. Create a pairing code in scraper0 under **Local runners**, and paste it into the app. Installed apps update by themselves. The `.tar.gz` files and `latest.json` are for that.

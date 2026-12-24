@@ -27,6 +27,7 @@ import queue
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import unicodedata
@@ -505,7 +506,7 @@ class _Worker:
         self.blocked_nav: list[str] = []
         self.tab = None                   # the runner's own tab, reused by every job (see _GuardedContext)
         self.tab_busy = False
-        self.show = threading.Event()     # the person asked to see the window (LocalBrowser.show)
+        self.window = threading.Event()   # the person asked to see or hide the window (LocalBrowser.show, hide)
 
 
 _IDLE_HTML = ("<!doctype html><title>scraper0 runner · idle</title><body style=\"font:15px system-ui;margin:3em;"
@@ -598,6 +599,53 @@ def _stoppable(runner_cls, should_stop: Callable[[], object]):
     return Stoppable
 
 
+def _mac_app_hidden(pids, hidden: bool) -> None:
+    """macOS: hide the app of one of `pids` (the runner's own Chrome, never the person's: it is another process), so
+    the app they were using is in front again; or show it. Chrome takes the keyboard when it starts, and keeps it when
+    its only window is minimised. Asked of AppKit directly: no permission is needed for this. Best effort."""
+    if sys.platform != "darwin":
+        return
+    try:
+        import ctypes
+        ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+        objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        objc.objc_getClass.restype = objc.sel_registerName.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        address = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+        find = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)(address)
+        tell = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(address)
+        for pid in pids:
+            app = find(objc.objc_getClass(b"NSRunningApplication"),
+                       objc.sel_registerName(b"runningApplicationWithProcessIdentifier:"), pid)
+            if app:                                  # nil for Chrome's helper processes
+                tell(app, objc.sel_registerName(b"hide" if hidden else b"unhide"))
+    except Exception:  # noqa: BLE001 — the window is minimised or restored all the same
+        pass
+
+
+OFF_SCREEN = -20000     # left of any monitor (Windows itself parks minimised windows at -32000)
+
+
+def _windows_keyboard_back(pids) -> None:
+    """Windows: when the runner's Chrome is the window in use, hand the keyboard to the one behind it. Only the
+    program in use may choose the next one, but minimising a window always does it; it is then restored where it was,
+    without being activated. Best effort."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32")
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        window, pid = user32.GetForegroundWindow(), wintypes.DWORD()
+        user32.GetWindowThreadProcessId(wintypes.HWND(window), ctypes.byref(pid))
+        if pid.value in pids:
+            user32.ShowWindow(wintypes.HWND(window), 6)      # SW_MINIMIZE: activates the next window
+            user32.ShowWindow(wintypes.HWND(window), 4)      # SW_SHOWNOACTIVATE
+    except Exception:  # noqa: BLE001 — the window is out of sight all the same
+        pass
+
+
 class _GuardedContext:
     """What render_in_context gets as its context: every tab it opens has the guards in place before it navigates
     anywhere."""
@@ -634,6 +682,8 @@ class _GuardedContext:
         except Exception:
             page.close()                     # never navigate a tab the guard is not on
             raise
+        if self._owner.hidden:
+            self._owner._place_window(w)     # a new tab brings a minimised window back
         if w.tab is None:                    # it becomes the runner tab
             w.tab, w.tab_busy = page, True
             return _ReusedTab(w, page)
@@ -642,10 +692,11 @@ class _GuardedContext:
 
 class LocalBrowser:
     def __init__(self, profile_dir, browser: str = "auto", headless: bool = False, allow_hosts: tuple[str, ...] = (),
-                 allow=None, pace_scale: float = 1.0, tz: str | None = None, tmp_dir=None):
+                 allow=None, pace_scale: float = 1.0, tz: str | None = None, tmp_dir=None, hidden: bool = False):
         """`tz` (tests only, P5.2): an IANA zone set as Chrome's `timezone_id` and as the plan engine's conversion
         zone; None (the runner) leaves both to the machine's own zone. `tmp_dir`: where an upload's image is
-        downloaded (default `<home>/tmp/`, beside the profile)."""
+        downloaded (default `<home>/tmp/`, beside the profile). `hidden`: keep the window out of sight until `show()`;
+        pages load, scroll and draw in it as in a visible one."""
         if browser not in ("auto", "chrome", "chromium"):
             raise ValueError("browser must be auto, chrome or chromium")
         if tz is not None:
@@ -655,6 +706,7 @@ class LocalBrowser:
         self.profile_dir = Path(profile_dir)
         self.tmp_dir = Path(tmp_dir) if tmp_dir is not None else self.profile_dir.parent / "tmp"
         self.browser, self.headless = browser, headless
+        self.hidden = hidden
         self.allow_hosts = frozenset(parse_allow_host(h) for h in allow_hosts)
         self._allow = allow or is_public_url
         self.pace_scale = clamp_pace_scale(pace_scale)    # only for --allow-host sites (A63): see pace_scale_for
@@ -811,30 +863,61 @@ class LocalBrowser:
         """Bring the window to the front, from any thread and without waiting. Only the browser's own thread may talk
         to it: a running plan does it at its next check (at most 250 ms away), an idle browser at once, and a page
         render, which has no checks, when it ends."""
+        self._ask_window(hidden=False)
+
+    def hide(self) -> None:
+        """Put the window out of sight and keep it so (one opened later too), until `show()`. Called like `show()`."""
+        self._ask_window(hidden=True)
+
+    def _ask_window(self, hidden: bool) -> None:
+        self.hidden = hidden
         w = self._w
         if w is None or w.thread is None or not w.thread.is_alive():
             return
-        w.show.set()
-        w.q.put((self._show_if_asked, {}, threading.Event()))
+        w.window.set()
+        w.q.put((self._window_if_asked, {}, threading.Event()))
 
-    def _show_if_asked(self, w: _Worker) -> None:
-        if not w.show.is_set():
-            return
-        w.show.clear()
-        page = w.tab
-        if page is None or w.ctx is None or w.closed or w.abandoned:
+    def _window_if_asked(self, w: _Worker) -> None:
+        if w.window.is_set():
+            w.window.clear()
+            self._place_window(w)
+
+    def _place_window(self, w: _Worker) -> None:
+        """Put the window away when it is to be hidden, else bring it back and to the front. Away is minimised, but on
+        Windows it is beyond the edge of the screen: Chrome hardly draws a minimised window there, so pages that load
+        more as they are scrolled stop doing it (half the posts were missing). On a Mac it draws as before."""
+        if self.headless or w.ctx is None or w.closed or w.abandoned:
             return
         try:
+            page = w.tab or w.ctx.pages[0]
             cdp = w.ctx.new_cdp_session(page)
             try:
                 window = cdp.send("Browser.getWindowForTarget")
-                if (window.get("bounds") or {}).get("windowState") == "minimized":
-                    cdp.send("Browser.setWindowBounds", {"windowId": window["windowId"],
-                                                         "bounds": {"windowState": "normal"}})
+                bounds = window.get("bounds") or {}
+
+                def place(**to):
+                    cdp.send("Browser.setWindowBounds", {"windowId": window["windowId"], "bounds": to})
+                away = bounds.get("windowState") == "minimized" or bounds.get("left", 0) <= OFF_SCREEN / 2
+                if self.hidden and not away:
+                    if os.name == "nt":
+                        if bounds.get("windowState") != "normal":       # only a normal window can be moved
+                            place(windowState="normal")
+                        place(left=OFF_SCREEN, top=0, width=1280, height=900)
+                    else:
+                        place(windowState="minimized")
+                elif not self.hidden and away:
+                    if bounds.get("windowState") == "minimized":
+                        place(windowState="normal")
+                    if bounds.get("left", 0) <= OFF_SCREEN / 2:
+                        place(left=60, top=40, width=1280, height=900)
             finally:
                 cdp.detach()
-            page.bring_to_front()
-        except Exception:  # noqa: BLE001 — the window is gone, or a page is in the way: nothing to show
+            _mac_app_hidden(w.browser_pids, self.hidden)
+            if self.hidden:
+                _windows_keyboard_back(w.browser_pids)
+            else:
+                page.bring_to_front()
+        except Exception:  # noqa: BLE001 — the window is gone, or a page is in the way: nothing to show or hide
             pass
 
     def close(self) -> None:
@@ -995,6 +1078,8 @@ class LocalBrowser:
             w.ctx.on("close", lambda *_: setattr(w, "closed", True))
             w.tab, w.tab_busy = None, False
             self._adopt_first_tab(w)
+            if self.hidden or os.name == "nt":      # (Chrome may reopen where it was closed: out of sight)
+                self._place_window(w)
             return w.ctx
         self._shutdown(w)
         raise RenderError("browser_unavailable",
@@ -1292,7 +1377,7 @@ class LocalBrowser:
         try:
             before = list(ctx.pages)
             def check():                          # called on this thread at every check the engine makes
-                self._show_if_asked(w)
+                self._window_if_asked(w)
                 return should_stop() if should_stop is not None else False
             runner_cls = _stoppable(ActionRunner, check)
             extra: dict = {}
