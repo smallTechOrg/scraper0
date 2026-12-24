@@ -784,6 +784,9 @@ def _validate_step(st, sid: str, ids: set, top: bool = False) -> None:
             lb = st["labels"]
             if not (isinstance(lb, dict) and isinstance(lb.get("container"), str)):
                 raise PlanError(f"step {sid}: labels needs a container selector")
+            if "missing" in lb and not (isinstance(lb["missing"], list) and lb["missing"]
+                                        and all(isinstance(x, str) for x in lb["missing"])):
+                raise PlanError(f"step {sid}: labels.missing is a list of texts the page shows for no value")
         elif not (isinstance(st.get("fields"), dict) and st["fields"]):
             raise PlanError(f"step {sid}: extract needs fields or labels")
         if "each" in st:
@@ -3210,7 +3213,8 @@ class ActionRunner:
     @staticmethod
     def _labels(spec: dict, html: str) -> dict:
         """A details panel as {label text: value text}: every `group` in the chosen `container` whose `label`
-        element is followed by a value element."""
+        element is followed by a value element. A value that is exactly one of `missing` (a placeholder such as
+        "--") reads as empty."""
         from bs4 import BeautifulSoup
         boxes = BeautifulSoup(html, "html.parser").select(spec["container"])
         idx = int(spec.get("index", 0))
@@ -3224,7 +3228,8 @@ class ActionRunner:
             value = label.find_next(spec.get("value_tag", "div"))
             key = label.get_text(strip=True).replace("\xa0", " ")
             if key and value is not None:
-                data[key] = value.get_text(strip=True)
+                text = " ".join(value.get_text(" ", strip=True).split())
+                data[key] = "" if text in (spec.get("missing") or []) else text
         return data
 
     # -------------------------------------------------------------- safety

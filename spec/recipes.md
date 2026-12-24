@@ -314,7 +314,7 @@ runner, so "track complaint" and "report complaint" are onboarded as data, not w
 | `browser` | One browser action, `do`: `goto` (`url`), `click`, `fill` (`value`), `select` (`label` or `value`; waits for the option to appear, so lists that fill in asynchronously work), `upload` (`file.url` is downloaded through the SSRF guard with the upload size cap, then attached), `check`, `press` (`key`, with or without a target), `wait_for` (a target, `state: hidden`, or `load_state`), `wait` (`ms`). |
 | `session` | Reuse or log in. The tenant's stored browser session for `key` is loaded before the page opens. If `logged_in` is false, the `login` steps run, `logged_in` is checked again, and the session is saved. Sessions are stored encrypted, per tenant and site (`connector_state`), under a hash of the key. |
 | `captcha` | **Uses AI** (must declare `"uses_ai": true`). Screenshot `image` → cleaned up per `preprocess` (default `{"scale": 2, "threshold": 150}`: grayscale, 2× larger, black and white; `false` sends it as it is) → the vision AI, asked `prompt` (default: read the characters exactly, reply with only them) → the reply cut to `keep` (`alnum` default, `digits`, `letters`) → fill `into` → run `submit` → check `success`. An unreadable or rejected captcha clicks `refresh` and tries again, up to `attempts` (at most 5). `watch` reads the response to the login call: no call means the site rejected the captcha client-side (retry); a body without `fail_unless_contains` means the captcha was right and the credentials were refused (fail with `fail_message`, no retry). |
-| `extract` | Reads values into `vars.<id>`: `fields` by `regex` (over the text, or `from: "html"`), `css` (+ `attr`), `json` path, or `text`; or `labels`, a details panel read as label → value. `required` + `message` fail the step in the plan's own words. |
+| `extract` | Reads values into `vars.<id>`: `fields` by `regex` (over the text, or `from: "html"`), `css` (+ `attr`), `json` path, or `text`; or `labels`, a details panel read as label → value (`missing`: placeholder texts, such as `--`, that read as empty). `required` + `message` fail the step in the plan's own words. |
 | `expect` | A condition that must hold, with a `message` for when it does not. |
 | `any_of` | Ordered `alternatives`, each one step or a list of steps: click the button, else press Enter. The run records which one worked. |
 
@@ -376,8 +376,9 @@ Both were translated step for step from the code connector they replaced (remove
 implementation of `smartoneblr-com`'s two actions. They are seeded as **drafts**; an admin locks them.
 
 - **`track_issue`** (`site_plans/smartoneblr-com/track_issue.json`): open the status page → fill the complaint
-  number → click search, else press Enter → wait for the result → read the staff panel as label → value → map
-  "Registered" / "Closed" to `OPEN` / `CLOSED`. It needs no login and no AI.
+  number → click search, else press Enter → wait for the result → read the staff panel as label → value, and the
+  applicant panel the same way plus its photo's link → map "Registered" / "Closed" to `OPEN` / `CLOSED`.
+  It needs no login and no AI.
 - **`report_issue`** (`report_issue.json`): open the portal → reuse the session or log in through the captcha →
   open Sahaya 2.0 → category → sub-category (waits for the list) → description, which must be letters and spaces only
   (SmartOne refuses digits and special characters: the input pattern stops it before the browser opens, and the step

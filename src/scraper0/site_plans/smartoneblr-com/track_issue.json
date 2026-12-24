@@ -87,9 +87,60 @@
         "value_tag": "div",
         "missing_message": "Complaint details not found. Invalid ID?"
       }
+    },
+    {
+      "id": "applicant",
+      "type": "extract",
+      "target": {
+        "css": "div.panel.panel-primary:has(div.col-sm-6:has-text('{input.tracking_id}'))"
+      },
+      "labels": {
+        "container": "div.panel.panel-primary",
+        "group": "div.form-group",
+        "label": "label",
+        "value_tag": "div",
+        "missing": [
+          "-",
+          "--"
+        ]
+      },
+      "fields": {
+        "image_url": {
+          "css": "div.form-group img",
+          "attr": "src"
+        }
+      }
     }
   ],
   "output": {
+    "applicant_details": {
+      "object": {
+        "tracking_id": {
+          "from": "vars.applicant.Complaint ID"
+        },
+        "category": {
+          "from": "vars.applicant.Category"
+        },
+        "sub_category": {
+          "from": "vars.applicant.Sub category"
+        },
+        "created_at": {
+          "from": "vars.applicant.Grievance Date"
+        },
+        "ward": {
+          "from": "vars.applicant.Ward Name"
+        },
+        "address": {
+          "from": "vars.applicant.Address"
+        },
+        "description": {
+          "from": "vars.applicant.Description"
+        },
+        "image_url": {
+          "from": "vars.applicant.image_url"
+        }
+      }
+    },
     "status": {
       "from": "vars.staff.Grievance Status",
       "required": true,

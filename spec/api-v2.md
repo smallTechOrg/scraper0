@@ -130,10 +130,20 @@ caller's `categories`, or `null` when none were sent.
 ```
 POST /v2/sites/smartoneblr-com/actions/track_issue/read
 {"input": {"tracking_id": "21025835"}, "auth": {"username": "…", "password": "…"}, "timeout_s": 120}
-→ 200 {"data": {"site_id", "action", "version", "output": {"status": "OPEN"|"CLOSED", "meta_data": {...}}}}
+→ 200 {"data": {"site_id", "action", "version", "output": {
+       "status": "OPEN"|"CLOSED",
+       "applicant_details": {"tracking_id", "category", "sub_category", "created_at", "ward", "address",
+                             "description", "image_url"},
+       "meta_data": {"remarks", "staff_name", "mobile_number"}}}}
 → 202 {"data": {"job_id"}}                       // timed out; GET /v1/jobs/{id} for the result
 → 422 {"error": {"code": "action_failed", "message": "…"}}
 ```
+
+`applicant_details` is the portal's "Applicant Details" panel, all strings as the portal shows them, or null when
+missing (blank, `-` or `--` on the portal): `created_at` is `DD/MM/YYYY HH:MM`, `image_url` is the citizen's photo link
+as the portal gives it (the host varies: Amazon S3, CloudFront and BBMP's own server have been seen). `address`
+and `description` come from the citizen and may contain personal details; the portal cuts a long `description` at about
+255 characters and ends it with `...`. `meta_data` is the "Staff Details" panel.
 
 ## Write actions (idempotent)
 
