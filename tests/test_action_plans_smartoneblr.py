@@ -55,6 +55,17 @@ def track():
     srv.server_close()
 
 
+@pytest.mark.parametrize("value, expected", [
+    ("Garbage is dumped<br>near the gate", "Garbage is dumped near the gate"),
+    ("<span>1 Example Road,</span><span>Bengaluru</span>", "1 Example Road, Bengaluru"),
+    ("  Garbage \n   dump ", "Garbage dump"),
+])
+def test_a_value_split_over_lines_or_tags_keeps_its_words_apart(value, expected):
+    [spec] = [s["labels"] for s in site_plans.load("smartoneblr-com", "track_issue")["steps"] if s["id"] == "applicant"]
+    html = panel("Applicant Details", [("Description", value)])
+    assert ap.ActionRunner._labels(spec, html) == {"Description": expected}
+
+
 @pytest.mark.browser
 def test_track_issue_returns_applicant_and_staff_details(track, renderer):  # noqa: F811
     plan, page = track

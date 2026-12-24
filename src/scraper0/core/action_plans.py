@@ -3224,7 +3224,7 @@ class ActionRunner:
             value = label.find_next(spec.get("value_tag", "div"))
             key = label.get_text(strip=True).replace("\xa0", " ")
             if key and value is not None:
-                data[key] = value.get_text(strip=True)
+                data[key] = " ".join(value.get_text(" ", strip=True).split())
         return data
 
     # -------------------------------------------------------------- safety
