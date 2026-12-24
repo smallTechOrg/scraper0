@@ -1,0 +1,91 @@
+"""macOS gives every click on Chrome's icon, and every link, to the Chrome that started first (LocalBrowser.in_the_way,
+make_way, _give_clicks_back). Offline: `lsappinfo` and Chrome are stand-ins; tests/test_hidden_window.py does it for real."""
+import subprocess
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from scraper0.agent import browser as browser_mod
+from scraper0.agent.browser import LocalBrowser
+
+LISTED = '''37) "Finder" ASN:0x0-0x2b02b:
+    bundleID="com.apple.finder"
+    pid = 611 type="Foreground" flavor=3 Version="26.5"
+44) "Google Chrome" ASN:0x0-0x11f11f: (in front)
+    bundleID="com.google.Chrome"
+    bundle path="/Applications/Google Chrome.app"
+    pid = 900 type="Foreground" flavor=3 Version="8154.113"
+45) "Google Chrome Canary" ASN:0x0-0x12012f:
+    bundleID="com.google.Chrome.canary"
+    pid = 901 type="Foreground" flavor=3
+51) "Google Chrome" ASN:0x0-0x151151:
+    bundleID="com.google.Chrome"
+    pid = 850 type="Foreground" flavor=3
+'''
+
+
+@pytest.fixture
+def mac(monkeypatch, tmp_path):
+    """→ (a runner's Chrome with the pids 900 and 905, the open Chromes as a list to change)."""
+    chromes: list[tuple[int, bool]] = []
+    monkeypatch.setattr(browser_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(browser_mod, "_mac_chromes", lambda: list(chromes))
+    b = LocalBrowser(tmp_path / "p", browser="chrome", hidden=True)
+    b._w = SimpleNamespace(browser_pids={900, 905}, closed=False, abandoned=False, ctx=object(), placed=0.0, thread=None)
+    return b, chromes
+
+
+def test_the_open_chromes_are_read_oldest_first(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=LISTED))
+    assert browser_mod._mac_chromes() == [(900, True), (850, False)]
+
+
+def test_only_a_hidden_chrome_that_started_first_is_in_the_way(mac, monkeypatch):
+    b, chromes = mac
+    chromes[:] = [(900, False), (850, True)]
+    assert b.in_the_way()                                # the person's own, opened later, still gets no click
+    chromes[:] = [(850, True), (900, False)]
+    assert not b.in_the_way()
+    b._w = None
+    assert not b.in_the_way()                            # it would open second
+    chromes[:] = []
+    assert b.in_the_way()                                # it would open first (after a restart)
+    b.hidden = False
+    assert not b.in_the_way()                            # Watch live: the person asked for it
+    b.hidden = True
+    monkeypatch.setattr(browser_mod.sys, "platform", "win32")
+    assert not b.in_the_way()
+
+
+def test_it_makes_way_only_when_idle(mac, monkeypatch):
+    b, chromes = mac
+    closed = []
+    monkeypatch.setattr(b, "close", lambda: closed.append(1))
+    chromes[:] = [(900, False)]
+    b._used = time.monotonic()
+    b.make_way()
+    assert not closed                                    # the next job may come at once
+    b._used -= browser_mod.LINGER_S
+    b.make_way()
+    assert closed == [1]
+    chromes[:] = [(850, False), (900, False)]
+    b.make_way()
+    assert closed == [1]
+
+
+@pytest.mark.parametrize("hidden, placed_ago, front, opens", [(True, 60, True, True), (False, 60, True, False),
+                                                              (True, 0, True, False), (True, 60, False, False)])
+def test_a_click_that_arrives_here_opens_the_persons_own_chrome(mac, monkeypatch, hidden, placed_ago, front, opens):
+    b, chromes = mac
+    ran, away = [], []
+    chromes[:] = [(900, front)]
+    b.hidden, b._w.placed = hidden, time.monotonic() - placed_ago
+    monkeypatch.setattr(browser_mod, "chrome_binary",
+                        lambda: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    monkeypatch.setattr(browser_mod, "_mac_app_hidden", lambda pids, hide: away.append(hide))
+    monkeypatch.setattr(browser_mod.subprocess, "run", lambda cmd, **k: ran.append(cmd))
+    monkeypatch.setattr(browser_mod.time, "sleep", lambda s: setattr(b._w, "closed", True))      # one look
+    b._give_clicks_back(b._w)
+    assert ran == ([["/usr/bin/open", "-n", "-a", "/Applications/Google Chrome.app"]] if opens else [])
+    assert away == ([True] if opens else [])
