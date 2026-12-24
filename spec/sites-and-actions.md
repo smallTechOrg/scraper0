@@ -90,7 +90,7 @@ Idempotency-Key: <caller key>      // optional; default = hash(site, action, nor
 ## Where an action runs
 
 Every action runs from the cloud unless it cannot: the site blocks datacenter addresses, or the action needs a real
-person's signed-in session (LinkedIn research, posting to LinkedIn or X). Such an action is marked **local**
+person's signed-in session (LinkedIn research). Such an action is marked **local**
 (`run_on: local`) and its browser work runs on a **local runner**, a program on that person's machine with its own
 Chrome profile ([local-runner.md](local-runner.md)).
 
