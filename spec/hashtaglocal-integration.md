@@ -70,6 +70,7 @@ For each enabled source:
   - 409 `outcome_unknown` → "may have been filed; check the portal before retrying".
   - 422 → the error message, as today.
 - **Track:** `POST /v2/sites/smartoneblr-com/actions/track_issue/read` with `{"input": {"tracking_id"}, "auth"}`.
+  The output also has `applicant_details` (category, sub-category, date, ward, address, description, photo link).
 - **No change for the Ops UI:** report and track keep the same endpoints and response shapes.
 - Both actions are action plans on scraper0 (`site_plans/smartoneblr-com/`). A description with digits or special
   characters is refused with 422 `invalid_input` before anything reaches SmartOne.
