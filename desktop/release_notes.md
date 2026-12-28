@@ -8,6 +8,6 @@ The runner's Chrome stays out of sight while it works; **Watch live** shows it a
 
 On a Mac, Chrome's icon and links now always open your own Chrome, also after a restart. On Windows, the runner's hidden Chrome no longer keeps the keyboard after it starts.
 
-When an update can't be downloaded, the app tries again after ten minutes instead of six hours, and it no longer waits minutes for a server address that doesn't answer.
+When an update can't be downloaded, the app tries again after a minute instead of six hours, and it no longer waits minutes for a server address that doesn't answer.
 
 Google Chrome must be installed. Create a pairing code in scraper0 under **Local runners**, and paste it into the app. Installed apps update by themselves. The `.tar.gz` files and `latest.json` are for that.

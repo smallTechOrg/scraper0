@@ -25,7 +25,7 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 const HIDDEN: &str = "--hidden"; // started at login: no window
 const QUIT_WAIT: Duration = Duration::from_secs(35); // longer than the runner takes to stop a job and close Chrome
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
-const UPDATE_RETRY: Duration = Duration::from_secs(10 * 60); // after a failed look or download, then twice as long each time
+const UPDATE_RETRY: Duration = Duration::from_secs(60); // after a failed look or download, then twice as long each time
 const CONNECT_WAIT: Duration = Duration::from_secs(40); // shared by a server's addresses: GitHub's downloads have four
 const STALL_WAIT: Duration = Duration::from_secs(60); // a download that brings nothing for this long has failed
 
