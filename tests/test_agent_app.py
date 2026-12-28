@@ -24,9 +24,17 @@ class FakeBrowser:
         self.started = self.closed = False
         self.shown = 0
         self.hold = None                 # an Event: a plan runs until it is set, or until it is told to stop
+        self.first = False               # macOS: whether this Chrome would get the person's clicks
 
     def start(self):
         self.started = True
+
+    def in_the_way(self):
+        return self.first
+
+    def make_way(self):
+        if self.first:
+            self.started = False
 
     def close(self):
         self.closed = True
@@ -54,7 +62,7 @@ class FakeBrowser:
 class Harness:
     def __init__(self, tmp_path, server):
         self.server, self.home, self.lines, self.browsers = server, tmp_path / "home", [], []
-        self.chrome, self.hold = True, None
+        self.chrome, self.hold, self.first = True, None, False
         self.ids = 0
         self.app = app_mod.RunnerApp(self.home, lambda o: self.lines.append(json.loads(json.dumps(o))), BASE_URL,
                                      http_factory=server.http, browser_factory=self._browser,
@@ -62,7 +70,7 @@ class Harness:
 
     def _browser(self):
         browser = FakeBrowser(self.browsers)
-        browser.hold = self.hold
+        browser.hold, browser.first = self.hold, self.first
         return browser
 
     @property
@@ -141,6 +149,23 @@ def test_a_job_shows_while_it_runs_and_stays_in_the_list(h):
     assert again.state["recent"] == [row]
     if os.name == "posix":
         assert (h.home / app_mod.ACTIVITY_NAME).stat().st_mode & 0o777 == 0o600
+
+
+def test_a_chrome_that_would_take_the_persons_clicks_is_open_only_for_jobs(h):
+    pair(h)
+    h.hold, h.first = threading.Event(), True
+    h.app.start()
+    h.until(lambda s: s["phase"] == "ready")
+    assert not h.browsers[0].started                                 # nothing opens at login
+    h.server.add_job(plan_job())
+    h.until(lambda s: s["job"] and s["job"]["note"])
+    assert h.browsers[0].started
+    h.hold.set()
+    h.until(lambda s: s["phase"] == "ready" and s["recent"])
+    deadline = time.monotonic() + 10
+    while h.browsers[0].started and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not h.browsers[0].started and h.server.jobs["job1"]["status"] == "succeeded"
 
 
 def test_pause_lets_the_job_finish_closes_chrome_and_outlives_a_restart(h):

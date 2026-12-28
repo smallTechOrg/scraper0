@@ -16,7 +16,7 @@ import httpx
 sys.path[:0] = [str(Path(__file__).parents[2] / "tests"), str(Path(__file__).parents[2] / "src")]
 from runner_fake import CODE, FakeRunnerServer, plan_job, render_job  # noqa: E402
 
-from scraper0.agent.browser import profile_pids  # noqa: E402
+from scraper0.agent.browser import _mac_chromes, profile_pids  # noqa: E402
 
 PLAN = {"plan_version": 1, "kind": "action", "mode": "lookup", "name": "read a heading", "inputs": {},
         "steps": [{"id": "open", "type": "browser", "do": "goto", "url": "{site.base_url}/"},
@@ -71,7 +71,10 @@ def main(engine: str) -> None:
         until("starts unpaired", lambda s: s.get("phase") == "unpaired")
         send(id=1, cmd="pair", code=CODE)
         until("pairs and opens Chrome", lambda s: s.get("phase") == "ready")
-        assert profile_pids(home / "chrome-profile"), "Chrome is not running on the runner's profile"
+        # on a Mac where the person has no Chrome open, it opens for the first job only
+        mac = sys.platform == "darwin"
+        assert bool(profile_pids(home / "chrome-profile")) != mac, \
+            f"Chrome is not as expected on the runner's profile; open on this Mac: {_mac_chromes() if mac else ''}"
         fake.add_job(render_job("page1", url=f"{SITE}/"))
         until("runs a page job", lambda s: s.get("recent") and s["recent"][0]["id"] == "page1")
         assert fake.jobs["page1"]["status"] == "succeeded", fake.jobs["page1"]
