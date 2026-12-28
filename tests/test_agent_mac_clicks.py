@@ -75,20 +75,22 @@ def test_it_makes_way_only_when_idle(mac, monkeypatch):
     assert closed == [1]
 
 
-# each look: (is it in front, when it was last put away); True = in front
+# each look: (is it in front, when it was last put away[, its window is not on the screen]); True = in front
 @pytest.mark.parametrize("hidden, looks, opens", [
     (True, [(True, 1), (False, 1), (True, 1), (True, 1), (True, 1)], 1),       # hidden, then clicked: once
     (True, [(True, 1), (True, 1), (True, 1), (True, 1)], 0),                   # its own start, slow to leave the front
     (True, [(False, 1), (True, 1), (False, 2), (True, 2), (False, 3)], 0),     # tabs it opens itself
     (True, [(False, 1), (True, 2), (True, 2), (True, 2)], 0),                  # put away again, slow to leave
     (True, [(False, 1), (True, 1), (True, 2), (False, 2), (True, 2), (False, 2)], 0),    # one look each time
+    (True, [(False, 1), (True, 1, True), (True, 1, True), (True, 1, True)], 0),          # Chrome's start, late again
     (False, [(False, 1), (True, 1), (True, 1), (True, 1)], 0)])                # Watch live
 def test_a_click_that_arrives_here_opens_the_persons_own_chrome(mac, monkeypatch, hidden, looks, opens):
     b, chromes = mac
     ran, away, looks, b.hidden = [], [], iter(looks), hidden
 
     def look(_seconds=None):
-        front, b._w.placed = next(looks, (None, 0.0))
+        front, b._w.placed, *minimised = next(looks, (None, 0.0))
+        monkeypatch.setattr(browser_mod, "_mac_window_open", lambda _pids: not minimised)
         chromes[:] = [(900, bool(front))]
         b._w.closed = front is None
     monkeypatch.setattr(browser_mod, "chrome_binary",
@@ -124,3 +126,53 @@ def test_what_the_runner_does_itself_is_not_a_click(mac, monkeypatch):
     w.ctx = SimpleNamespace(new_cdp_session=lambda _page: seen.append(w.placed))
     b._place_window(w)
     assert seen[1] > 0
+
+
+class Window:
+    """Chrome's window over CDP; `deaf` is how many wishes are dropped (macOS does while a window is still moving)."""
+    def __init__(self, state, deaf=0):
+        self.bounds, self.deaf, self.asked = {"windowState": state, "left": 60}, deaf, 0
+
+    def send(self, method, params=None):
+        if method == "Browser.getWindowForTarget":
+            return {"windowId": 1, "bounds": dict(self.bounds)}
+        self.asked += 1
+        if self.asked > self.deaf:
+            self.bounds.update(params["bounds"])
+
+    def detach(self):
+        pass
+
+
+@pytest.mark.parametrize("hidden, before, after", [(False, "minimized", "normal"), (True, "normal", "minimized")])
+def test_the_window_is_asked_again_until_it_is_there(mac, monkeypatch, hidden, before, after):
+    b, _ = mac
+    w, window, apps = b._w, Window(before, deaf=2), []
+    monkeypatch.setattr(browser_mod.os, "name", "posix")
+    monkeypatch.setattr(browser_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(browser_mod, "_mac_app_hidden", lambda pids, hide: apps.append((hide, window.asked)))
+    w.tab, w.ctx = SimpleNamespace(bring_to_front=lambda: None), SimpleNamespace(new_cdp_session=lambda _page: window)
+    b.hidden = hidden
+    b._place_window(w)
+    assert window.bounds["windowState"] == after and window.asked == 3
+    assert apps[-1] == (hidden, 3)
+    assert hidden or apps[0] == (False, 0)               # a hidden app is shown before its window is brought back
+
+
+def test_watch_live_is_never_undone_by_the_look_for_clicks(mac, monkeypatch):
+    """Asked for between the look and what follows from it: the last wish wins, and no other Chrome opens."""
+    b, chromes = mac
+    apps, ran, looks = [], [], []
+    monkeypatch.setattr(browser_mod, "_mac_app_hidden", lambda pids, hide: apps.append(hide))
+    monkeypatch.setattr(browser_mod.subprocess, "run", lambda cmd, **k: ran.append(cmd))
+    monkeypatch.setattr(browser_mod, "chrome_binary", lambda: b.hidden and setattr(b, "hidden", False) or "/A/B/C/D")
+    monkeypatch.setattr(browser_mod, "_mac_window_open", lambda _pids: True)
+
+    def look(_seconds):
+        looks.append(1)
+        chromes[:] = [(900, True)]
+        b._w.closed = len(looks) > 3
+    chromes[:] = [(900, False)]
+    monkeypatch.setattr(browser_mod.time, "sleep", look)
+    b._give_clicks_back(b._w)
+    assert ran == [] and True not in apps

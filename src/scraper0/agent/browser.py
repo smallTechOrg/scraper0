@@ -50,6 +50,7 @@ SIGN_IN_FIRST_MS = 15_000         # how long the first check (on check_url) wait
 NEEDS_LOGIN = ("{site_id}: this runner's Chrome profile is not signed in. Sign in in the runner's window, or stop the "
                "runner and run: uv run scraper0 agent login {site_id}")
 CLOSE_WAIT_S = 8                  # how long close() waits for the window to close by itself before it is killed
+PLACE_S = 4                       # how long a window that does not go where it was put is asked again
 LINGER_S = 20                     # macOS: how long after a job a window that is in the way stays open for the next one
 KILL_WAIT_S = 5                   # how long a kill waits for the abandoned worker thread to notice
 _PROFILE_LOCKS = ("SingletonLock", "SingletonCookie", "SingletonSocket")      # what a killed Chrome leaves behind
@@ -642,6 +643,39 @@ def _mac_chromes() -> list[tuple[int, bool]]:
     return found
 
 
+def _mac_window_open(pids) -> bool:
+    """macOS: whether a window of one of `pids` is on the screen (a minimised one, or one of a hidden app, is not). No
+    permission is needed for this. True when it cannot be told."""
+    try:
+        import ctypes
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cg.CGWindowListCopyWindowInfo.restype = cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+        cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        cf.CFArrayGetCount.restype, cf.CFArrayGetCount.argtypes = ctypes.c_long, [ctypes.c_void_p]
+        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+        def number(row, key: str) -> int:
+            value, out = cf.CFDictionaryGetValue(row, ctypes.c_void_p.in_dll(cg, key)), ctypes.c_int64(-1)
+            if value:
+                cf.CFNumberGetValue(value, 4, ctypes.byref(out))          # 4: a 64-bit integer
+            return out.value
+        rows = cg.CGWindowListCopyWindowInfo(1, 0)                        # 1: only what is on the screen
+        if not rows:
+            return True
+        try:
+            return any(number(row, "kCGWindowOwnerPID") in pids and number(row, "kCGWindowLayer") == 0
+                       for row in (cf.CFArrayGetValueAtIndex(rows, i) for i in range(cf.CFArrayGetCount(rows))))
+        finally:
+            cf.CFRelease(rows)
+    except Exception:  # noqa: BLE001
+        return True
+
+
 OFF_SCREEN = -20000     # left of any monitor (Windows itself parks minimised windows at -32000)
 
 
@@ -734,6 +768,7 @@ class LocalBrowser:
         self.channel: str | None = None           # what is running: "chrome" | "chromium"
         self.restarts = 0                         # how many times a wedged browser was killed
         self._lock = threading.Lock()
+        self._hiding = threading.Lock()           # held while the app is hidden or shown (macOS): the last wish wins
         self._w: _Worker | None = None
         self._used = 0.0                          # when the last call ended (time.monotonic)
         self._host_ok: dict[str, bool] = {}
@@ -890,7 +925,8 @@ class LocalBrowser:
         self._ask_window(hidden=True)
 
     def _ask_window(self, hidden: bool) -> None:
-        self.hidden = hidden
+        with self._hiding:
+            self.hidden = hidden
         w = self._w
         if w is None or w.thread is None or not w.thread.is_alive():
             if not hidden:
@@ -914,29 +950,16 @@ class LocalBrowser:
         w.placed = time.monotonic()
         try:
             page = w.tab or w.ctx.pages[0]
+            if not self.hidden:
+                self._hide_app(w)                    # first: a window of a hidden app may not come back
             cdp = w.ctx.new_cdp_session(page)
             try:
-                window = cdp.send("Browser.getWindowForTarget")
-                bounds = window.get("bounds") or {}
-
-                def place(**to):
-                    cdp.send("Browser.setWindowBounds", {"windowId": window["windowId"], "bounds": to})
-                away = bounds.get("windowState") == "minimized" or bounds.get("left", 0) <= OFF_SCREEN / 2
-                if self.hidden and not away:
-                    if os.name == "nt":
-                        if bounds.get("windowState") != "normal":       # only a normal window can be moved
-                            place(windowState="normal")
-                        place(left=OFF_SCREEN, top=0, width=1280, height=900)
-                    else:
-                        place(windowState="minimized")
-                elif not self.hidden and away:
-                    if bounds.get("windowState") == "minimized":
-                        place(windowState="normal")
-                    if bounds.get("left", 0) <= OFF_SCREEN / 2:
-                        place(left=60, top=40, width=1280, height=900)
+                end = time.monotonic() + PLACE_S
+                while not self._window_placed(cdp) and time.monotonic() < end:
+                    time.sleep(0.25)                 # macOS drops a wish that arrives while the window is still moving
             finally:
                 cdp.detach()
-            _mac_app_hidden(w.browser_pids, self.hidden)
+            self._hide_app(w)
             w.placed = time.monotonic()
             if self.hidden:
                 _windows_keyboard_back(w.browser_pids)
@@ -944,6 +967,34 @@ class LocalBrowser:
                 page.bring_to_front()
         except Exception:  # noqa: BLE001 — the window is gone, or a page is in the way: nothing to show or hide
             pass
+
+    def _window_placed(self, cdp) -> bool:
+        """Whether the window is where it should be; if not, it is asked to go there."""
+        window = cdp.send("Browser.getWindowForTarget")
+        bounds = window.get("bounds") or {}
+
+        def place(**to):
+            cdp.send("Browser.setWindowBounds", {"windowId": window["windowId"], "bounds": to})
+        minimised, off_screen = bounds.get("windowState") == "minimized", bounds.get("left", 0) <= OFF_SCREEN / 2
+        if self.hidden == (minimised or off_screen):
+            return True
+        if not self.hidden:
+            if minimised:
+                place(windowState="normal")
+            if off_screen:
+                place(left=60, top=40, width=1280, height=900)
+        elif os.name == "nt":
+            if bounds.get("windowState") != "normal":               # only a normal window can be moved
+                place(windowState="normal")
+            place(left=OFF_SCREEN, top=0, width=1280, height=900)
+        else:
+            place(windowState="minimized")
+        return False
+
+    def _hide_app(self, w: _Worker) -> None:
+        """macOS: the runner's Chrome as an app, hidden or shown as it was last asked."""
+        with self._hiding:
+            _mac_app_hidden(w.browser_pids, self.hidden)
 
     def in_the_way(self) -> bool:
         """macOS: whether the runner's hidden Chrome gets, or would get if it opened now, the clicks on Chrome's icon
@@ -963,21 +1014,22 @@ class LocalBrowser:
         """macOS, on its own thread while the window is open: when the runner's hidden Chrome comes back to the front,
         the person clicked Chrome's icon or a link. Put it away again and open their own Chrome. What the runner does
         itself also brings it there (its start, a new tab, being shown): each sets `w.placed`, and from then on it has
-        to be seen to leave the front before coming back counts."""
+        to be seen to leave the front before coming back counts. A click also restores the minimised window; what macOS
+        does late by itself (Chrome's start takes the front a second time) does not."""
         left, back = None, 0        # the `placed` it was seen to leave the front with; looks it is back
         while not (w.closed or w.abandoned or w.ctx is None):
             chromes = _mac_chromes()
             first = bool(chromes) and chromes[0][0] in w.browser_pids
             if not (first and chromes[0][1] and self.hidden):
                 left, back = w.placed, 0
-            elif left != w.placed:                            # the runner's own doing, and it may stay a while
+            elif left != w.placed or not _mac_window_open(w.browser_pids):    # the runner's own doing, or macOS's
                 back = 0
-                _mac_app_hidden(w.browser_pids, True)
+                self._hide_app(w)
             else:
                 back += 1
                 binary = chrome_binary()
-                if back == 2 and binary:                      # one look can be a tab that is just being opened
-                    _mac_app_hidden(w.browser_pids, True)     # at once; hide() waits for the browser's own thread
+                if back == 2 and binary and self.hidden:      # one look can be a tab that is just being opened
+                    self._hide_app(w)                         # at once; hide() waits for the browser's own thread
                     self.hide()                               # the click also restored the minimised window
                     subprocess.run(["/usr/bin/open", "-n", "-a", str(Path(binary).parents[2])], capture_output=True,
                                    check=False)
