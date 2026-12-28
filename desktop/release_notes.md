@@ -10,4 +10,6 @@ On a Mac, Chrome's icon and links now always open your own Chrome, also after a 
 
 When an update can't be downloaded, the app tries again after a minute instead of six hours, and it no longer waits minutes for a server address that doesn't answer.
 
+When LinkedIn shows a security check while a page is being scrolled, the runner now stops at once and says so. On a Mac it could stand still for up to 15 minutes and then report a time limit.
+
 Google Chrome must be installed. Create a pairing code in scraper0 under **Local runners**, and paste it into the app. Installed apps update by themselves. The `.tar.gz` files and `latest.json` are for that.

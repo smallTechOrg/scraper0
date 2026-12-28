@@ -21,10 +21,13 @@ from test_local_runner_e2e import ADMIN, H, Agent, onboard, pairing_code, stored
 
 from scraper0 import site_plans
 from scraper0.agent import loop, store
+from scraper0.agent import browser as browser_mod
 from scraper0.agent import cli as agent_cli
 from scraper0.agent.browser import LocalBrowser, RenderError
 from scraper0.agent.client import AgentClient
 from scraper0.core import action_plans as ap
+from scraper0.core import page_input
+from scraper0.core.collectors import feed_posts
 from scraper0.services import runners
 
 pytestmark = pytest.mark.browser
@@ -387,6 +390,76 @@ def test_each_safety_page_stops_the_run_at_once_with_the_posts_read_so_far(li, s
     assert li.clicks() == []                                  # nothing more was done on the page
     assert li.clipboard_calls() == []
     assert e.message
+
+
+def never_confirmed(monkeypatch):
+    """Every scroll is really sent, but its confirmation never comes: what Chrome on a Mac does when the page is
+    replaced in that very moment."""
+    import asyncio
+
+    from playwright._impl.input import Mouse
+    send = Mouse.wheel
+
+    async def wheel(self, *a, **kw):
+        await send(self, *a, **kw)
+        await asyncio.sleep(3600)
+    monkeypatch.setattr(Mouse, "wheel", wheel)
+
+
+def no_input_limit(monkeypatch):
+    """As a call that has no limit of its own; the runner's kill comes 1 s after the run's limit."""
+    monkeypatch.setattr(page_input, "wheel", lambda page, dy: page.mouse.wheel(0, dy))
+    monkeypatch.setattr(browser_mod, "PLAN_GRACE_S", 1)
+    monkeypatch.setattr(feed_posts, "DEADLINE_S", 1)        # else so short a run ends before its first scroll
+
+
+def test_a_security_check_that_swallows_a_scroll_is_still_reported_at_once(li, signed_in, monkeypatch):
+    never_confirmed(monkeypatch)
+    li.safety("checkpoint", 1)
+    t0 = time.monotonic()
+    e = fails(signed_in, li, "search_posts", **SEARCH_ALL)
+    assert e.code == "site_checkpoint", (e.code, e.message)
+    assert [p["author_name"] for p in e.partial["posts"]] == [p["name"] for p in SEARCH_POSTS[:4]]
+    assert time.monotonic() - t0 < 30 and signed_in.restarts == 0       # stopped by itself: nothing was killed
+
+
+def test_a_security_check_that_empties_the_page_is_not_taken_for_a_new_layout(li, signed_in, monkeypatch):
+    """The page is on its way to a security check when the cards are counted again: none are found (seen on Windows).
+    That is the check, not a page whose layout changed."""
+    signals, seen = feed_posts._Run.signals, []
+
+    def leaving(self):
+        seen.append(1)
+        if len(seen) < 2:
+            return signals(self)
+        self.page.evaluate("setTimeout(() => location.assign('/checkpoint/challenge/AgG1Hc'), 200)")
+        return 0, False
+    monkeypatch.setattr(feed_posts._Run, "signals", leaving)
+    e = fails(signed_in, li, "search_posts", **SEARCH_ALL)
+    assert e.code == "site_checkpoint", (e.code, e.message)
+
+
+def test_a_run_that_had_to_be_killed_after_a_security_check_reports_the_check(li, signed_in, monkeypatch):
+    """The safety net, for a call that has no limit: the browser is killed at the run's own limit, and the person's
+    account is paused as for any security check (a `job_timeout` would let the next read go on)."""
+    never_confirmed(monkeypatch)
+    no_input_limit(monkeypatch)
+    li.safety("checkpoint", 1)
+    with pytest.raises(RenderError) as got:
+        run(signed_in, li, "search_posts", timeout_s=12, **SEARCH_ALL)
+    e = got.value
+    assert e.code == "site_checkpoint" and signed_in.restarts == 1, (e.code, e.message)
+    assert [p["author_name"] for p in e.partial["posts"]] == [p["name"] for p in SEARCH_POSTS[:4]]
+    assert e.step and e.usage["page_loads"] == 1
+    assert "?" not in e.evidence["url"] and leaks(li, [e.message, e.evidence]) == []
+
+
+def test_a_run_killed_with_no_safety_page_is_still_a_time_limit(li, signed_in, monkeypatch):
+    never_confirmed(monkeypatch)
+    no_input_limit(monkeypatch)
+    with pytest.raises(RenderError) as got:
+        run(signed_in, li, "search_posts", timeout_s=8, **SEARCH_ALL)
+    assert got.value.code == "job_timeout" and signed_in.restarts == 1
 
 
 def test_a_rate_limit_stops_scrolling_before_the_next_gesture(li, signed_in):

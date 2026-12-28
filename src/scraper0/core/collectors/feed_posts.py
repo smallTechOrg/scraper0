@@ -27,6 +27,7 @@ from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
+from scraper0.core import page_input
 from scraper0.core.plans import PlanError
 
 if TYPE_CHECKING:  # the engine's service bundle (core/action_plans.py, slice P); never imported at run time here
@@ -70,6 +71,7 @@ _NOT_JS = re.compile(r"\(\?P|\(\?[aiLmsux]+[:)]|\(\?>|\\A|\\Z")
 
 DEADLINE_S = 60.0          # an interactive phase is skipped when the run has less than this left
 POLL_MS = 250              # growth and first-content polls
+SETTLE_MS = 1000           # before an empty read is blamed on the page's layout
 CLICK_TIMEOUT_MS = 3000
 MENU_ITEM_WAIT_MS = 2000   # wait for the copy-link item to be visible
 MENU_ITEM_POLL_MS = 100
@@ -1414,7 +1416,7 @@ class _Run:
         point = _soft(self.env, lambda: self.page.evaluate(SCROLL_TARGET_JS, self.sel["sdui_scroll_container"]))
         if point:
             steps = self.env.randint(4, 12)
-            _soft(self.env, lambda: self.page.mouse.move(float(point["x"]), float(point["y"]), steps=steps))
+            _soft(self.env, lambda: page_input.move(self.page, float(point["x"]), float(point["y"]), steps))
 
     def wait_growth(self, before: int, extend: bool) -> bool:
         window = self.lim["growth_wait_ms"] / 1000
@@ -1586,7 +1588,7 @@ class _Run:
             if clicked:
                 copied = self.poll_copied()
         env.pace("short")
-        _soft(env, lambda: self.page.keyboard.press("Escape"))
+        _soft(env, lambda: page_input.press(self.page, "Escape"))
         env.checkpoint()
         return ("hit" if copied else "miss"), copied
 
@@ -1708,6 +1710,8 @@ class _Run:
             self.permalinks(raws)
         posts = r["posts"]
         if drift_detected(len(posts), r["cards_found"], r["no_results"]):
+            env.wait_ms(SETTLE_MS)  # or the page was being replaced just then: let it settle and look once more
+            env.checkpoint()        # a safety page is reported as that, not as a changed layout
             r["drift_warning"] = True
             r["stop_reason"] = "drift"
         elif not posts and r["no_results"]:
