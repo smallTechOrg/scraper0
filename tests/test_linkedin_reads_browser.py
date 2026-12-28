@@ -83,7 +83,12 @@ def opened(li):
 @pytest.fixture
 def signed_in(li, opened, tmp_path):
     browser = opened(tmp_path / "profile")
+    calls = li.voyager_calls
     assert browser.sign_in(ap.sign_in_descriptor(load("search_posts"), li.base_url), timeout_s=30, poll_s=0.2)
+    # the feed's own call first: a test that arms "a security check after one call" must not count it (seen on Windows)
+    end = time.monotonic() + 10
+    while li.voyager_calls == calls and time.monotonic() < end:
+        time.sleep(0.02)
     assert browser.pace_scale_for(li.base_url) == PACE_SCALE      # honoured: the fixture is an allow_hosts entry
     return browser
 
