@@ -1589,7 +1589,8 @@ vetted module, ported from sales0, and the plan stays the place where everything
 6. **Deadline**: before each scroll, expand and permalink attempt, when `time_left()` is under 60 s that phase and
    every later interactive phase are skipped, the extract still runs, and `stop_reason` becomes `deadline`.
 7. **Drift**: 0 posts while `cards_found` > 0 or no "no results" marker → `drift_warning: true`, `stop_reason`
-   `drift`. `cards_found == 0` with the marker → `no_results`.
+   `drift`. `cards_found == 0` with the marker → `no_results`. Before a read ends as `drift` it waits 1 s and checks
+   the page once more: a page that was being replaced by a safety page also shows no cards, and is that stop.
 
 It never navigates, opens a tab, types, or clicks anything but a "see more" toggle, a post's menu trigger, the
 "Copy link to post" item and Escape; never makes a request of its own and never follows a short link (A67). The

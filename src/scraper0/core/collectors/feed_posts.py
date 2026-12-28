@@ -71,6 +71,7 @@ _NOT_JS = re.compile(r"\(\?P|\(\?[aiLmsux]+[:)]|\(\?>|\\A|\\Z")
 
 DEADLINE_S = 60.0          # an interactive phase is skipped when the run has less than this left
 POLL_MS = 250              # growth and first-content polls
+SETTLE_MS = 1000           # before an empty read is blamed on the page's layout
 CLICK_TIMEOUT_MS = 3000
 MENU_ITEM_WAIT_MS = 2000   # wait for the copy-link item to be visible
 MENU_ITEM_POLL_MS = 100
@@ -1709,6 +1710,8 @@ class _Run:
             self.permalinks(raws)
         posts = r["posts"]
         if drift_detected(len(posts), r["cards_found"], r["no_results"]):
+            env.wait_ms(SETTLE_MS)  # or the page was being replaced just then: let it settle and look once more
+            env.checkpoint()        # a safety page is reported as that, not as a changed layout
             r["drift_warning"] = True
             r["stop_reason"] = "drift"
         elif not posts and r["no_results"]:

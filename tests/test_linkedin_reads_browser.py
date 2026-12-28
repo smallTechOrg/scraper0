@@ -423,6 +423,22 @@ def test_a_security_check_that_swallows_a_scroll_is_still_reported_at_once(li, s
     assert time.monotonic() - t0 < 30 and signed_in.restarts == 0       # stopped by itself: nothing was killed
 
 
+def test_a_security_check_that_empties_the_page_is_not_taken_for_a_new_layout(li, signed_in, monkeypatch):
+    """The page is on its way to a security check when the cards are counted again: none are found (seen on Windows).
+    That is the check, not a page whose layout changed."""
+    signals, seen = feed_posts._Run.signals, []
+
+    def leaving(self):
+        seen.append(1)
+        if len(seen) < 2:
+            return signals(self)
+        self.page.evaluate("setTimeout(() => location.assign('/checkpoint/challenge/AgG1Hc'), 200)")
+        return 0, False
+    monkeypatch.setattr(feed_posts._Run, "signals", leaving)
+    e = fails(signed_in, li, "search_posts", **SEARCH_ALL)
+    assert e.code == "site_checkpoint", (e.code, e.message)
+
+
 def test_a_run_that_had_to_be_killed_after_a_security_check_reports_the_check(li, signed_in, monkeypatch):
     """The safety net, for a call that has no limit: the browser is killed at the run's own limit, and the person's
     account is paused as for any security check (a `job_timeout` would let the next read go on)."""
