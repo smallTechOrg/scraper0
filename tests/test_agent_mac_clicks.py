@@ -75,22 +75,20 @@ def test_it_makes_way_only_when_idle(mac, monkeypatch):
     assert closed == [1]
 
 
-# each look: (is it in front, when it was last put away[, its window is not on the screen]); True = in front
+# each look: (is it in front, when it was last put away); True = in front
 @pytest.mark.parametrize("hidden, looks, opens", [
     (True, [(True, 1), (False, 1), (True, 1), (True, 1), (True, 1)], 1),       # hidden, then clicked: once
     (True, [(True, 1), (True, 1), (True, 1), (True, 1)], 0),                   # its own start, slow to leave the front
     (True, [(False, 1), (True, 1), (False, 2), (True, 2), (False, 3)], 0),     # tabs it opens itself
     (True, [(False, 1), (True, 2), (True, 2), (True, 2)], 0),                  # put away again, slow to leave
     (True, [(False, 1), (True, 1), (True, 2), (False, 2), (True, 2), (False, 2)], 0),    # one look each time
-    (True, [(False, 1), (True, 1, True), (True, 1, True), (True, 1, True)], 0),          # Chrome's start, late again
     (False, [(False, 1), (True, 1), (True, 1), (True, 1)], 0)])                # Watch live
 def test_a_click_that_arrives_here_opens_the_persons_own_chrome(mac, monkeypatch, hidden, looks, opens):
     b, chromes = mac
     ran, away, looks, b.hidden = [], [], iter(looks), hidden
 
     def look(_seconds=None):
-        front, b._w.placed, *minimised = next(looks, (None, 0.0))
-        monkeypatch.setattr(browser_mod, "_mac_window_open", lambda _pids: not minimised)
+        front, b._w.placed = next(looks, (None, 0.0))
         chromes[:] = [(900, bool(front))]
         b._w.closed = front is None
     monkeypatch.setattr(browser_mod, "chrome_binary",
@@ -166,7 +164,6 @@ def test_watch_live_is_never_undone_by_the_look_for_clicks(mac, monkeypatch):
     monkeypatch.setattr(browser_mod, "_mac_app_hidden", lambda pids, hide: apps.append(hide))
     monkeypatch.setattr(browser_mod.subprocess, "run", lambda cmd, **k: ran.append(cmd))
     monkeypatch.setattr(browser_mod, "chrome_binary", lambda: b.hidden and setattr(b, "hidden", False) or "/A/B/C/D")
-    monkeypatch.setattr(browser_mod, "_mac_window_open", lambda _pids: True)
 
     def look(_seconds):
         looks.append(1)

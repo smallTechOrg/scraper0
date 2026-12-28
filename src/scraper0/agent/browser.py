@@ -643,46 +643,14 @@ def _mac_chromes() -> list[tuple[int, bool]]:
     return found
 
 
-def _mac_window_open(pids) -> bool:
-    """macOS: whether a window of one of `pids` is on the screen (a minimised one, or one of a hidden app, is not). No
-    permission is needed for this. True when it cannot be told."""
-    try:
-        import ctypes
-        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-        cg.CGWindowListCopyWindowInfo.restype = cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
-        cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
-        cf.CFArrayGetCount.restype, cf.CFArrayGetCount.argtypes = ctypes.c_long, [ctypes.c_void_p]
-        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
-        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
-        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]
-        cf.CFRelease.argtypes = [ctypes.c_void_p]
-
-        def number(row, key: str) -> int:
-            value, out = cf.CFDictionaryGetValue(row, ctypes.c_void_p.in_dll(cg, key)), ctypes.c_int64(-1)
-            if value:
-                cf.CFNumberGetValue(value, 4, ctypes.byref(out))          # 4: a 64-bit integer
-            return out.value
-        rows = cg.CGWindowListCopyWindowInfo(1, 0)                        # 1: only what is on the screen
-        if not rows:
-            return True
-        try:
-            return any(number(row, "kCGWindowOwnerPID") in pids and number(row, "kCGWindowLayer") == 0
-                       for row in (cf.CFArrayGetValueAtIndex(rows, i) for i in range(cf.CFArrayGetCount(rows))))
-        finally:
-            cf.CFRelease(rows)
-    except Exception:  # noqa: BLE001
-        return True
-
-
 OFF_SCREEN = -20000     # left of any monitor (Windows itself parks minimised windows at -32000)
 
 
 def _windows_keyboard_back(pids) -> None:
     """Windows: when the runner's Chrome is the window in use, hand the keyboard to the one behind it. Only the
     program in use may choose the next one, but minimising a window always does it; it is then restored where it was,
-    without being activated. Best effort."""
+    without being activated. Restored too soon it takes the keyboard back and keeps it until it is closed, so the other
+    window has to have it first, and it is looked at again. Best effort."""
     if os.name != "nt":
         return
     try:
@@ -690,11 +658,22 @@ def _windows_keyboard_back(pids) -> None:
         from ctypes import wintypes
         user32 = ctypes.WinDLL("user32")
         user32.GetForegroundWindow.restype = wintypes.HWND
-        window, pid = user32.GetForegroundWindow(), wintypes.DWORD()
-        user32.GetWindowThreadProcessId(wintypes.HWND(window), ctypes.byref(pid))
-        if pid.value in pids:
-            user32.ShowWindow(wintypes.HWND(window), 6)      # SW_MINIMIZE: activates the next window
-            user32.ShowWindow(wintypes.HWND(window), 4)      # SW_SHOWNOACTIVATE
+
+        def in_use() -> tuple[int, int]:
+            window, pid = user32.GetForegroundWindow(), wintypes.DWORD()
+            user32.GetWindowThreadProcessId(wintypes.HWND(window), ctypes.byref(pid))
+            return window, pid.value
+        end, calm = time.monotonic() + PLACE_S, 0
+        while calm < 3 and time.monotonic() < end:
+            window, pid = in_use()
+            calm = 0 if pid in pids else calm + 1
+            if pid in pids:
+                user32.ShowWindow(wintypes.HWND(window), 6)      # SW_MINIMIZE: activates the next window
+                given = time.monotonic() + 0.5
+                while in_use()[1] in (0, *pids) and time.monotonic() < given:      # 0: no window has it yet
+                    time.sleep(0.02)
+                user32.ShowWindow(wintypes.HWND(window), 4)      # SW_SHOWNOACTIVATE
+            time.sleep(0.05)
     except Exception:  # noqa: BLE001 — the window is out of sight all the same
         pass
 
@@ -895,12 +874,19 @@ class LocalBrowser:
             if not self.allowed(u):
                 raise RenderError("url_blocked", "the sign-in address is not a public address as seen from this "
                                   "machine", {"url": printable(u)})
-        site = {"base_url": str(base_url).rstrip("/")}
+        site, hidden = {"base_url": str(base_url).rstrip("/")}, self.hidden
         if self._call(lambda w: self._sign_in_open(w, check_url, sign_in_url, cond, site), SIGN_IN_OPEN_S,
                       "browser_unavailable", "the sign-in page did not open in time"):
             return True
         if on_wait is not None:
             on_wait()
+        try:
+            return self._sign_in_wait(cond, site, timeout_s, poll_s)
+        finally:
+            if hidden:
+                self.hide()
+
+    def _sign_in_wait(self, cond: dict, site: dict, timeout_s: float, poll_s: float) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         while True:
             left = deadline - time.monotonic()
@@ -1014,15 +1000,14 @@ class LocalBrowser:
         """macOS, on its own thread while the window is open: when the runner's hidden Chrome comes back to the front,
         the person clicked Chrome's icon or a link. Put it away again and open their own Chrome. What the runner does
         itself also brings it there (its start, a new tab, being shown): each sets `w.placed`, and from then on it has
-        to be seen to leave the front before coming back counts. A click also restores the minimised window; what macOS
-        does late by itself (Chrome's start takes the front a second time) does not."""
+        to be seen to leave the front before coming back counts."""
         left, back = None, 0        # the `placed` it was seen to leave the front with; looks it is back
         while not (w.closed or w.abandoned or w.ctx is None):
             chromes = _mac_chromes()
             first = bool(chromes) and chromes[0][0] in w.browser_pids
             if not (first and chromes[0][1] and self.hidden):
                 left, back = w.placed, 0
-            elif left != w.placed or not _mac_window_open(w.browser_pids):    # the runner's own doing, or macOS's
+            elif left != w.placed:                            # the runner's own doing, and it may stay a while
                 back = 0
                 self._hide_app(w)
             else:
@@ -1630,6 +1615,9 @@ class LocalBrowser:
             page.goto(sign_in_url, wait_until="domcontentloaded", timeout=30_000)
         except Exception:  # noqa: BLE001 — the person can still sign in from whatever loaded
             pass
+        with self._hiding:
+            self.hidden = False                     # also a hidden window: the person has to see it (`sign_in` hides it)
+        self._place_window(w)
         try:
             page.bring_to_front()
         except Exception:  # noqa: BLE001
