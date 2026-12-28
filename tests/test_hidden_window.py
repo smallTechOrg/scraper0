@@ -87,8 +87,10 @@ def test_the_window_stays_hidden_while_pages_load_and_shows_when_asked(tmp_path)
     def another_tab(w):
         guarded = _GuardedContext(b, w, w.ctx)
         first, second = guarded.new_page(), guarded.new_page()       # the runner tab, then a real new one
+        height = second.evaluate("innerHeight")
         second.close()
         first.close()
+        return height
     try:
         b.start()
         _until(b, "hidden")
@@ -97,7 +99,8 @@ def test_the_window_stays_hidden_while_pages_load_and_shows_when_asked(tmp_path)
         assert page["n"] == 40 and page["frames"] > 30 and shot.startswith(b"\xff\xd8\xff")
         assert _state(b) == "hidden"
         assert _in_front() == foreground                             # the keyboard is where it was
-        b._call(another_tab, 20, "x", "x")
+        assert b._call(another_tab, 20, "x", "x") > 300              # a page with room to click, though out of sight
+        assert _in_front() == foreground
         _until(b, "hidden")
         b.show()
         _until(b, "shown")

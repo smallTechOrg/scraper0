@@ -646,32 +646,45 @@ OFF_SCREEN = -20000     # left of any monitor (Windows itself parks minimised wi
 
 
 def _windows_keyboard_back(pids) -> None:
-    """Windows: when the runner's Chrome is the window in use, hand the keyboard to the one behind it. Only the
-    program in use may choose the next one, but minimising a window always does it; it is then restored where it was,
-    without being activated. Restored too soon it takes the keyboard back and keeps it until it is closed, so the other
-    window has to have it first, and it is looked at again. Best effort."""
+    """Windows: when the runner's Chrome is the window in use, hand the keyboard to the window behind it, the one that
+    was in use before. Only the program in use may choose the next one, so this thread shares its input for that
+    moment. Minimising Chrome would do it too, but a tab opened just then gets a page a few pixels high, on which
+    nothing can be clicked. Looked at again, as Chrome may still be coming to the front. Best effort."""
     if os.name != "nt":
         return
     try:
         import ctypes
         from ctypes import wintypes
-        user32 = ctypes.WinDLL("user32")
-        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32, kernel32, dwm = (ctypes.WinDLL(name) for name in ("user32", "kernel32", "dwmapi"))
+        user32.GetForegroundWindow.restype = user32.GetWindow.restype = wintypes.HWND
 
-        def in_use() -> tuple[int, int]:
-            window, pid = user32.GetForegroundWindow(), wintypes.DWORD()
-            user32.GetWindowThreadProcessId(wintypes.HWND(window), ctypes.byref(pid))
-            return window, pid.value
+        def owner(window) -> tuple[int, int]:
+            pid = wintypes.DWORD()
+            thread = user32.GetWindowThreadProcessId(wintypes.HWND(window), ctypes.byref(pid))
+            return pid.value, thread
+
+        def usable(window) -> bool:
+            cloaked = wintypes.DWORD()                           # a suspended app's window: "visible", but not there
+            dwm.DwmGetWindowAttribute(wintypes.HWND(window), 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+            handle = wintypes.HWND(window)
+            return bool(user32.IsWindowVisible(handle) and user32.IsWindowEnabled(handle) and not cloaked.value
+                        and not user32.IsIconic(handle) and user32.GetWindowTextLengthW(handle)
+                        and owner(window)[0] not in pids)
         end, calm = time.monotonic() + 4, 0
         while calm < 3 and time.monotonic() < end:
-            window, pid = in_use()
+            window = user32.GetForegroundWindow()
+            pid, thread = owner(window)
             calm = 0 if pid in pids else calm + 1
             if pid in pids:
-                user32.ShowWindow(wintypes.HWND(window), 6)      # SW_MINIMIZE: activates the next window
-                given = time.monotonic() + 0.5
-                while in_use()[1] in (0, *pids) and time.monotonic() < given:      # 0: no window has it yet
-                    time.sleep(0.02)
-                user32.ShowWindow(wintypes.HWND(window), 4)      # SW_SHOWNOACTIVATE
+                behind = user32.GetWindow(wintypes.HWND(window), 2)                # 2: the next one down
+                while behind and not usable(behind):
+                    behind = user32.GetWindow(wintypes.HWND(behind), 2)
+                me = kernel32.GetCurrentThreadId()
+                if behind and user32.AttachThreadInput(me, thread, True):
+                    try:
+                        user32.SetForegroundWindow(wintypes.HWND(behind))
+                    finally:
+                        user32.AttachThreadInput(me, thread, False)
             time.sleep(0.05)
     except Exception:  # noqa: BLE001 — the window is out of sight all the same
         pass
