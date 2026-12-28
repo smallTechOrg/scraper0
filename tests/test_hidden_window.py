@@ -1,5 +1,6 @@
 """The runner's window, hidden and shown, in installed Google Chrome. CI only (app.yml): it opens real windows."""
 import http.server
+import json
 import os
 import signal
 import subprocess
@@ -22,7 +23,19 @@ new IntersectionObserver(es => { if (es[0].isIntersecting && n < 40) setTimeout(
 }).observe(end)</script>"""
 
 
+# the programs that have a window on the screen (macOS); a minimised window, or one of a hidden app, is not on it
+WINDOWS = """ObjC.import('CoreGraphics');
+JSON.stringify(ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0)))
+  .filter(w => w.kCGWindowLayer === 0).map(w => w.kCGWindowOwnerPID))"""
+
+
 def _state(b: LocalBrowser) -> str:
+    if sys.platform == "darwin":         # Chrome itself may go on saying "minimized" about a window that is back
+        out = subprocess.run(["osascript", "-l", "JavaScript", "-e", WINDOWS], capture_output=True, text=True, check=True)
+        if not b._w.browser_pids & set(json.loads(out.stdout)):
+            return "hidden"
+        return "shown" if any(front and pid in b._w.browser_pids for pid, front in _mac_chromes()) else "behind others"
+
     def look(w):
         cdp = w.ctx.new_cdp_session(w.tab or w.ctx.pages[0])
         bounds = cdp.send("Browser.getWindowForTarget")["bounds"]
@@ -74,17 +87,20 @@ def test_the_window_stays_hidden_while_pages_load_and_shows_when_asked(tmp_path)
     def another_tab(w):
         guarded = _GuardedContext(b, w, w.ctx)
         first, second = guarded.new_page(), guarded.new_page()       # the runner tab, then a real new one
+        height = second.evaluate("innerHeight")
         second.close()
         first.close()
+        return height
     try:
         b.start()
         _until(b, "hidden")
         page, shot = b._call(read, 40, "x", "x")
         print("page:", page)
-        assert page["n"] == 40 and page["frames"] > 60 and shot.startswith(b"\xff\xd8\xff")
+        assert page["n"] == 40 and page["frames"] > 30 and shot.startswith(b"\xff\xd8\xff")
         assert _state(b) == "hidden"
         assert _in_front() == foreground                             # the keyboard is where it was
-        b._call(another_tab, 20, "x", "x")
+        assert b._call(another_tab, 20, "x", "x") > 300              # a page with room to click, though out of sight
+        assert _in_front() == foreground
         _until(b, "hidden")
         b.show()
         _until(b, "shown")

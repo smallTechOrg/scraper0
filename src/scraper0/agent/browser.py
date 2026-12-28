@@ -646,21 +646,46 @@ OFF_SCREEN = -20000     # left of any monitor (Windows itself parks minimised wi
 
 
 def _windows_keyboard_back(pids) -> None:
-    """Windows: when the runner's Chrome is the window in use, hand the keyboard to the one behind it. Only the
-    program in use may choose the next one, but minimising a window always does it; it is then restored where it was,
-    without being activated. Best effort."""
+    """Windows: when the runner's Chrome is the window in use, hand the keyboard to the window behind it, the one that
+    was in use before. Only the program in use may choose the next one, so this thread shares its input for that
+    moment. Minimising Chrome would do it too, but a tab opened just then gets a page a few pixels high, on which
+    nothing can be clicked. Looked at again, as Chrome may still be coming to the front. Best effort."""
     if os.name != "nt":
         return
     try:
         import ctypes
         from ctypes import wintypes
-        user32 = ctypes.WinDLL("user32")
-        user32.GetForegroundWindow.restype = wintypes.HWND
-        window, pid = user32.GetForegroundWindow(), wintypes.DWORD()
-        user32.GetWindowThreadProcessId(wintypes.HWND(window), ctypes.byref(pid))
-        if pid.value in pids:
-            user32.ShowWindow(wintypes.HWND(window), 6)      # SW_MINIMIZE: activates the next window
-            user32.ShowWindow(wintypes.HWND(window), 4)      # SW_SHOWNOACTIVATE
+        user32, kernel32, dwm = (ctypes.WinDLL(name) for name in ("user32", "kernel32", "dwmapi"))
+        user32.GetForegroundWindow.restype = user32.GetWindow.restype = wintypes.HWND
+
+        def owner(window) -> tuple[int, int]:
+            pid = wintypes.DWORD()
+            thread = user32.GetWindowThreadProcessId(wintypes.HWND(window), ctypes.byref(pid))
+            return pid.value, thread
+
+        def usable(window) -> bool:
+            cloaked = wintypes.DWORD()                           # a suspended app's window: "visible", but not there
+            dwm.DwmGetWindowAttribute(wintypes.HWND(window), 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+            handle = wintypes.HWND(window)
+            return bool(user32.IsWindowVisible(handle) and user32.IsWindowEnabled(handle) and not cloaked.value
+                        and not user32.IsIconic(handle) and user32.GetWindowTextLengthW(handle)
+                        and owner(window)[0] not in pids)
+        end, calm = time.monotonic() + 4, 0
+        while calm < 3 and time.monotonic() < end:
+            window = user32.GetForegroundWindow()
+            pid, thread = owner(window)
+            calm = 0 if pid in pids else calm + 1
+            if pid in pids:
+                behind = user32.GetWindow(wintypes.HWND(window), 2)                # 2: the next one down
+                while behind and not usable(behind):
+                    behind = user32.GetWindow(wintypes.HWND(behind), 2)
+                me = kernel32.GetCurrentThreadId()
+                if behind and user32.AttachThreadInput(me, thread, True):
+                    try:
+                        user32.SetForegroundWindow(wintypes.HWND(behind))
+                    finally:
+                        user32.AttachThreadInput(me, thread, False)
+            time.sleep(0.05)
     except Exception:  # noqa: BLE001 — the window is out of sight all the same
         pass
 
@@ -734,6 +759,7 @@ class LocalBrowser:
         self.channel: str | None = None           # what is running: "chrome" | "chromium"
         self.restarts = 0                         # how many times a wedged browser was killed
         self._lock = threading.Lock()
+        self._hiding = threading.Lock()           # held while the app is hidden or shown (macOS): the last wish wins
         self._w: _Worker | None = None
         self._used = 0.0                          # when the last call ended (time.monotonic)
         self._host_ok: dict[str, bool] = {}
@@ -860,12 +886,19 @@ class LocalBrowser:
             if not self.allowed(u):
                 raise RenderError("url_blocked", "the sign-in address is not a public address as seen from this "
                                   "machine", {"url": printable(u)})
-        site = {"base_url": str(base_url).rstrip("/")}
+        site, hidden = {"base_url": str(base_url).rstrip("/")}, self.hidden
         if self._call(lambda w: self._sign_in_open(w, check_url, sign_in_url, cond, site), SIGN_IN_OPEN_S,
                       "browser_unavailable", "the sign-in page did not open in time"):
             return True
         if on_wait is not None:
             on_wait()
+        try:
+            return self._sign_in_wait(cond, site, timeout_s, poll_s)
+        finally:
+            if hidden:
+                self.hide()
+
+    def _sign_in_wait(self, cond: dict, site: dict, timeout_s: float, poll_s: float) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         while True:
             left = deadline - time.monotonic()
@@ -890,7 +923,8 @@ class LocalBrowser:
         self._ask_window(hidden=True)
 
     def _ask_window(self, hidden: bool) -> None:
-        self.hidden = hidden
+        with self._hiding:
+            self.hidden = hidden
         w = self._w
         if w is None or w.thread is None or not w.thread.is_alive():
             if not hidden:
@@ -936,7 +970,7 @@ class LocalBrowser:
                         place(left=60, top=40, width=1280, height=900)
             finally:
                 cdp.detach()
-            _mac_app_hidden(w.browser_pids, self.hidden)
+            self._hide_app(w)
             w.placed = time.monotonic()
             if self.hidden:
                 _windows_keyboard_back(w.browser_pids)
@@ -944,6 +978,11 @@ class LocalBrowser:
                 page.bring_to_front()
         except Exception:  # noqa: BLE001 — the window is gone, or a page is in the way: nothing to show or hide
             pass
+
+    def _hide_app(self, w: _Worker) -> None:
+        """macOS: the runner's Chrome as an app, hidden or shown as it was last asked."""
+        with self._hiding:
+            _mac_app_hidden(w.browser_pids, self.hidden)
 
     def in_the_way(self) -> bool:
         """macOS: whether the runner's hidden Chrome gets, or would get if it opened now, the clicks on Chrome's icon
@@ -972,12 +1011,12 @@ class LocalBrowser:
                 left, back = w.placed, 0
             elif left != w.placed:                            # the runner's own doing, and it may stay a while
                 back = 0
-                _mac_app_hidden(w.browser_pids, True)
+                self._hide_app(w)
             else:
                 back += 1
                 binary = chrome_binary()
-                if back == 2 and binary:                      # one look can be a tab that is just being opened
-                    _mac_app_hidden(w.browser_pids, True)     # at once; hide() waits for the browser's own thread
+                if back == 2 and binary and self.hidden:      # one look can be a tab that is just being opened
+                    self._hide_app(w)                         # at once; hide() waits for the browser's own thread
                     self.hide()                               # the click also restored the minimised window
                     subprocess.run(["/usr/bin/open", "-n", "-a", str(Path(binary).parents[2])], capture_output=True,
                                    check=False)
@@ -1578,6 +1617,9 @@ class LocalBrowser:
             page.goto(sign_in_url, wait_until="domcontentloaded", timeout=30_000)
         except Exception:  # noqa: BLE001 — the person can still sign in from whatever loaded
             pass
+        with self._hiding:
+            self.hidden = False                     # also a hidden window: the person has to see it (`sign_in` hides it)
+        self._place_window(w)
         try:
             page.bring_to_front()
         except Exception:  # noqa: BLE001

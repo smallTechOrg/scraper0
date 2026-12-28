@@ -124,3 +124,21 @@ def test_what_the_runner_does_itself_is_not_a_click(mac, monkeypatch):
     w.ctx = SimpleNamespace(new_cdp_session=lambda _page: seen.append(w.placed))
     b._place_window(w)
     assert seen[1] > 0
+
+
+def test_watch_live_is_never_undone_by_the_look_for_clicks(mac, monkeypatch):
+    """Asked for between the look and what follows from it: the last wish wins, and no other Chrome opens."""
+    b, chromes = mac
+    apps, ran, looks = [], [], []
+    monkeypatch.setattr(browser_mod, "_mac_app_hidden", lambda pids, hide: apps.append(hide))
+    monkeypatch.setattr(browser_mod.subprocess, "run", lambda cmd, **k: ran.append(cmd))
+    monkeypatch.setattr(browser_mod, "chrome_binary", lambda: b.hidden and setattr(b, "hidden", False) or "/A/B/C/D")
+
+    def look(_seconds):
+        looks.append(1)
+        chromes[:] = [(900, True)]
+        b._w.closed = len(looks) > 3
+    chromes[:] = [(900, False)]
+    monkeypatch.setattr(browser_mod.time, "sleep", look)
+    b._give_clicks_back(b._w)
+    assert ran == [] and True not in apps
