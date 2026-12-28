@@ -192,7 +192,8 @@ class EntitySpecRow(Base):
 
 class Job(Base):
     __tablename__ = "jobs"
-    __table_args__ = (Index("ix_jobs_runner_queue", "runner_user_id", "status"),)
+    __table_args__ = (Index("ix_jobs_runner_queue", "runner_user_id", "status"),
+                      Index("uq_jobs_idem", "tenant_id", "idem_hash", unique=True))
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     tenant_id: Mapped[str] = mapped_column(String(32), index=True)
     kind: Mapped[str] = mapped_column(String(32))                                # site_* | connector (old: crawl, ingest)
@@ -213,6 +214,8 @@ class Job(Base):
     runner_id: Mapped[str | None] = mapped_column(String(32), nullable=True)        # the runner that claimed it
     claim_deadline_at: Mapped[datetime | None] = mapped_column(TS, nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)       # machine-readable failure reason
+    # sha256(site | action | Idempotency-Key) of a local read sent with a key (NULL = none): one job per key and tenant
+    idem_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class JobEvent(Base):

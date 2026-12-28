@@ -1505,7 +1505,8 @@ their output. Every field maps 1:1 onto sales0's `KeywordScrapeResult` (one pass
 `reactions`, `comments`, `reposts` (int) with `reactions_raw`, `comments_raw`, `reposts_raw` (≤ 20 characters),
 `links` (≤ 25 strings of ≤ 500), `hashtags` (≤ 30), `images` (int), `has_video` (bool), `outer_html` (only when the
 card's HTML is ≤ 20,000 characters; redacted with `Redactor.html`, P3.9), `outer_html_len` (int), `strategy`,
-`card_index`, `menu_label`, `component_key`, `post_href`, `author_profile_url`, `author_headline`, `via` (field →
+`card_index`, `menu_label`, `component_key` (the card's own id: the stable one, see
+[sales0-integration.md](sales0-integration.md) "Outputs"), `post_href`, `author_profile_url`, `author_headline`, `via` (field →
 which selector found it, ≤ 30 entries); and two keys sales0's dict does not have yet: `copied_url` (what "Copy link
 to post" copied when it was not used as `url`, e.g. an `lnkd.in` short link, query and fragment dropped) and
 `trimmed: true` (set when `outer_html` or `inner_text` was dropped to fit the size cap, P3.9).
@@ -1968,6 +1969,26 @@ gains the 0007 round trip). The `PRAGMA foreign_keys=OFF` of P2.6 already covers
 The agent's import set (P2.8) also loads none of the new modules' forbidden imports: `core.safety`, `core.pace` and
 `core.collectors` are standard library plus the Playwright page they are given. `local_problem` still refuses AI and
 captcha steps; a LinkedIn safety page is a stop, never something to solve. `complete` still refuses `ai_calls` ≠ 0.
+
+### P3.15 Sending a read again (`Idempotency-Key`)
+
+A caller that loses the answer to a submit (a dropped connection, its own restart) cannot tell whether a job was
+queued. With an `Idempotency-Key` header (1 to 200 characters) on `POST …/{action}/read` of a **local** action it
+sends the same call again and gets that job:
+
+- **One job per key**, per tenant, site and action, kept as long as the job. The answer is the job as it stands: 202
+  while it runs, else its 200 or its error, exactly as the first call would have had it. `replayed` is added to a 200
+  or 202 of a call sent with a key: `true` when an earlier call queued the job. A repeat needs no online runner,
+  counts no page load and is not paced.
+- **A failure is an answer too.** To read the page again, send a new key.
+- **A refused call leaves its key free:** 429, 503 `runner_offline`, 404 and 422 answers with no `job_id` queued
+  nothing, so the same key may be sent later.
+- **A key names one call.** With another `run_as` or input it is 422 `invalid_input`, with the first job's `job_id`.
+- **Two at once:** one queues the job, the other answers it, also when the pace between two calls would refuse it.
+- Without the header nothing changes. A cloud action checks the header's shape and otherwise ignores it.
+
+Stored as `jobs.idem_hash` = sha256 of `site|action|key`, unique per tenant (migration `0012_read_keys`).
+Tests: `tests/test_local_read_keys.py`.
 
 ## Phase 5: Scheduled posts on a LinkedIn company page (content0)
 

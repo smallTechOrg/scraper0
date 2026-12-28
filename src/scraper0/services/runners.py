@@ -440,13 +440,15 @@ def resolve_account(tenant_id: str, email: str) -> dict:
     raise SiteError(503, "runner_offline", MESSAGES["runner_offline"])
 
 
-def submit_local(tenant_id: str, user_id: str, kind: str, input: dict) -> str:
+def submit_local(tenant_id: str, user_id: str, kind: str, input: dict, idem_hash: str | None = None) -> str:
     """Queue a job for that person's runner → job id. It is never dispatched: the runner claims it, within
-    runner_claim_timeout_s."""
+    runner_claim_timeout_s. `idem_hash` is the call's Idempotency-Key (IntegrityError when a job has it already)."""
     if kind not in job_runner.KINDS:
         raise job_runner.JobInputError(f"kind must be one of {sorted(job_runner.KINDS)}")
     with session_scope() as s:
-        return add_local_job(s, tenant_id, user_id, kind, input).id
+        j = add_local_job(s, tenant_id, user_id, kind, input)
+        j.idem_hash = idem_hash
+        return j.id
 
 
 def add_local_job(s, tenant_id: str, user_id: str, kind: str, input: dict) -> Job:

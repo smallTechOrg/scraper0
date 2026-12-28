@@ -391,11 +391,22 @@ def _check_plan_input(plan: dict, inp: dict, auth: dict | None) -> None:
         raise SiteError(422, "invalid_input", str(e)) from None
 
 
+def _checked_key(idem_key: str | None) -> str | None:
+    """An Idempotency-Key header → the key, or None when none was sent."""
+    if idem_key is None:
+        return None
+    idem_key = idem_key.strip()
+    if not idem_key or len(idem_key) > 200 or not sites_svc._encodable(idem_key):
+        raise SiteError(422, "invalid_input", "Idempotency-Key must be 1–200 characters")
+    return idem_key
+
+
 def read_lookup(tenant_id: str, site_id: str, name: str, body: dict, caller_email: str | None = None,
-                trigger: dict | None = None) -> tuple[int, dict]:
+                trigger: dict | None = None, idem_key: str | None = None) -> tuple[int, dict]:
     """A lookup read. `caller_email` is the signed-in person of a dashboard call (None for an API key): the default
-    `run_as` of a local action. On a cloud action `run_as` is ignored: only its type is checked. `trigger` is what
-    started the call (recorded on a cloud job; see services/monitoring.py)."""
+    `run_as` of a local action. On a cloud action `run_as` and `idem_key` are ignored: only their shape is checked.
+    `trigger` is what started the call (recorded on a cloud job; see services/monitoring.py)."""
+    idem_key = _checked_key(idem_key)
     timeout = _num(body.get("timeout_s"), "timeout_s", DEFAULT_READ_TIMEOUT_S, 0, MAX_READ_TIMEOUT_S)
     inp, auth = body.get("input"), body.get("auth")
     if not isinstance(inp, dict):
@@ -416,7 +427,7 @@ def read_lookup(tenant_id: str, site_id: str, name: str, body: dict, caller_emai
         base_url = sites_svc.get_site(s, site_id).base_url
     if local:                              # the browser work happens on a person's local runner
         return _read_local(tenant_id, site_id, base_url, name, version, implementation, snapshot, inp, auth, run_as,
-                           caller_email, timeout)
+                           caller_email, timeout, idem_key)
     if plan is not None:                   # an action plan: checked before anything touches the site
         _check_plan_input(plan, inp, auth)
         job = {"site_id": site_id, "action": name, "version": version, "data": inp}
@@ -534,14 +545,36 @@ def _local_render(site_id: str, base_url: str, name: str, version: int, snapshot
     return {"url": url}, {"type": "render", "options": options}
 
 
+def _read_job(tenant_id: str, idem_hash: str) -> dict | None:
+    """The job a local read with this key queued before, or None."""
+    with session_scope() as s:
+        j = s.scalar(select(Job).where(Job.tenant_id == tenant_id, Job.idem_hash == idem_hash))
+        return None if j is None else {"id": j.id, "input": dict(j.input or {})}
+
+
+def _read_again(tenant_id: str, idem_hash: str, email: str, version: int, data: dict) -> dict | None:
+    """The job of an earlier call with the same Idempotency-Key, or None. A key names one call: sent with another
+    person or input it is refused, so that nobody gets the answer to a different question. (Inputs are compared
+    within one version of the action: a new version may fill in other defaults.)"""
+    job = _read_job(tenant_id, idem_hash)
+    if job is None:
+        return None
+    was = job["input"]
+    if str(was.get("run_as") or "").lower() != email or (was.get("version") == version and was.get("data") != data):
+        raise SiteError(422, "invalid_input", "this Idempotency-Key was already used for a call with another run_as or "
+                                              "input: send a new key", job_id=job["id"])
+    return job
+
+
 def _read_local(tenant_id: str, site_id: str, base_url: str, name: str, version: int, implementation: str,
                 snapshot: dict,
                 inp: dict, auth: dict | None, run_as: str | None, caller_email: str | None,
-                timeout: float) -> tuple[int, dict]:
+                timeout: float, idem_key: str | None = None) -> tuple[int, dict]:
     """Queue the lookup for the named person's runner and wait for it. Everything is checked before anything is
-    queued, in this order: the call (auth refused), the action's own checks (plan or render), run_as → a paired,
+    queued, in this order: the call (auth refused), the action's own checks (plan or render), a job already queued
+    with this Idempotency-Key (answered as it stands: no runner, no pacing, no second job), run_as → a paired,
     online runner (404 runner_not_found | 503 runner_offline), then pacing (429 runner_rate_limited). A missing or
-    offline runner, or a caller going too fast, is refused at once with no job (fail fast)."""
+    offline runner, or a caller going too fast, is refused at once with no job (fail fast), and leaves the key free."""
     from scraper0.services import pacing
     from scraper0.services import runners      # runners imports services.sites: never import it at module top there
     if auth is not None:                       # even an empty one: credentials are never sent to a runner (A28)
@@ -560,12 +593,29 @@ def _read_local(tenant_id: str, site_id: str, base_url: str, name: str, version:
     if not email:
         raise SiteError(422, "invalid_input", "run_as is required for a local action: the sign-in email of the "
                                               "person whose local runner runs it")
+    idem_hash = None
+    if idem_key is not None:
+        idem_hash = hashlib.sha256(f"{site_id}|{name}|{idem_key}".encode()).hexdigest()
+        prior = _read_again(tenant_id, idem_hash, email, version, data)
+        if prior is not None:
+            return _follow_local(site_id, name, prior["id"], timeout, replayed=True)
     account = runners.resolve_account(tenant_id, email)       # 404 runner_not_found | 503 runner_offline; no job
     with session_scope() as s:
         limits = pacing.effective(sites_svc.get_site(s, site_id))
     n = local.pop("page_loads", 1)       # a render is one page load
     # 429 runner_rate_limited (cooldown | page_loads | daily | interval); no job
-    budget = pacing.reserve(account["user_id"], site_id, limits, page_loads=n)
+    try:
+        budget = pacing.reserve(account["user_id"], site_id, limits, page_loads=n)
+    except SiteError as e:
+        # the same call sent twice at once: the other one reserved first and is queuing its job right now
+        if idem_hash is None or e.extra.get("limit") != "interval":
+            raise
+        deadline = time.monotonic() + CONCURRENT_WAIT_S
+        while (prior := _read_again(tenant_id, idem_hash, email, version, data)) is None:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+        return _follow_local(site_id, name, prior["id"], timeout, replayed=True)
     # the budget the runner enforces and the server settles. A render job carries it only while queued, so that one
     # never claimed (runner_offline at its deadline, cancelled while queued) gets its page load back; the claim
     # takes it off (the runner is handed the Phase 2 render job, and a claimed render stays charged its one load)
@@ -573,19 +623,32 @@ def _read_local(tenant_id: str, site_id: str, base_url: str, name: str, version:
     job = {"site_id": site_id, "action": name, "version": version, "data": data, "run_as": account["email"],
            "local": local}
     try:
-        job_id = runners.submit_local(tenant_id, account["user_id"], "site_lookup", job)      # never dispatched
-    except Exception:
+        job_id = runners.submit_local(tenant_id, account["user_id"], "site_lookup", job, idem_hash)   # never dispatched
+    except Exception as e:
         with session_scope() as s:         # nothing was queued: the reserved page loads go back
             pacing.settle(s, account["user_id"], site_id, budget, 0)
-        raise
+        prior = (_read_again(tenant_id, idem_hash, email, version, data)
+                 if idem_hash is not None and isinstance(e, IntegrityError) else None)
+        if prior is None:
+            raise
+        return _follow_local(site_id, name, prior["id"], timeout, replayed=True)      # the same call got there first
+    return _follow_local(site_id, name, job_id, timeout, replayed=None if idem_hash is None else False)
+
+
+def _follow_local(site_id: str, name: str, job_id: str, timeout: float, replayed: bool | None) -> tuple[int, dict]:
+    """Wait for a local read's job → its /v2 answer, or 202 when it is still running at the timeout. `replayed` (a
+    call sent with an Idempotency-Key) says whether an earlier call queued the job."""
+    from scraper0.services import runners
+    mark = {} if replayed is None else {"replayed": replayed}
     st = runners.wait_local(job_id, timeout)        # timeout_s 0: one check of the deadlines, then 202 (P3.7)
     if st is None:
-        return 202, {"job_id": job_id}
+        return 202, {"job_id": job_id, **mark}
     with session_scope() as s:
         j = s.get(Job, job_id)
         status, code, error = (j.status, j.error_code, j.error) if j is not None else ("failed", None, None)
-        result = (j.result or {}) if j is not None else {}
-    return _local_answer(site_id, name, version, job_id, account["email"], status, code, error, result)
+        result, call = ((j.result or {}), dict(j.input or {})) if j is not None else ({}, {})
+    status, out = _local_answer(site_id, name, call.get("version"), job_id, call.get("run_as"), status, code, error, result)
+    return status, {**out, **mark}
 
 
 _NO_CAPTURE = object()
