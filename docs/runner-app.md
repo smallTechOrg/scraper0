@@ -17,8 +17,8 @@ A site's plan (steps, addresses, selectors, limits, pacing) comes from the serve
 ## Release a version
 
 1. Set the same version in `src/scraper0/__init__.py`, `desktop/src-tauri/tauri.conf.json` and `desktop/src-tauri/Cargo.toml` (`desktop/check_version.py` checks them).
-2. Merge, then tag that commit: `git tag app-v0.2.3 && git push origin app-v0.2.3`.
-3. `.github/workflows/app.yml` builds the installers, drives the packaged runner in real Chrome on each system, and publishes a GitHub release. Installed apps look for one about every six hours, and install it between two jobs.
+2. Merge, then tag that commit: `git tag app-v0.2.4 && git push origin app-v0.2.4`.
+3. `.github/workflows/app.yml` builds the installers, drives the packaged runner in real Chrome on each system, and publishes a GitHub release. Installed apps look for one about every six hours, and install it between two jobs. A look or a download that fails is tried again after a minute, then after twice as long each time; the runner's log says why (`app_update_failed`).
 
 The dashboard's download buttons point at the latest release, so don't publish other kinds of releases in this repository as "latest".
 
