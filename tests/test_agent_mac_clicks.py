@@ -81,6 +81,7 @@ def test_it_makes_way_only_when_idle(mac, monkeypatch):
     (True, [(True, 1), (True, 1), (True, 1), (True, 1)], 0),                   # its own start, slow to leave the front
     (True, [(False, 1), (True, 1), (False, 2), (True, 2), (False, 3)], 0),     # tabs it opens itself
     (True, [(False, 1), (True, 2), (True, 2), (True, 2)], 0),                  # put away again, slow to leave
+    (True, [(False, 1), (True, 1), (True, 2), (False, 2), (True, 2), (False, 2)], 0),    # one look each time
     (False, [(False, 1), (True, 1), (True, 1), (True, 1)], 0)])                # Watch live
 def test_a_click_that_arrives_here_opens_the_persons_own_chrome(mac, monkeypatch, hidden, looks, opens):
     b, chromes = mac
@@ -99,3 +100,27 @@ def test_a_click_that_arrives_here_opens_the_persons_own_chrome(mac, monkeypatch
     b._give_clicks_back(b._w)
     assert ran == [["/usr/bin/open", "-n", "-a", str(Path("/Applications/Google Chrome.app"))]] * opens
     assert all(away) and (away or not opens)
+
+
+def test_what_the_runner_does_itself_is_not_a_click(mac, monkeypatch):
+    """Each of these keeps its Chrome in front for a while, and its thread may be busy: `placed` changes at once."""
+    b, _ = mac
+    w = b._w
+    w.thread, w.window = SimpleNamespace(is_alive=lambda: True), browser_mod.threading.Event()
+    w.q = SimpleNamespace(put=lambda job: None)          # a page render: nothing asked of the thread happens yet
+    b.hide()
+    assert w.placed > 0
+
+    seen = []
+    w.placed, w.tab, w.tab_busy, w.opening = 0.0, None, False, False
+    w.ctx = SimpleNamespace(new_page=lambda: seen.append(w.placed) or object())
+    monkeypatch.setattr(b, "_guard", lambda *_: None)
+    monkeypatch.setattr(b, "_place_window", lambda _w: None)
+    browser_mod._GuardedContext(b, w, w.ctx).new_page()
+    assert seen[0] > 0
+
+    monkeypatch.undo()
+    w.placed, w.tab = 0.0, object()
+    w.ctx = SimpleNamespace(new_cdp_session=lambda _page: seen.append(w.placed))
+    b._place_window(w)
+    assert seen[1] > 0

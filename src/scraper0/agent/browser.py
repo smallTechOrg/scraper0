@@ -509,7 +509,7 @@ class _Worker:
         self.tab = None                   # the runner's own tab, reused by every job (see _GuardedContext)
         self.tab_busy = False
         self.window = threading.Event()   # the person asked to see or hide the window (LocalBrowser.show, hide)
-        self.placed = 0.0                 # when the window was last put away or shown (time.monotonic)
+        self.placed = 0.0                 # when the runner last moved its window, or began to (time.monotonic)
 
 
 _IDLE_HTML = ("<!doctype html><title>scraper0 runner · idle</title><body style=\"font:15px system-ui;margin:3em;"
@@ -692,6 +692,7 @@ class _GuardedContext:
                 return _ReusedTab(w, w.tab)
             w.tab = None
         w.opening = True                     # the "page" event must not guard this tab a second time
+        w.placed = time.monotonic()          # the tab brings Chrome to the front: not a click (_give_clicks_back)
         try:
             page = self._ctx.new_page()
         finally:
@@ -895,6 +896,7 @@ class LocalBrowser:
             if not hidden:
                 self._post(self._ensure_ctx)      # closed between two jobs (make_way): open it to be seen
             return
+        w.placed = time.monotonic()               # still in front until its thread gets to it: not a click
         w.window.set()
         w.q.put((self._window_if_asked, {}, threading.Event()))
 
@@ -909,6 +911,7 @@ class LocalBrowser:
         more as they are scrolled stop doing it (half the posts were missing). On a Mac it draws as before."""
         if self.headless or w.ctx is None or w.closed or w.abandoned:
             return
+        w.placed = time.monotonic()
         try:
             page = w.tab or w.ctx.pages[0]
             cdp = w.ctx.new_cdp_session(page)
@@ -958,14 +961,17 @@ class LocalBrowser:
 
     def _give_clicks_back(self, w: _Worker) -> None:
         """macOS, on its own thread while the window is open: when the runner's hidden Chrome comes back to the front,
-        the person clicked Chrome's icon or a link. Put it away again and open their own Chrome."""
-        left, back = None, 0        # the time it was put away, once it was seen to leave the front; looks it is back
+        the person clicked Chrome's icon or a link. Put it away again and open their own Chrome. What the runner does
+        itself also brings it there (its start, a new tab, being shown): each sets `w.placed`, and from then on it has
+        to be seen to leave the front before coming back counts."""
+        left, back = None, 0        # the `placed` it was seen to leave the front with; looks it is back
         while not (w.closed or w.abandoned or w.ctx is None):
             chromes = _mac_chromes()
             first = bool(chromes) and chromes[0][0] in w.browser_pids
             if not (first and chromes[0][1] and self.hidden):
                 left, back = w.placed, 0
-            elif left != w.placed:                            # it starts in front, and may stay there a while
+            elif left != w.placed:                            # the runner's own doing, and it may stay a while
+                back = 0
                 _mac_app_hidden(w.browser_pids, True)
             else:
                 back += 1
