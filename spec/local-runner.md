@@ -1,17 +1,16 @@
 # Local runner: browser jobs on a person's own machine
 
 Some sites cannot be scraped or acted on from GCP: datacenter IPs are blocked, or the action needs a real person's
-logged-in session (LinkedIn reads for sales0; later, posting to a LinkedIn company page for content0). The **local runner** is a program on
-a person's machine that pairs with scraper0, takes browser jobs from it, runs them in a local Chrome, and returns the
-results. Callers (sales0, content0, hashtaglocal) keep calling `/v2/sites/…` ([api-v2.md](api-v2.md)); they never talk
+logged-in session (LinkedIn reads for sales0). The **local runner** is a program on a person's machine that pairs
+with scraper0, takes browser jobs from it, runs them in a local Chrome, and returns the results. Callers (sales0, content0, hashtaglocal) keep calling `/v2/sites/…` ([api-v2.md](api-v2.md)); they never talk
 to the machine.
 
 Phases and build slices: [roadmap.md](roadmap.md). AI use (none on the run path): [agent.md](agent.md).
 This file is the contract for **Phase 1** (transport + local render), **Phase 2** ([below](#phase-2-local-plans-sign-in-state-pacing-and-redaction):
 local plans, sign-in state, pacing, redaction), **Phase 3** ([below](#phase-3-linkedin-reads-for-sales0): LinkedIn
 reads for sales0, page budgets, safety stops), **Phase 5** ([below](#phase-5-scheduled-posts-on-a-linkedin-company-page-content0):
-scheduled posts of a LinkedIn company page for content0, the first local writes) and the design the later phases
-extend. Every choice the intake did
+scheduled posts of a LinkedIn company page, the first local writes; dropped from scope, kept unused) and the design the
+later phases extend. Every choice the intake did
 not make is listed once under [Assumptions](#assumptions) and referred to as (A1), (A2) ….
 
 Phase numbers changed on 2026-12-23 (the user's decisions at the Phase 2 gate): Phase 3 is now LinkedIn reads for
@@ -1972,6 +1971,11 @@ captcha steps; a LinkedIn safety page is a stop, never something to solve. `comp
 
 ## Phase 5: Scheduled posts on a LinkedIn company page (content0)
 
+> **Dropped from scope on 2026-12-24** (the user's decision). content0 posts through a posting service instead (Linear
+> SMA-253). What this section specifies is built and tested on the fixture, has never run on the real LinkedIn, and is
+> not to be used: the four actions stay unlocked drafts and the live gate (P5.16) is cancelled. The local-write
+> machinery (commit handshake, dry runs, evidence) is general and stays for a later local write.
+
 Phase 5 lets content0 see and manage the **scheduled posts of a LinkedIn company page**, acting as the page, from
 the runner of a person who administers it. Four plans on `linkedin-com`: `list_admin_pages` and
 `list_scheduled_posts` (lookups), `schedule_post` and `delete_scheduled_post` (the first **local writes**). Around
@@ -2728,7 +2732,7 @@ create and manage posts; nothing is published, ever):
 ## Later phases (outline; details land in this file when each phase is specified)
 
 - **sales0 adopts the contract (Phase 4, in the sales0 repo).** [sales0-integration.md](sales0-integration.md).
-- **Scheduled posts on a LinkedIn company page for content0 (Phase 5):** specified above,
+- **Scheduled posts on a LinkedIn company page for content0 (Phase 5):** built, then dropped from scope; see above,
   [Phase 5](#phase-5-scheduled-posts-on-a-linkedin-company-page-content0).
 - **Learn, repair and queue (Phase 6).** [agent.md](agent.md); [Queuing](#queuing).
 

@@ -126,7 +126,9 @@ window. A long read (a search can take several minutes) shows its progress in th
 (or a read the server gives up on) reaches the runner with its next heartbeat, within about 10 s, and the window stops
 acting at its next check (each wait is checked at least every quarter second), returning the posts read so far.
 
-**What a LinkedIn page write does in your window.** Four plans act on a LinkedIn **company page** (any page given per
+**What a LinkedIn page write does in your window.** *Not in use: dropped from scope on 2026-12-24. content0 posts
+through a posting service instead, these four actions stay unlocked, and they have never run on the real LinkedIn.*
+Four plans act on a LinkedIn **company page** (any page given per
 call by its slug, its numeric id or its URL) as the page, from the runner of a person who administers it, with zero
 AI: `list_admin_pages` (the pages you administer) and `list_scheduled_posts` (its scheduled posts, with times in your
 machine's time zone) only read; `schedule_post` and `delete_scheduled_post` are writes. Every one first opens the

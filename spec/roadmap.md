@@ -8,8 +8,8 @@ scraper0 is already built and is described by the other files in `spec/`.
 - **What:** scraper0 can run a browser job on a person's own machine, in a dedicated Chrome profile where that
   person is signed in, for sites that cannot be reached or acted on from GCP.
 - **Who:** people at smallTech tenants who pair a runner (`/app/runners`, `scraper0 agent`); the backends that call
-  scraper0 for them (first sales0: LinkedIn post discovery, watch and research, [sales0-integration.md](sales0-integration.md);
-  later content0: posting as a LinkedIn company page); tenant admins who lock actions and watch failures.
+  scraper0 for them (first sales0: LinkedIn post discovery, watch and research,
+  [sales0-integration.md](sales0-integration.md)); tenant admins who lock actions and watch failures.
 - **Unchanged for callers:** the `/v2/sites/{site}/actions/{action}/read|write` API. A local call adds one body
   field, `run_as`.
 
@@ -38,7 +38,8 @@ scraper0 is already built and is described by the other files in `spec/`.
       page read return content, and the stored jobs hold no `ajax:`, `li_at`, `JSESSIONID` or `csrf` text.
 - [ ] (Phase 4, sales0 repo) A sales0 discovery run on an account set to the scraper0 backend produces the same
       kind of posts as its worker, and reacts to every error row of [sales0-integration.md](sales0-integration.md).
-- [ ] (Phase 5) For a LinkedIn company page the named person administers, `list_scheduled_posts` returns its
+- [ ] (Phase 5, **dropped** 2026-12-24, see "Out of scope"; proven on the fixture only, never live) For a LinkedIn
+      company page the named person administers, `list_scheduled_posts` returns its
       scheduled posts, `schedule_post` schedules one for a given future time and returns its id, and
       `delete_scheduled_post` removes it by id; a page the person does not administer answers `not_page_admin` with
       nothing done; writes run only from an admin-locked write version; a dry run never clicks the commit control
@@ -49,6 +50,10 @@ scraper0 is already built and is described by the other files in `spec/`.
 
 ## Out of scope
 
+- **Posting to a LinkedIn company page, and its scheduled posts** (the user's decision, 2026-12-24). content0 does this
+  itself through a posting service (Linear SMA-253). Phase 5's code stays in the repository, unused: its four actions
+  (`list_admin_pages`, `list_scheduled_posts`, `schedule_post`, `delete_scheduled_post`) are drafts, which no caller
+  can run until an admin locks them, and none has ever run on the real LinkedIn. Its live gate is cancelled.
 - A desktop or tray application, an installer, auto-update, Windows as a supported platform.
 - Driving the person's everyday Chrome profile, or a browser extension.
 - Sending cookies or sessions to the cloud, or running a person's session from Cloud Run.
@@ -1012,6 +1017,9 @@ shows the page loads it spent.
 
 ### Phase 5: Scheduled posts on a LinkedIn company page for content0, with evidence
 
+> **Dropped from scope on 2026-12-24**, after it was built and before any live run. content0 posts through a posting
+> service instead (Linear SMA-253). The text below describes the code that is still here, unused.
+
 **Goal.** content0 sees and manages the **scheduled posts** of a LinkedIn **company page**, acting as the page, from
 the runner of a person who administers it: it lists them, schedules a new one for a given future time, and deletes
 one by id. Writes run only from an admin-locked write version, with the existing idempotency and outcome rules.
@@ -1362,11 +1370,8 @@ an hour later and see the refresh run.
 - **X (`x-com`), reads and writes** (the user, 2026-12-23: "we don't need X right now, we should focus on
   LinkedIn"). Nothing in Phases 3 to 6 builds for X; the plan language, pacing, safety rules and runner are
   site-generic, so X would be new plan files, a fixture and its own safety block, specified when it is decided.
-- **Posting to LinkedIn as a person** (the user: "we don't really need a way to post as person"). Phase 5 posts as
-  a company page only.
-- **Publishing a company-page post now** (`publish_now`): deferred out of Phase 5 ([local-runner.md](local-runner.md)
-  A89); content0 needs scheduling. Also not planned until content0 asks: rescheduling or editing a scheduled post,
-  mentions and hashtags as tags (they are typed as plain text), more than one image, video or document posts.
+- **Posting to LinkedIn as a person** (the user: "we don't really need a way to post as person").
+- **Posting to LinkedIn as a company page**, in any form: dropped 2026-12-24, see [Out of scope](#out-of-scope).
 - **sales0's `layout_sample`** (a cleaned copy of the result page when a pass drifts): not returned by
   `search_posts` in Phase 3 (A70).
 - **Infrastructure or a separate decision:** a bucket for screenshots; push transport (websocket or Pub/Sub) if
