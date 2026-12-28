@@ -20,11 +20,14 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
-use tauri_plugin_updater::UpdaterExt;
+use tauri_plugin_updater::{Update, UpdaterExt};
 
 const HIDDEN: &str = "--hidden"; // started at login: no window
 const QUIT_WAIT: Duration = Duration::from_secs(35); // longer than the runner takes to stop a job and close Chrome
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+const UPDATE_RETRY: Duration = Duration::from_secs(10 * 60); // after a failed look or download, then twice as long each time
+const CONNECT_WAIT: Duration = Duration::from_secs(40); // shared by a server's addresses: GitHub's downloads have four
+const STALL_WAIT: Duration = Duration::from_secs(60); // a download that brings nothing for this long has failed
 
 struct Shared {
     stdin: Mutex<Option<ChildStdin>>,
@@ -66,8 +69,12 @@ fn engine_path(app: &AppHandle) -> Option<PathBuf> {
     app.path().resource_dir().ok().map(|d| d.join("engine").join(name))
 }
 
+fn log_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_log_dir().ok().map(|d| d.join("runner.log"))
+}
+
 fn log_file(app: &AppHandle) -> Option<File> {
-    let path = app.path().app_log_dir().ok()?.join("runner.log");
+    let path = log_path(app)?;
     fs::create_dir_all(path.parent()?).ok()?;
     if fs::metadata(&path).map(|m| m.len() > 5_000_000).unwrap_or(false) {
         let _ = fs::rename(&path, path.with_extension("old.log"));
@@ -309,15 +316,44 @@ fn busy(app: &AppHandle) -> bool {
     phase == "working" || phase == "signing_in"
 }
 
-/// Look for a new version every few hours, download it, and install it between two jobs. The download is checked
-/// against the public key in tauri.conf.json before it is used.
+/// One line in the runner's log (this program has nowhere to print to): what failed and its innermost cause. The outer
+/// ones carry the whole download address.
+fn log_failure(app: &AppHandle, what: &str, error: &dyn std::error::Error) {
+    let mut cause = error;
+    while let Some(inner) = cause.source() {
+        cause = inner;
+    }
+    let file = log_path(app).and_then(|p| OpenOptions::new().create(true).append(true).open(p).ok());
+    if let Some(mut file) = file {
+        let _ = writeln!(file, "{what} error={cause}");
+    }
+}
+
+/// Look for a new version every few hours, download it, and install it between two jobs. A look or a download that
+/// fails (offline, a server that does not answer) is tried again soon. A failed installation is not: it stops the
+/// runner each time.
 fn keep_updated(app: AppHandle) {
     thread::sleep(Duration::from_secs(20));
+    let mut retry = UPDATE_RETRY;
     loop {
-        if let Err(e) = tauri::async_runtime::block_on(update_once(&app)) {
-            eprintln!("update: {e}"); // offline, or a build without an update address: the next round tries again
-        }
-        let until = Instant::now() + UPDATE_EVERY;
+        let wait = match tauri::async_runtime::block_on(fetch_update(&app)) {
+            Ok(found) => {
+                retry = UPDATE_RETRY;
+                if let Some((update, bytes)) = found {
+                    if let Err(e) = install_update(&app, update, bytes) {
+                        log_failure(&app, "app_update_install_failed", &e);
+                    }
+                }
+                UPDATE_EVERY
+            }
+            Err(e) => {
+                let wait = retry;
+                retry = (retry * 2).min(UPDATE_EVERY);
+                log_failure(&app, &format!("app_update_failed retry_in_s={}", wait.as_secs()), &e);
+                wait
+            }
+        };
+        let until = Instant::now() + wait;
         while Instant::now() < until {
             thread::sleep(Duration::from_secs(60));
             if app.state::<Shared>().state.lock().unwrap()["phase"] == "update_required" {
@@ -328,9 +364,19 @@ fn keep_updated(app: AppHandle) {
     }
 }
 
-async fn update_once(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(update) = app.updater()?.check().await? else { return Ok(()) };
+/// The new version and its file, if there is one. The file is checked against the public key in tauri.conf.json.
+/// Without the two limits, one address that does not answer holds this up for minutes, and a stalled download forever.
+async fn fetch_update(app: &AppHandle) -> Result<Option<(Update, Vec<u8>)>, tauri_plugin_updater::Error> {
+    let updater = app
+        .updater_builder()
+        .configure_client(|client| client.connect_timeout(CONNECT_WAIT).read_timeout(STALL_WAIT))
+        .build()?;
+    let Some(update) = updater.check().await? else { return Ok(None) };
     let bytes = update.download(|_, _| {}, || {}).await?;
+    Ok(Some((update, bytes)))
+}
+
+fn install_update(app: &AppHandle, update: Update, bytes: Vec<u8>) -> Result<(), tauri_plugin_updater::Error> {
     while busy(app) {
         thread::sleep(Duration::from_secs(2));
     }
@@ -349,7 +395,7 @@ async fn update_once(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> 
             app.state::<Shared>().stopping.store(false, Ordering::SeqCst);
             let again = app.clone();
             thread::spawn(move || run_engine(again));
-            Err(e.into())
+            Err(e)
         }
     }
 }
