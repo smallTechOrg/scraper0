@@ -126,37 +126,6 @@ def test_what_the_runner_does_itself_is_not_a_click(mac, monkeypatch):
     assert seen[1] > 0
 
 
-class Window:
-    """Chrome's window over CDP; `deaf` is how many wishes are dropped (macOS does while a window is still moving)."""
-    def __init__(self, state, deaf=0):
-        self.bounds, self.deaf, self.asked = {"windowState": state, "left": 60}, deaf, 0
-
-    def send(self, method, params=None):
-        if method == "Browser.getWindowForTarget":
-            return {"windowId": 1, "bounds": dict(self.bounds)}
-        self.asked += 1
-        if self.asked > self.deaf:
-            self.bounds.update(params["bounds"])
-
-    def detach(self):
-        pass
-
-
-@pytest.mark.parametrize("hidden, before, after", [(False, "minimized", "normal"), (True, "normal", "minimized")])
-def test_the_window_is_asked_again_until_it_is_there(mac, monkeypatch, hidden, before, after):
-    b, _ = mac
-    w, window, apps = b._w, Window(before, deaf=2), []
-    monkeypatch.setattr(browser_mod.os, "name", "posix")
-    monkeypatch.setattr(browser_mod.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(browser_mod, "_mac_app_hidden", lambda pids, hide: apps.append((hide, window.asked)))
-    w.tab, w.ctx = SimpleNamespace(bring_to_front=lambda: None), SimpleNamespace(new_cdp_session=lambda _page: window)
-    b.hidden = hidden
-    b._place_window(w)
-    assert window.bounds["windowState"] == after and window.asked == 3
-    assert apps[-1] == (hidden, 3)
-    assert hidden or apps[0] == (False, 0)               # a hidden app is shown before its window is brought back
-
-
 def test_watch_live_is_never_undone_by_the_look_for_clicks(mac, monkeypatch):
     """Asked for between the look and what follows from it: the last wish wins, and no other Chrome opens."""
     b, chromes = mac

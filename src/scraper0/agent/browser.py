@@ -50,7 +50,6 @@ SIGN_IN_FIRST_MS = 15_000         # how long the first check (on check_url) wait
 NEEDS_LOGIN = ("{site_id}: this runner's Chrome profile is not signed in. Sign in in the runner's window, or stop the "
                "runner and run: uv run scraper0 agent login {site_id}")
 CLOSE_WAIT_S = 8                  # how long close() waits for the window to close by itself before it is killed
-PLACE_S = 4                       # how long a window that does not go where it was put is asked again
 LINGER_S = 20                     # macOS: how long after a job a window that is in the way stays open for the next one
 KILL_WAIT_S = 5                   # how long a kill waits for the abandoned worker thread to notice
 _PROFILE_LOCKS = ("SingletonLock", "SingletonCookie", "SingletonSocket")      # what a killed Chrome leaves behind
@@ -663,7 +662,7 @@ def _windows_keyboard_back(pids) -> None:
             window, pid = user32.GetForegroundWindow(), wintypes.DWORD()
             user32.GetWindowThreadProcessId(wintypes.HWND(window), ctypes.byref(pid))
             return window, pid.value
-        end, calm = time.monotonic() + PLACE_S, 0
+        end, calm = time.monotonic() + 4, 0
         while calm < 3 and time.monotonic() < end:
             window, pid = in_use()
             calm = 0 if pid in pids else calm + 1
@@ -936,13 +935,26 @@ class LocalBrowser:
         w.placed = time.monotonic()
         try:
             page = w.tab or w.ctx.pages[0]
-            if not self.hidden:
-                self._hide_app(w)                    # first: a window of a hidden app may not come back
             cdp = w.ctx.new_cdp_session(page)
             try:
-                end = time.monotonic() + PLACE_S
-                while not self._window_placed(cdp) and time.monotonic() < end:
-                    time.sleep(0.25)                 # macOS drops a wish that arrives while the window is still moving
+                window = cdp.send("Browser.getWindowForTarget")
+                bounds = window.get("bounds") or {}
+
+                def place(**to):
+                    cdp.send("Browser.setWindowBounds", {"windowId": window["windowId"], "bounds": to})
+                away = bounds.get("windowState") == "minimized" or bounds.get("left", 0) <= OFF_SCREEN / 2
+                if self.hidden and not away:
+                    if os.name == "nt":
+                        if bounds.get("windowState") != "normal":       # only a normal window can be moved
+                            place(windowState="normal")
+                        place(left=OFF_SCREEN, top=0, width=1280, height=900)
+                    else:
+                        place(windowState="minimized")
+                elif not self.hidden and away:
+                    if bounds.get("windowState") == "minimized":
+                        place(windowState="normal")
+                    if bounds.get("left", 0) <= OFF_SCREEN / 2:
+                        place(left=60, top=40, width=1280, height=900)
             finally:
                 cdp.detach()
             self._hide_app(w)
@@ -953,29 +965,6 @@ class LocalBrowser:
                 page.bring_to_front()
         except Exception:  # noqa: BLE001 — the window is gone, or a page is in the way: nothing to show or hide
             pass
-
-    def _window_placed(self, cdp) -> bool:
-        """Whether the window is where it should be; if not, it is asked to go there."""
-        window = cdp.send("Browser.getWindowForTarget")
-        bounds = window.get("bounds") or {}
-
-        def place(**to):
-            cdp.send("Browser.setWindowBounds", {"windowId": window["windowId"], "bounds": to})
-        minimised, off_screen = bounds.get("windowState") == "minimized", bounds.get("left", 0) <= OFF_SCREEN / 2
-        if self.hidden == (minimised or off_screen):
-            return True
-        if not self.hidden:
-            if minimised:
-                place(windowState="normal")
-            if off_screen:
-                place(left=60, top=40, width=1280, height=900)
-        elif os.name == "nt":
-            if bounds.get("windowState") != "normal":               # only a normal window can be moved
-                place(windowState="normal")
-            place(left=OFF_SCREEN, top=0, width=1280, height=900)
-        else:
-            place(windowState="minimized")
-        return False
 
     def _hide_app(self, w: _Worker) -> None:
         """macOS: the runner's Chrome as an app, hidden or shown as it was last asked."""
