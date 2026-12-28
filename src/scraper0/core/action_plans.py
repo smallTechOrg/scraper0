@@ -72,6 +72,7 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import structlog
 
+from scraper0.core import page_input
 from scraper0.core import when as _when
 from scraper0.core.plans import PLAN_VERSION, MissingValue, PlanError, lookup_path, render, today_ist
 
@@ -1991,6 +1992,16 @@ class ActionRunner:
         stop.step = step
         return stop
 
+    def killed_stop(self, step: str | None) -> "LocalStop | None":
+        """For a run whose browser had to be killed: the safety page that had latched by then (else None), located at
+        `step`, with what the run had read. Called from another thread, so the page itself is not touched."""
+        if not self._local or self._guard is None or self._guard.latched is None:
+            return None
+        stop = self._guard.stop(*self._guard.latched)
+        stop.step = step
+        self._attach_partial(stop)
+        return stop
+
     def _attach_partial(self, e: LocalStop) -> None:
         """A stop after a page loaded carries the output built leniently from what was gathered."""
         if e.code not in PARTIAL_CODES or e.partial is not None or self.usage.get("page_loads", 0) <= 0:
@@ -2366,7 +2377,7 @@ class ActionRunner:
             if "target" in st:
                 self._find(st["target"], scope, sid, state, t).press(st["key"], timeout=t)
             else:
-                self.page.keyboard.press(st["key"])
+                page_input.press(self.page, st["key"], limit_s=t / 1000)
         elif do == "wait_for":
             if "load_state" in st:
                 self.page.wait_for_load_state(st["load_state"], timeout=t)
@@ -2467,7 +2478,7 @@ class ActionRunner:
         """One eased scroll gesture of about `px` pixels; the latch checked between its steps; one scroll."""
         steps = self._aux.scroll_steps(int(px))
         for delta, wait in steps:
-            self.page.mouse.wheel(0, delta)
+            page_input.wheel(self.page, delta)     # a safety page that took its place: the wait below stops
             if self._local:
                 self._wait_ms(wait)
             else:
@@ -2479,7 +2490,7 @@ class ActionRunner:
         for _ in range(int(st.get("times", 1))):
             px = self._rng.randint(lo, hi)
             if not self._local:                  # the cloud: a plain scroll
-                self.page.mouse.wheel(0, px)
+                page_input.wheel(self.page, px)
                 self.usage["scrolls"] += 1
                 continue
             self._pace("action")
@@ -2711,7 +2722,7 @@ class ActionRunner:
             try:
                 loc = self.page.locator(sel)
                 if any(loc.nth(i).is_visible() for i in range(min(loc.count(), 5))):
-                    self.page.keyboard.press("Escape")
+                    page_input.press(self.page, "Escape")
                     return
             except Exception:  # noqa: BLE001 — a page mid-render: nothing to dismiss
                 continue

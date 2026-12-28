@@ -27,6 +27,7 @@ from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
+from scraper0.core import page_input
 from scraper0.core.plans import PlanError
 
 if TYPE_CHECKING:  # the engine's service bundle (core/action_plans.py, slice P); never imported at run time here
@@ -1414,7 +1415,7 @@ class _Run:
         point = _soft(self.env, lambda: self.page.evaluate(SCROLL_TARGET_JS, self.sel["sdui_scroll_container"]))
         if point:
             steps = self.env.randint(4, 12)
-            _soft(self.env, lambda: self.page.mouse.move(float(point["x"]), float(point["y"]), steps=steps))
+            _soft(self.env, lambda: page_input.move(self.page, float(point["x"]), float(point["y"]), steps))
 
     def wait_growth(self, before: int, extend: bool) -> bool:
         window = self.lim["growth_wait_ms"] / 1000
@@ -1586,7 +1587,7 @@ class _Run:
             if clicked:
                 copied = self.poll_copied()
         env.pace("short")
-        _soft(env, lambda: self.page.keyboard.press("Escape"))
+        _soft(env, lambda: page_input.press(self.page, "Escape"))
         env.checkpoint()
         return ("hit" if copied else "miss"), copied
 

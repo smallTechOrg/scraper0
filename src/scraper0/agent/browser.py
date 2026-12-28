@@ -252,6 +252,15 @@ def _cookie_values(cookies) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def _killed_stop(state: dict):
+    """The safety stop of a run that ended as `job_timeout` although a safety page had latched, else None."""
+    runner = state.get("runner")
+    try:
+        return runner.killed_stop(_running_step(state)) if runner is not None else None
+    except Exception:  # noqa: BLE001 — read from another thread: the time limit is reported as it is
+        return None
+
+
 def _running_step(state: dict) -> str | None:
     """The top-level step a plan run was in: the first one with no outcome yet (else the last goto's)."""
     runner, plan = state.get("runner"), state.get("plan") or {}
@@ -848,6 +857,11 @@ class LocalBrowser:
                 e.usage = _usage_copy(state["runner"])
             if write is not None:
                 e.committed = bool(e.committed or _committed(state.get("runner")))
+            stop = _killed_stop(state) if e.code == "job_timeout" else None
+            if stop is not None:                 # the account must be left alone, not just this job given up
+                raise RenderError(stop.code, stop.message, stop.evidence, step=stop.step,
+                                  partial=_partial_of(stop, stop.code), usage=e.usage,
+                                  committed=e.committed) from None
             raise
 
     def cookie_secrets(self, url: str) -> list[str]:
