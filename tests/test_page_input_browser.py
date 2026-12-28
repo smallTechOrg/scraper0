@@ -1,5 +1,6 @@
 """core/page_input.py in a real browser: a scroll, a mouse move or a key press that the page never confirms ends after
 its limit instead of holding the run for ever, and the page can be used again afterwards. Headless, `data:` pages."""
+import os
 import time
 
 import pytest
@@ -25,7 +26,8 @@ for (const kind of ['wheel', 'mousemove', 'keydown'])
 def chrome():
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        # GitHub's machines have Google Chrome only (.github/workflows/app.yml)
+        browser = p.chromium.launch(headless=True, channel="chrome" if os.environ.get("WINDOW_TESTS") == "1" else None)
         yield browser
         browser.close()
 

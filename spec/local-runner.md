@@ -1737,6 +1737,13 @@ the page through Playwright calls passed in):
   a status; on every poll of a wait (pace, growth, menu item, copied text), the latch. A verdict other than ok stops
   the run at once, with nothing more done on the page (no click, no scroll, no navigation); an `http_error` stops it
   only when `http_error` is `stop` (else the plan's own steps decide, as in Phase 2).
+- **A page replaced in the moment of a scroll** (seen on Macs in a real Chrome window): Chrome confirms a scroll, a
+  mouse move or a key press only when the page has taken it, so a safety page that takes the page's place just then
+  leaves it unconfirmed for ever, and Playwright has no time limit for these calls. `core/page_input.py` gives them
+  one (3 s; a plan's `press` step its own timeout) and the run goes on to its next check, which stops it as above.
+  Typing into a field (writes only) has no such limit; the next rule covers it.
+- **A run that had to be killed** (its own limit + 15 s, P2.8) after a latch had fired is reported as that safety
+  stop, with the posts read so far, not as `job_timeout`: the person's reads of the site are then paused.
 
 **Codes** (each a `LocalStop` with `evidence = {"url", "title"?}` of the page, redacted; the server derives the
 kind from the code and never trusts a kind the runner sends):
