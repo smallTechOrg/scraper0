@@ -263,6 +263,8 @@ POST /v2/sites/example-com/actions/render_page/read
   `GET /v1/jobs/{id}`), a success adds `usage` (`page_loads`, `scrolls`, `expands`, `menus`), and a failure may
   carry `safety` and `partial`. `pacing` gains `daily_page_loads`. Contract: [local-runner.md](local-runner.md)
   "Phase 3"; for sales0: [sales0-integration.md](sales0-integration.md).
+- **Sending a local read again:** with an `Idempotency-Key` header, a second `…/read` answers the job the first one
+  queued (`replayed: true`) and never queues another. [local-runner.md](local-runner.md) P3.15.
 - **Local writes** (Phase 5, scheduled posts of a LinkedIn company page): `…/write` on a `local` action adds
   `run_as`; a call still running at its `timeout_s` (0 included) answers 202 `running` instead of 409, and a replay
   of the key returns the stored outcome; a failure after the commit click is 409 `outcome_unknown` with a `reason`.

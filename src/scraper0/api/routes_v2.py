@@ -293,7 +293,8 @@ def read(site_id: str, name: str, request: Request, response: Response, body: di
         mode = _call(sites_svc.get_action, s, site_id, name).mode
     if mode == "lookup":
         return _local_call(response, site_calls.read_lookup, p.tenant_id, site_id, name, body,
-                           caller_email=p.user.email if p.user else None, trigger=monitoring_svc.trigger_from(p, "lookup"))
+                           caller_email=p.user.email if p.user else None, trigger=monitoring_svc.trigger_from(p, "lookup"),
+                           idem_key=request.headers.get("idempotency-key"))
     return {"data": _call(site_calls.read_list, p.tenant_id, site_id, name, body,
                           trigger=monitoring_svc.trigger_from(p, "read"))}
 

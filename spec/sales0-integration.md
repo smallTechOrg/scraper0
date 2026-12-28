@@ -41,6 +41,7 @@ Every action is a `/v2` lookup read ([api-v2.md](api-v2.md)):
 ```
 POST {SCRAPER0}/v2/sites/linkedin-com/actions/{action}/read
 X-API-Key: s0k_…            Content-Type: application/json
+Idempotency-Key: run-812/kw-3/pass-1            (optional, 1 to 200 characters: your own name for this call)
 {"input": {…}, "run_as": "asha@smalltech.in", "timeout_s": 0}
 ```
 
@@ -49,6 +50,12 @@ X-API-Key: s0k_…            Content-Type: application/json
   answers at once; a refusal (offline, paced, cooling down, bad input) is still answered at once with no job.
   (`timeout_s` up to 300 is accepted and holds the request open; keep it at 25 or below behind any proxy that
   cuts requests at 30 s.)
+- **Send an `Idempotency-Key`, and send the call again when its answer is lost** (a dropped connection, a timeout, a
+  restart of your own). The same key answers the job the first call queued, `{"data": {"job_id", "replayed": true}}`
+  or its result when it has ended, and never reads the page twice. A repeat needs no online runner and is not paced. A
+  refusal with no `job_id` (429, 503 `runner_offline`, 404, 422) queued nothing: send the same key again later. To read
+  again on purpose, after a failure for example, use a new key. The same key with another `run_as` or input is 422
+  `invalid_input`. Details: [local-runner.md](local-runner.md) P3.15.
 - **202** `{"data": {"job_id": "job_…"}}` → poll `GET /v1/jobs/{job_id}` every 5 s, or stream
   `GET /v1/jobs/{job_id}/events` (SSE: `progress` events carry `page_loads`, `scrolls`, `cards`, `posts`; a `done`
   event ends it). A poll also enforces the job's deadlines, so a runner that never picked the job up shows as
@@ -129,6 +136,10 @@ date.fromisoformat(p["posted_date"]) if p["posted_date"] else None`. sales0 merg
 sighting wins) exactly as `_scan_keyword` does, and sums `scrolls`, `expanded`, `page_loads`, `permalink_*` and
 `field_misses` across them.
 
+- **Which id is stable.** `source_ref` is the best id a call could get, so the same card can be `urn:li:activity:N` in
+  one call and `ck:<component key>` in another that copied no link for it (`max_permalinks` lower or used up). The id
+  that stays the same is `raw_card.component_key`, when the card has one. To merge calls, treat two posts as one when
+  they share a `source_ref` **or** a component key, unless both have a URN and the URNs differ; keep the URN.
 - **Short links.** LinkedIn's "Copy link to post" now often copies `https://lnkd.in/p/<code>`. The runner never
   follows it (that would be a request off LinkedIn from the person's machine): it is returned in
   `raw_card.copied_url`, counted in `short_links` and in `permalinks_found`, and the post's `url` stays what it
@@ -164,6 +175,18 @@ sighting wins) exactly as `_scan_keyword` does, and sums `scrolls`, `expanded`, 
 | 422 `action_failed`, `reason` `site_http_error` · `job_timeout` · `plan_failed` · `off_site_redirect` · `url_blocked` · `result_too_large` · `invalid_result` · `cancelled` | this call failed; the account is fine | a keyword `ScrapeError`; sales0's consecutive-error breaker keeps counting (scraper0 also pauses the account for 15 min after 5 `site_http_error`/`job_timeout` failures in a row) |
 | 422 `invalid_input` | a bad input | a bug in the adapter |
 | 404 `action_not_available` | the action has no locked version | ask a scraper0 admin to lock it |
+| 401 `invalid_api_key` · `unauthenticated` | the key is wrong or revoked, or none was sent | configuration error: stop the run, never retry |
+| 403 `tenant_suspended` · `forbidden` | the workspace is suspended, or the key may not do this | configuration error: stop the run, never retry |
+
+Every error has one shape, and its details sit next to `code` inside `error`:
+
+```json
+{"error": {"code": "runner_rate_limited", "message": "…", "limit": "interval", "retry_after_s": 14}}
+{"error": {"code": "runner_rate_limited", "message": "…", "limit": "cooldown", "retry_after_s": 540,
+           "cooldown_kind": "captcha", "cooldown_until": "2026-12-28T11:09:00+00:00"}}
+```
+
+`safety` or its `url` can be absent: fall back to `result.error.evidence.url`, then to `https://www.linkedin.com/`.
 
 A failure caused by a safety stop, a page budget or a cancel carries `partial`: the posts the runner had read
 before it stopped (possibly `truncated`, never expanded later). Keep them; they are as valid as a finished pass's.
