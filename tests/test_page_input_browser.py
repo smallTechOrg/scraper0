@@ -22,7 +22,7 @@ for (const kind of ['wheel', 'mousemove', 'keydown'])
 </script>"""
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def chrome():
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
