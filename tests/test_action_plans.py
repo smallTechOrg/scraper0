@@ -97,6 +97,12 @@ def test_shipped_bbmp_plans_are_valid_and_declare_their_ai():
     assert cap["preprocess"] == {"scale": 2, "threshold": 150} and cap["keep"] == "alnum" and cap["prompt"]
 
 
+@pytest.mark.parametrize("shown, status", [("Registered", "OPEN"), ("Closed", "CLOSED"), ("Non Relevant", "CLOSED")])
+def test_shipped_track_issue_maps_the_portals_statuses(shown, status):
+    spec = site_plans.load("smartoneblr-com", "track_issue")["output"]["status"]
+    assert ap.build_output({"status": spec}, {"vars": {"staff": {"Grievance Status": shown}}}) == {"status": status}
+
+
 def _bad(change):
     p = report_plan("https://x.test")
     change(p)

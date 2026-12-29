@@ -377,8 +377,8 @@ implementation of `smartoneblr-com`'s two actions. They are seeded as **drafts**
 
 - **`track_issue`** (`site_plans/smartoneblr-com/track_issue.json`): open the status page → fill the complaint
   number → click search, else press Enter → wait for the result → read the staff panel as label → value, and the
-  applicant panel the same way plus its photo's link → map "Registered" / "Closed" to `OPEN` / `CLOSED`.
-  It needs no login and no AI.
+  applicant panel the same way plus its photo's link → map "Registered" / "Closed" / "Non Relevant" to `OPEN` /
+  `CLOSED` / `CLOSED`. It needs no login and no AI.
 - **`report_issue`** (`report_issue.json`): open the portal → reuse the session or log in through the captcha →
   open Sahaya 2.0 → category → sub-category (waits for the list) → description, which must be letters and spaces only
   (SmartOne refuses digits and special characters: the input pattern stops it before the browser opens, and the step

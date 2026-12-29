@@ -147,7 +147,8 @@
       "message": "Complaint status not found on the portal page",
       "map": {
         "registered": "OPEN",
-        "closed": "CLOSED"
+        "closed": "CLOSED",
+        "non relevant": "CLOSED"
       },
       "unknown_message": "Unknown grievance status: {value}"
     },
